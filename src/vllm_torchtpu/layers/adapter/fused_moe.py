@@ -23,6 +23,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.megablox.gmm_v2 import clamped_silu_activation
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
@@ -76,14 +77,15 @@ def resolve_silu_bf16(activation: str, enabled: bool) -> str:
 def get_fused_moe_activation(activation, moe_config) -> str:
     """Encode vLLM's activation config for the Pallas GMM kernel."""
     activation = resolve_activation_name(activation)
-    limit = getattr(moe_config, "swiglu_limit", None)
-    if activation == "silu" and limit is not None:
-        # The kernels' clamped SwiGLU fixes the limit at DeepSeek-V4's 10.
-        if float(limit) != 10.0:
-            raise NotImplementedError(
-                f"TPU fused MoE clamps SwiGLU at 10 only, got swiglu_limit={limit}"
-            )
-        return "silu_and_mul_with_clamp"
+    if activation == "silu":
+        # vLLM clamps gate (above) and up (both ways) to swiglu_limit before
+        # the SiLU-and-mul; "silu" alone would drop it. A limit of 0 means no
+        # clamp here: the models normalise 0 to None, and vLLM's torch and
+        # pad-aware Triton paths skip the clamp for it.
+        limit = moe_config.swiglu_limit
+        if limit is not None and limit > 0:
+            return clamped_silu_activation(limit)
+        return activation
     if activation == "swiglustep":
         limit = moe_config.swiglu_limit
         assert limit is not None, "swiglustep requires swiglu_limit"
