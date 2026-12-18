@@ -29,7 +29,7 @@ sink logit `s` joins the softmax denominator, so the output is
 
 The work runs as two calls. The decode call (one query per request) walks a
 flat list of KV items, two at a time with a deep DMA queue, since a few
-heads leave the MXU idle on any single item. The other call is a grid over
+heads leave the MXU idle on any single item. The other call loops over its
 requests with a double-buffered pipeline of query and KV blocks.
 
 The caches' (4, 128) u8 tiles load as u32 rows, and the FP8 bytes become bf16
@@ -170,7 +170,6 @@ def _kernel(
     rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
 
     first, end = segment_ref[0], segment_ref[1]
-    seq = first + pl.program_id(0)
 
     def info(s, b):
         q_start, q_end = cu_q_ref[s], cu_q_ref[s + 1]
@@ -257,8 +256,7 @@ def _kernel(
         packed = buf.bitcast(jnp.uint32).at[slot].reshape(rows // 2, lanes)
         return pltpu.bitcast(packed[...], jnp.bfloat16)
 
-    @pl.when(seq < end)
-    def _():
+    def request(seq, carry):
         @pl.when(seq == first)
         def _():
             state[_KV_SLOT] = 0
@@ -379,6 +377,11 @@ def _kernel(
         def _():
             wait_out(0)
             wait_out(1)
+
+        return carry
+
+    # One grid step: an empty call (no prefill requests) costs no grid steps.
+    lax.fori_loop(first, end, request, None)
 
 
 def _decode_kernel(
@@ -804,7 +807,7 @@ def _call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
-            grid=(seq_lens.shape[0],),
+            grid=(1,),
             in_specs=[hbm, hbm, hbm, hbm, hbm, vmem, hbm],
             out_specs=hbm,
             scratch_shapes=[
