@@ -583,9 +583,17 @@ class HyFlashAttention(nn.Module):
         )
         self.mla_attn.window = self.window if self.is_window else None
 
+    @property
+    def output_norm(self) -> RMSNorm:
+        return self.post_proj_norm
+
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        normalize: bool = True,
     ) -> torch.Tensor:
+        """The block output, after `post_proj_norm` unless not `normalize`."""
         num_tokens = hidden_states.shape[0]
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
@@ -610,7 +618,7 @@ class HyFlashAttention(nn.Module):
             hidden_states.dtype
         )
         out = self.o_proj(out)[0]
-        return self.post_proj_norm(out)
+        return self.post_proj_norm(out) if normalize else out
 
 
 def quant_or_none(

@@ -33,9 +33,17 @@ def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
 
-def _reference(hidden, out, post, hc_fn, scale, base, weight):
+def _rms_norm(x, weight):
+    """The TPU RMSNorm: f32 throughout, one bf16 cast."""
+    x = np.asarray(x, np.float64)
+    return _bf16(x / np.sqrt((x**2).mean(-1, keepdims=True) + EPS) * weight)
+
+
+def _reference(hidden, out, post, hc_fn, scale, base, weight, out_weight=None):
     """`HCLayer.post`, `HCPre` and the TPU RMSNorm, on `[T, hc, d]` streams."""
     streams = hidden.reshape(TOKENS, HC, DIM)
+    if out is not None and out_weight is not None:
+        out = _rms_norm(out, out_weight)
     if out is not None:
         streams = _bf16(post[:, :, None] * out[:, None, :] + streams)
     flat = streams.reshape(TOKENS, -1).astype(np.float64)
@@ -44,12 +52,15 @@ def _reference(hidden, out, post, hc_fn, scale, base, weight):
     pre = _sigmoid(mixes[:, :HC] * scale[0] + base[:HC]) + HC_EPS
     new_post = MAGNITUDE * _sigmoid(mixes[:, HC:] * scale[1] + base[HC:]) + HC_EPS
     y = _bf16((pre[:, :, None] * streams).sum(1))
-    x = y / np.sqrt((y.astype(np.float64) ** 2).mean(-1, keepdims=True) + EPS)
-    return streams.reshape(TOKENS, -1), _bf16(x * weight), new_post
+    return streams.reshape(TOKENS, -1), _rms_norm(y, weight), new_post
 
 
-@pytest.mark.parametrize("add", [False, True], ids=["mix", "add_mix"])
-def test_hc_mix_matches_reference(add):
+@pytest.mark.parametrize(
+    ("add", "out_norm"),
+    [(False, False), (True, False), (True, True)],
+    ids=["mix", "add_mix", "norm_add_mix"],
+)
+def test_hc_mix_matches_reference(add, out_norm):
     rng = np.random.default_rng(0)
     hidden = _bf16(rng.standard_normal((TOKENS, HC * DIM)))
     out = _bf16(rng.standard_normal((TOKENS, DIM)) * 3) if add else None
@@ -58,14 +69,17 @@ def test_hc_mix_matches_reference(add):
     scale = np.asarray([0.7, 1.3], np.float32)
     base = rng.standard_normal(2 * HC).astype(np.float32)
     weight = _bf16(rng.uniform(0.5, 1.5, DIM))
+    out_weight = _bf16(rng.uniform(0.5, 1.5, DIM)) if out_norm else None
 
     got = jax.jit(
         lambda *a: hc.hc_mix(
-            *a,
+            *a[:7],
             hc_rms_eps=EPS,
             hc_eps=HC_EPS,
             magnitude=MAGNITUDE,
             norm_eps=EPS,
+            out_norm_weight=None if out_weight is None else a[-1],
+            out_norm_eps=EPS,
             block_tokens=16,
             interpret=jax.default_backend() != "tpu",
         )
@@ -77,8 +91,9 @@ def test_hc_mix_matches_reference(add):
         jnp.asarray(scale),
         jnp.asarray(base),
         jnp.asarray(weight, jnp.bfloat16),
+        *([] if out_weight is None else [jnp.asarray(out_weight, jnp.bfloat16)]),
     )
-    want = _reference(hidden, out, post, hc_fn, scale, base, weight)
+    want = _reference(hidden, out, post, hc_fn, scale, base, weight, out_weight)
     new_hidden, x, new_post = (np.asarray(v, np.float32) for v in got)
     # The streams round the same f32 sum; one bf16 step apart at most.
     np.testing.assert_allclose(new_hidden, want[0], rtol=1 / 128, atol=0)

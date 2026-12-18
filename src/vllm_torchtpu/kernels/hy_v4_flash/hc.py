@@ -17,7 +17,8 @@ The model keeps `hc` residual streams, `[T, hc * d]` bf16. Around each
 attention and MLP block it
 
 1. adds the previous block's output to every stream, scaled per stream by
-   that block's post gates: `h_i = bf16(post_i * out + h_i)` (optional);
+   that block's post gates: `h_i = bf16(post_i * out + h_i)` (optional),
+   after that block's output RMSNorm (optional, numerics as in step 3);
 2. computes the iHC gates from the RMS-normalized streams:
    `mixes = (flat(h) @ hc_fn.T) * rsqrt(mean(flat(h)^2) + hc_rms_eps)`,
    `pre = sigmoid(mixes[:hc] * scale_0 + base[:hc]) + hc_eps`,
@@ -41,6 +42,12 @@ from jax.experimental.pallas import tpu as pltpu
 
 DEFAULT_BLOCK_TOKENS = 64
 _HIGHEST = lax.Precision.HIGHEST
+
+
+def _rms_norm(x, weight, eps):
+    """RMSNorm of f32 `x` in f32, one cast at the end (the TPU RMSNorm)."""
+    var = jnp.mean(x * x, axis=1, keepdims=True)
+    return x * lax.rsqrt(var + eps) * weight.astype(jnp.float32)
 
 
 def _mix(
@@ -80,9 +87,7 @@ def _mix(
     for i in range(1, hc):
         y += pre[:, i : i + 1] * streams[i]
     y = y.astype(x_ref.dtype).astype(jnp.float32)
-    var = jnp.mean(y * y, axis=1, keepdims=True)
-    x = y * lax.rsqrt(var + norm_eps) * w_ref[...].astype(jnp.float32)
-    x_ref[...] = x.astype(x_ref.dtype)
+    x_ref[...] = _rms_norm(y, w_ref[...], norm_eps).astype(x_ref.dtype)
 
 
 def _mix_kernel(h_ref, *refs, hc, **kw):
@@ -91,10 +96,17 @@ def _mix_kernel(h_ref, *refs, hc, **kw):
     _mix(streams, *refs, **kw)
 
 
-def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, **kw):
-    fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
+def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
+    if out_norm_eps is None:
+        out_w_ref = None
+        fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
+    else:
+        out_w_ref, fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
     dim = h_ref.shape[1] // hc
     out = out_ref[...].astype(jnp.float32)
+    if out_w_ref is not None:
+        out = _rms_norm(out, out_w_ref[...], out_norm_eps)
+        out = out.astype(out_ref.dtype).astype(jnp.float32)
     gate = post_in_ref[...]
     streams = []
     for i in range(hc):
@@ -118,6 +130,8 @@ def hc_mix(
     hc_eps: float,
     magnitude: float,
     norm_eps: float,
+    out_norm_weight: jax.Array | None = None,
+    out_norm_eps: float = 0.0,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -131,6 +145,9 @@ def hc_mix(
         hc_scale: `[2]` f32: pre and post scales.
         hc_base: `[2 * hc]` f32 biases.
         norm_weight: `[d]` RMSNorm weight.
+        out_norm_weight: `[d]` RMSNorm weight for `out`, or None to add `out`
+            as it is.
+        out_norm_eps: That RMSNorm's epsilon.
         interpret: Run the Pallas interpreter (CPU tests).
 
     Returns:
@@ -176,10 +193,21 @@ def hc_mix(
     mode = pltpu.InterpretParams() if interpret else False
     if out is not None:
         assert post is not None
+        out_params = []
+        out_eps = None
+        if out_norm_weight is not None:
+            out_params = [out_norm_weight[None, :]]
+            out_eps = out_norm_eps
         new_hidden, x, new_post = pl.pallas_call(
-            functools.partial(_add_mix_kernel, **kw),
+            functools.partial(_add_mix_kernel, out_norm_eps=out_eps, **kw),
             grid=grid,
-            in_specs=[rows(width), rows(dim), rows(hc), *params],
+            in_specs=[
+                rows(width),
+                rows(dim),
+                rows(hc),
+                *(whole((1, dim)) for _ in out_params),
+                *params,
+            ],
             out_specs=[rows(width), rows(dim), rows(hc)],
             out_shape=[
                 jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
@@ -189,7 +217,16 @@ def hc_mix(
             compiler_params=compiler_params,
             interpret=mode,
             name="hy4_flash_hc_add_mix",
-        )(hidden, out, post.astype(jnp.float32), hc_fn, scale, base, weight)
+        )(
+            hidden,
+            out,
+            post.astype(jnp.float32),
+            *out_params,
+            hc_fn,
+            scale,
+            base,
+            weight,
+        )
         return new_hidden, x, new_post
     x, new_post = pl.pallas_call(
         functools.partial(_mix_kernel, **kw),

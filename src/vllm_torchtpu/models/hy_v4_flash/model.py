@@ -131,7 +131,7 @@ _HC_OPS: dict[str, Any] = {}
 
 def _hc_op(config: HYV4FlashTextConfig, add: bool):
     """The fused iHC op (`kernels/hy_v4_flash/hc.py`), with or without adding
-    the previous block's output to the streams first."""
+    the previous block's RMS-normalized output to the streams first."""
     key = f"pallas::hy_v4_flash_hc_{'add_mix' if add else 'mix'}"
     op = _HC_OPS.get(key)
     if op is not None:
@@ -150,12 +150,23 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
             hidden: jax.Array,
             out: jax.Array,
             post: jax.Array,
+            out_weight: jax.Array,
             hc_fn: jax.Array,
             hc_scale: jax.Array,
             hc_base: jax.Array,
             weight: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            return mix(hidden, out, post, hc_fn, hc_scale, hc_base, weight)
+            return mix(
+                hidden,
+                out,
+                post,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                weight,
+                out_norm_weight=out_weight,
+                out_norm_eps=float(config.rms_norm_eps),
+            )
 
         def fake(hidden, out, post, *args):
             return (
@@ -207,6 +218,11 @@ class HCPre(nn.Module):
         )
 
 
+# A block's output before its RMSNorm, its post gates and that RMSNorm, not
+# yet added to the residual streams.
+Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
+
+
 class HCLayer(nn.Module):
     def __init__(self, config: HYV4FlashTextConfig) -> None:
         super().__init__()
@@ -215,20 +231,24 @@ class HCLayer(nn.Module):
         self._mix_op = _hc_op(config, add=False)
 
     def mix(
-        self,
-        hidden: torch.Tensor,
-        norm: RMSNorm,
-        pending: tuple[torch.Tensor, torch.Tensor] | None,
+        self, hidden: torch.Tensor, norm: RMSNorm, pending: Pending | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`HCPre` and `norm` on the streams `[T, hc * d]`, after adding the
-        previous block's `(out, post)` if pending: (streams, `norm(x)`, post).
+        previous block's output if pending: (streams, `norm(x)`, post).
         """
         pre = self.hc_pre
         weights = (pre.hc_fn, pre.hc_scale, pre.hc_base, norm.weight)
         if pending is None:
             x, post = self._mix_op(hidden, *weights)
             return hidden, x, post
-        return self._add_op(hidden, *pending, *weights)
+        out, post, out_norm = pending
+        return self._add_op(hidden, out, post, out_norm.weight, *weights)
+
+    @staticmethod
+    def add(streams: torch.Tensor, pending: Pending) -> torch.Tensor:
+        """`pending` added to the streams `[T, hc, d]` outside the kernel."""
+        out, post, out_norm = pending
+        return HCLayer.post(out_norm(out), streams, post)
 
     @staticmethod
     def post(
@@ -278,8 +298,13 @@ class DenseFeedForward(nn.Module):
         )
         self.post_fc2_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.post_fc2_norm(self.mlp(x))
+    @property
+    def output_norm(self) -> RMSNorm:
+        return self.post_fc2_norm
+
+    def forward(self, x: torch.Tensor, normalize: bool = True) -> torch.Tensor:
+        out = self.mlp(x)
+        return self.post_fc2_norm(out) if normalize else out
 
 
 class FlashMoE(nn.Module):
@@ -321,8 +346,13 @@ class FlashMoE(nn.Module):
         )
         self.combine_output_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.combine_output_norm(self.moe(x))
+    @property
+    def output_norm(self) -> RMSNorm:
+        return self.combine_output_norm
+
+    def forward(self, x: torch.Tensor, normalize: bool = True) -> torch.Tensor:
+        out = self.moe(x)
+        return self.combine_output_norm(out) if normalize else out
 
 
 class FlashDecoderLayer(nn.Module):
@@ -356,7 +386,9 @@ class FlashDecoderLayer(nn.Module):
             vllm_config, config, layer_idx, quant_for, f"{prefix}.self_attn"
         )
         if config.mlp_layer_types[layer_idx] == "dense":
-            self.mlp: nn.Module = DenseFeedForward(config, quant_for, f"{prefix}.mlp")
+            self.mlp: DenseFeedForward | FlashMoE = DenseFeedForward(
+                config, quant_for, f"{prefix}.mlp"
+            )
         else:
             self.mlp = FlashMoE(config, quant_config, quant_for, f"{prefix}.mlp")
 
@@ -365,29 +397,31 @@ class FlashDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden: torch.Tensor,
         engram_inputs: torch.Tensor,
-        pending: tuple[torch.Tensor, torch.Tensor] | None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        pending: Pending | None,
+    ) -> tuple[torch.Tensor, Pending]:
         """One layer on the streams `[T, hc * d]`.
 
-        `pending` is the previous layer's MLP output and post gates, not yet
-        added to the streams; this layer's are returned the same way, so each
-        addition fuses into the next iHC mix.
+        `pending` is the previous layer's MLP output, before its RMSNorm, with
+        its post gates; this layer's is returned the same way, so the norm and
+        the addition fuse into the next iHC mix.
         """
         if self.engram_layer is not None:
             streams = hidden.view(hidden.shape[0], -1, self.hidden_size)
             if pending is not None:
-                streams = HCLayer.post(pending[0], streams, pending[1])
+                streams = HCLayer.add(streams, pending)
                 pending = None
             start, end = self.engram_columns
             live = engram_inputs[:, -1:].unsqueeze(-1)
             streams = self.engram_layer(streams, engram_inputs[:, start:end], live)
             hidden = streams.flatten(1)
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
-        x = self.self_attn(positions, x)
+        x = self.self_attn(positions, x, normalize=False)
         hidden, x, post = self.hc_mlp_layer.mix(
-            hidden, self.post_attention_layernorm, (x, post)
+            hidden,
+            self.post_attention_layernorm,
+            (x, post, self.self_attn.output_norm),
         )
-        return hidden, (self.mlp(x), post)
+        return hidden, (self.mlp(x, normalize=False), post, self.mlp.output_norm)
 
 
 @support_torch_compile(
@@ -469,7 +503,7 @@ class HYV4FlashModel(nn.Module):
             hidden, pending = layer(positions, hidden, engram_inputs, pending)
         streams = hidden.view(hidden.shape[0], self.hc_mult, -1)
         assert pending is not None
-        streams = HCLayer.post(pending[0], streams, pending[1])
+        streams = HCLayer.add(streams, pending)
         return self.norm(self.hc_head(streams))
 
     def engram_layers(self) -> list[FlashEngram]:
