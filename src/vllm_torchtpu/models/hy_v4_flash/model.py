@@ -57,6 +57,7 @@ from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
 from vllm_torchtpu.models.hy_v4_flash.attention import HyFlashAttention, quant_or_none
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
@@ -561,6 +562,11 @@ class HYV4FlashForCausalLM(nn.Module):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_model_all_reduce(self) -> PallasAllReduce:
+        """`tpu_communicator.SupportsModelAllReduce`: decode all-reduces run
+        the Pallas kernel."""
+        return PallasAllReduce()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         config = self.config

@@ -1,0 +1,153 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TP all-reduce of a small `[T, D]` bf16 tensor in one Pallas kernel.
+
+Decode all-reduces are latency bound. Inside `shard_map` over a one-axis mesh
+of `n` devices, the kernel first waits until every device has entered it (so
+their buffers exist), then either
+
+- one-shot: copies its whole tensor into every other device's receive
+  buffer and sums the `n` tensors; or
+- two-shot: splits the columns into `n` slices, sends slice `p` to device
+  `p` (reduce-scatter), sums the slice it owns and copies the sum into every
+  device's output (all-gather), sending `(n - 1) / n` of the tensor twice.
+
+Every device sums the `n` contributions in f32 in device order, so all get
+the same result.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+# The barrier semaphore id of this kernel; no other kernel in the Hy4-Flash
+# program uses a barrier.
+COLLECTIVE_ID = 0
+_LANES = 128
+_HBM = pl.BlockSpec(memory_space=pltpu.HBM)
+_MESH = pl.DeviceIdType.MESH
+
+
+def _wait(ref, sem) -> None:
+    """Wait until `sem` has counted one copy of `ref`'s bytes."""
+    pltpu.make_async_copy(ref, ref, sem).wait()
+
+
+def _kernel(
+    x_hbm, o_hbm, buf, acc_out, local_sem, send_sem, recv_sem, *, axis_name, n, oneshot
+):
+    # The device index from Mosaic: an XLA `partition-id` outside the kernel
+    # is not partitionable, and an index operand would be a per-rank input.
+    me = lax.axis_index(axis_name)
+    rows, cols = x_hbm.shape
+    width = cols if oneshot else cols // n
+
+    def cols_of(p):
+        if oneshot:
+            return slice(None)
+        return pl.ds(pl.multiple_of(p * width, _LANES), width)
+
+    def send(src, dst, phase, peer):
+        pltpu.make_async_remote_copy(
+            src_ref=src,
+            dst_ref=dst,
+            send_sem=send_sem.at[phase],
+            recv_sem=recv_sem.at[phase],
+            device_id=(peer,),
+            device_id_type=_MESH,
+        ).start()
+
+    # Own contribution, while the barrier waits.
+    own = pltpu.make_async_copy(x_hbm.at[:, cols_of(me)], buf.at[me], local_sem)
+    own.start()
+    barrier = pltpu.get_barrier_semaphore()
+    for k in range(1, n):
+        pl.semaphore_signal(
+            barrier, 1, device_id=(lax.rem(me + k, n),), device_id_type=_MESH
+        )
+    pl.semaphore_wait(barrier, n - 1)
+
+    # Device p's contribution (its slice `me` in two-shot) lands in buf[p].
+    for k in range(1, n):
+        peer = lax.rem(me + k, n)
+        send(x_hbm.at[:, cols_of(peer)], buf.at[me], 0, peer)
+    own.wait()
+    for _ in range(n - 1):
+        _wait(buf.at[0], recv_sem.at[0])
+
+    total = buf[0].astype(jnp.float32)
+    for p in range(1, n):
+        total += buf[p].astype(jnp.float32)
+    acc_out[...] = total.astype(acc_out.dtype)
+
+    out = pltpu.make_async_copy(acc_out, o_hbm.at[:, cols_of(me)], local_sem)
+    out.start()
+    if not oneshot:
+        for k in range(1, n):
+            send(acc_out, o_hbm.at[:, cols_of(me)], 1, lax.rem(me + k, n))
+        for _ in range(n - 1):
+            _wait(acc_out, recv_sem.at[1])
+            _wait(acc_out, send_sem.at[1])
+    for _ in range(n - 1):
+        _wait(buf.at[0], send_sem.at[0])
+    out.wait()
+
+
+def all_reduce_shard(
+    x: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    oneshot: bool,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: `x` `[T, D]` summed over the `num_devices` of the
+    mesh axis `axis_name`.
+
+    Two-shot needs `D` to be a multiple of `num_devices * 128`.
+    """
+    rows, cols = x.shape
+    n = num_devices
+    if not oneshot and cols % (n * _LANES):
+        raise ValueError(f"two-shot all-reduce needs D % {n * _LANES} == 0")
+    width = cols if oneshot else cols // n
+    return pl.pallas_call(
+        functools.partial(_kernel, axis_name=axis_name, n=n, oneshot=oneshot),
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=[_HBM],
+            out_specs=_HBM,
+            scratch_shapes=[
+                pltpu.VMEM((n, rows, width), x.dtype),
+                pltpu.VMEM((rows, width), x.dtype),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=64 * 1024 * 1024,
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name=f"hy4_flash_all_reduce_{'one' if oneshot else 'two'}shot",
+    )(x)
