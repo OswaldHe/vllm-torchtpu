@@ -51,6 +51,26 @@ def test_routed_output_transform_leaves_reduction_to_vllm_runner() -> None:
     torch.testing.assert_close(transform(hidden_states), hidden_states.square())
 
 
+@pytest.mark.parametrize(
+    ("norm", "bias", "commutative"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["linear", "norm", "bias"],
+)
+@pytest.mark.usefixtures("tensor_parallel_group", "vllm_config_context")
+def test_routed_output_transform_commutes_only_when_linear(
+    norm: bool, bias: bool, commutative: bool
+) -> None:
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    up_proj = ReplicatedLinear(4, 8, bias=bias)
+    transform = RoutedOutputTransform(RMSNorm(4) if norm else None, up_proj)
+
+    # vLLM's runner skips the latent all-reduce only for a transform that
+    # declares `reduce_commutative`.
+    assert transform.reduce_commutative is commutative
+
+
 class _Recorder(nn.Module):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__()

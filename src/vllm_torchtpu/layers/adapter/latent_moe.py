@@ -25,6 +25,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import make_latent_projection
@@ -44,6 +45,15 @@ class RoutedOutputTransform(nn.Module):
         super().__init__()
         self.norm = norm
         self.up_proj = up_proj
+        # Without the norm, a replicated bias-free projection commutes with
+        # the TP sum, so vLLM's runner applies it to each rank's partial
+        # output and reduces once, after adding the shared experts, instead
+        # of reducing the latent output first.
+        self.reduce_commutative = (
+            norm is None
+            and isinstance(up_proj, ReplicatedLinear)
+            and up_proj.bias is None
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.norm is not None:
