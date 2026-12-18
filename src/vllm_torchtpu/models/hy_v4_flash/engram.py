@@ -126,32 +126,24 @@ class EngramHasher:
             tokens that get none.
         """
         assert self.token_map is not None and self.multipliers is not None
-        num_tokens = history.shape[0]
         own = history[:, 0]
         skip = (own < 0) | (own >= self.vocab_size) | (own == self.pad_token_id)
-        out = np.empty(
-            (len(self.layer_ids), num_tokens, (self.max_ngram - 1) * self.heads),
-            dtype=np.int64,
+        # A missing id blocks itself and every older position of the n-gram.
+        blocked = np.logical_or.accumulate(
+            (history < 0) | (history >= self.vocab_size), axis=1
         )
+        source = self.token_map[np.clip(history, 0, self.vocab_size - 1)]
+        value = np.where(blocked, self.pad_id, source)
+        layers, orders = len(self.layer_ids), self.max_ngram - 1
         with np.errstate(over="ignore"):
-            for layer in range(len(self.layer_ids)):
-                blocked = np.zeros(num_tokens, dtype=bool)
-                rolling = np.zeros(num_tokens, dtype=np.int64)
-                for shift in range(self.max_ngram):
-                    ids = history[:, shift]
-                    dead = (ids < 0) | (ids >= self.vocab_size)
-                    blocked |= dead
-                    source = self.token_map[np.clip(ids, 0, self.vocab_size - 1)]
-                    value = np.where(blocked, self.pad_id, source)
-                    rolling ^= value * self.multipliers[layer, shift]
-                    if shift == 0:
-                        continue
-                    cols = slice((shift - 1) * self.heads, shift * self.heads)
-                    primes = self.primes[layer, cols]
-                    out[layer, :, cols] = (
-                        np.mod(rolling[:, None], primes[None, :])
-                        + self.offsets[layer, cols][None, :]
-                    )
+            # `[layers, T, max_ngram]` rolling XOR hash, int64 wrapping.
+            rolling = np.bitwise_xor.accumulate(
+                value[None] * self.multipliers[:, None, :], axis=2
+            )
+        primes = self.primes.reshape(layers, 1, orders, self.heads)
+        offsets = self.offsets.reshape(layers, 1, orders, self.heads)
+        out = np.mod(rolling[:, :, 1:, None], primes) + offsets
+        out = out.reshape(layers, history.shape[0], orders * self.heads)
         out[:, skip, :] = -1
         return out
 
@@ -169,6 +161,7 @@ class HostEngramTable:
         self.num_embeddings = int(sum(sizes))
         self.dim = dim
         self.rows: torch.Tensor | None = None
+        self._rows_np: np.ndarray | None = None
 
     @property
     def num_local_heads(self) -> int:
@@ -182,18 +175,20 @@ class HostEngramTable:
         self.rows = (
             value[self.vocab_start : self.vocab_end].to("cpu").contiguous().clone()
         )
+        self._rows_np = None
 
     def gather(self, buckets: np.ndarray, out: torch.Tensor) -> None:
         """Rows of `buckets` (`[T, all heads]`) for the local heads into
         `out` (`[T, local_heads * dim]`, host); missing rows are zero."""
         assert self.rows is not None
+        if self._rows_np is None:
+            # NumPy has no bf16: move the rows as their int16 bit patterns.
+            self._rows_np = self.rows.view(torch.int16).numpy()
         local = buckets[:, self.head_start : self.head_end]
         found = local >= 0
-        index = torch.from_numpy(np.where(found, local - self.vocab_start, 0).ravel())
-        rows = self.rows.index_select(0, index)
-        rows = rows.view(local.shape[0], -1, self.dim)
-        rows[~torch.from_numpy(found)] = 0
-        out.copy_(rows.view(local.shape[0], -1))
+        rows = self._rows_np[np.where(found, local - self.vocab_start, 0)]
+        rows[~found] = 0
+        out.view(torch.int16).numpy()[:] = rows.reshape(local.shape[0], -1)
 
 
 class FlashEngram(nn.Module):

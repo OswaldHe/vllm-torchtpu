@@ -105,6 +105,28 @@ def test_head_range_covers_heads(tp):
     assert all(a[1] == b[0] and a[0] < a[1] for a, b in zip(ranges, ranges[1:]))
 
 
+def test_table_gather_writes_local_rows(monkeypatch):
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
+    sizes, dim = [5, 9, 3, 7], 4
+    table = engram.HostEngramTable(sizes, dim)
+    weight = torch.randn(sum(sizes), dim).bfloat16()
+    table.load(weight)
+    assert (table.head_start, table.head_end) == (2, 4)
+    # Global buckets of all 4 heads; -1 for a token without one.
+    buckets = np.array([[0, 5, 14, 19], [-1, -1, -1, -1], [1, 6, 16, 23]])
+    # A strided slice of a wider staging buffer, as the runner hook passes.
+    staging = torch.full((3, 2 * dim + 3), 7.0).bfloat16()
+    table.gather(buckets, staging[:, 1 : 1 + 2 * dim])
+    want = torch.zeros(3, 2, dim).bfloat16()
+    want[0] = weight[[14, 19]]
+    want[2] = weight[[16, 23]]
+    torch.testing.assert_close(staging[:, 1 : 1 + 2 * dim], want.view(3, -1))
+    assert (staging[:, 0] == 7).all() and (staging[:, 1 + 2 * dim :] == 7).all()
+
+
 def _gated_update_reference(hidden, proj, live, key_norm, query_norm, gamma, scales):
     """Upstream `_gated_update_kernel`, one (token, channel) at a time."""
     eps = torch.finfo(torch.float32).eps
