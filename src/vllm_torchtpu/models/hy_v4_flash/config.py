@@ -190,6 +190,7 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
         _default_onehot_moe_permute(
             vllm_config.scheduler_config.max_num_seqs * text.num_experts_per_tok
         )
+        _default_skip_padded_moe_tokens()
 
 
 def _default_onehot_moe_permute(decode_routes: int) -> None:
@@ -200,6 +201,18 @@ def _default_onehot_moe_permute(decode_routes: int) -> None:
     the gathers. Runs before the engine processes start, so they inherit it.
     """
     os.environ.setdefault("ONEHOT_MOE_PERMUTE_THRESHOLD", str(decode_routes))
+
+
+def _default_skip_padded_moe_tokens() -> None:
+    """Drop the routes of the step's padding rows from the routed experts.
+
+    A decode step pads its tokens to the next bucket (16 rows at concurrency
+    1), and the padding rows otherwise route to real experts, whose FP8
+    weights the grouped matmul then reads (1k/1k at concurrency 1: 6.91
+    instead of 7.17 ms per output token). Runs before the engine processes
+    start, so they inherit it.
+    """
+    os.environ.setdefault("TPU_MOE_SKIP_PADDED_TOKENS", "1")
 
 
 def _default_sparse_mla_layout() -> None:
