@@ -32,6 +32,7 @@ The vision tower and the DFly draft layers in the checkpoint are skipped.
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -60,6 +61,7 @@ from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
 logger = init_logger(__name__)
 
 _SKIPPED_PREFIXES = ("vit.", "model.dfly_layers.", "model.mtp_layers.")
+_LAYER = re.compile(r"model\.layers\.(\d+)\.")
 
 
 def _text_config(vllm_config: VllmConfig) -> HYV4FlashTextConfig:
@@ -389,6 +391,11 @@ class HYV4FlashForCausalLM(nn.Module):
         layers = self.model.layers
         for name, value in weights:
             if name.startswith(_SKIPPED_PREFIXES):
+                continue
+            match = _LAYER.match(name)
+            if match and int(match.group(1)) >= len(layers):
+                # A checkpoint layer past `num_hidden_layers` (a truncated
+                # debug model).
                 continue
             if ".engram_layer." in name:
                 head, _, leaf = name.partition(".engram_layer.")

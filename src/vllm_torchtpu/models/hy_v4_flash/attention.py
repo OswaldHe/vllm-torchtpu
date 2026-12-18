@@ -102,7 +102,7 @@ def _sink_mla_op(layer: HyFlashMLA):
         block_tables: jax.Array,
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
-    ):
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         nope_spec, rope_spec = layer.mla_kv_spec
         return sparse_mla_attention(
             ql_nope,
@@ -145,6 +145,12 @@ def _sink_mla_op(layer: HyFlashMLA):
 class HyFlashMLA(VllmTPUMLAAttention):
     """TPU MLA layer with a sink-aware sparse forward."""
 
+    def process_weights_after_loading(self, *args, **kwargs) -> None:
+        super().process_weights_after_loading(*args, **kwargs)
+        # Build the op outside the compiled forward (Dynamo cannot trace
+        # `pallas.jax_op`).
+        object.__setattr__(self, "_sink_op", _sink_mla_op(self))
+
     def forward_with_sinks(
         self,
         q_nope: torch.Tensor,
@@ -180,10 +186,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
             ql_nope = ql_nope * self.W_UK_T_scale
         ql_nope = ql_nope.transpose(0, 1).to(input_dtype).contiguous()
         kv_c, k_pe = impl._quantized_kv_latents(self, kv_c_normed, k_pe)
-        op = self.__dict__.get("_sink_op")
-        if op is None:
-            op = _sink_mla_op(self)
-            object.__setattr__(self, "_sink_op", op)
+        op = self.__dict__["_sink_op"]
         nope_cache, rope_cache = kv_cache
         new_nope, new_rope, out, lse = op(
             nope_cache,
@@ -269,6 +272,7 @@ class HyFlashIndexer(nn.Module):
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.chunk_tokens = min(128, max_tokens)
+        self._indexpool_op = self._op()
         # Set by `allocate_caches` once the MLA block count is known.
         self.raw_cache: torch.Tensor | None = None
         self.pool_cache: torch.Tensor | None = None
@@ -333,7 +337,7 @@ class HyFlashIndexer(nn.Module):
         key_projection = torch.cat(
             (self.key_value_projection.weight, self.key_gate_projection.weight), 0
         )
-        topk, raw, pool = self._op()(
+        topk, raw, pool = self._indexpool_op(
             query,
             head_weights,
             keys.to(torch.bfloat16),
@@ -364,7 +368,12 @@ def _window_op(window: int):
     if op is not None:
         return op
 
-    def fn(positions, seq_lens, query_start_loc, distribution):
+    def fn(
+        positions: jax.Array,
+        seq_lens: jax.Array,
+        query_start_loc: jax.Array,
+        distribution: jax.Array,
+    ) -> jax.Array:
         return indexpool.window_topk(
             seq_lens,
             query_start_loc,
@@ -480,6 +489,7 @@ class HyFlashAttention(nn.Module):
             theta ** (-torch.arange(0, rope, 2, dtype=torch.float32) / rope),
             persistent=False,
         )
+        self._window_op = _window_op(self.window) if self.is_window else None
         self.compressed_indexer = (
             None
             if self.is_window
@@ -523,7 +533,8 @@ class HyFlashAttention(nn.Module):
         elif attn_metadata is None:
             topk = _first_only(num_tokens, self.window, hidden_states.device)
         else:
-            topk = _window_op(self.window)(
+            assert self._window_op is not None
+            topk = self._window_op(
                 positions,
                 attn_metadata.seq_lens,
                 attn_metadata.query_start_loc,
