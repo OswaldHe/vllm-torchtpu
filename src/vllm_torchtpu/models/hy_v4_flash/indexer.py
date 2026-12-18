@@ -222,9 +222,7 @@ def indexpool_topk(
     # 3. Queries: RoPE/Hadamard/FP8, scales folded into the head weights.
     q8, q_scale = rope_hadamard_quant(query, position[:, None], theta)
     weights = (
-        head_weights.astype(jnp.float32)
-        * (num_heads**-0.5 * INDEX_DIM**-0.5)
-        * q_scale
+        head_weights.astype(jnp.float32) * (num_heads**-0.5 * INDEX_DIM**-0.5) * q_scale
     )
 
     # 4. Score every visible group, keep the best, expand to positions.

@@ -238,7 +238,8 @@ class FlashEngram(nn.Module):
             persistent=False,
         )
         self.register_buffer(
-            "live", torch.zeros((max_tokens, 1, 1), dtype=torch.bfloat16),
+            "live",
+            torch.zeros((max_tokens, 1, 1), dtype=torch.bfloat16),
             persistent=False,
         )
 

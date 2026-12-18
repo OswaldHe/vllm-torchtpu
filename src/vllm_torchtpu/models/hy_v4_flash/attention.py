@@ -133,7 +133,9 @@ def _sink_mla_op(layer: HyFlashMLA):
         return (
             torch.empty_like(kv_cache_nope),
             torch.empty_like(kv_cache_rope),
-            torch.empty((tokens, heads, rank), dtype=ql_nope.dtype, device=ql_nope.device),
+            torch.empty(
+                (tokens, heads, rank), dtype=ql_nope.dtype, device=ql_nope.device
+            ),
             torch.empty((tokens, heads), dtype=torch.float32, device=ql_nope.device),
         )
 
@@ -208,9 +210,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
         out = torch.bmm(out.transpose(0, 1), self.W_UV.to(input_dtype))
         if hasattr(self, "W_UV_scale"):
             out = out * self.W_UV_scale
-        return (
-            out.transpose(0, 1).to(input_dtype).reshape(num_tokens, -1)
-        )
+        return out.transpose(0, 1).to(input_dtype).reshape(num_tokens, -1)
 
 
 def _load_sink(param: torch.Tensor, loaded: torch.Tensor) -> None:
@@ -292,9 +292,14 @@ class HyFlashIndexer(nn.Module):
 
     def _op(self):
         key = (
-            f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
-            f"_g{self.group_topk}_c{self.chunk_tokens}"
-        ).replace(".", "p").replace("+", "").replace("-", "m")
+            (
+                f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
+                f"_g{self.group_topk}_c{self.chunk_tokens}"
+            )
+            .replace(".", "p")
+            .replace("+", "")
+            .replace("-", "m")
+        )
         op = _OPS.get(key)
         if op is not None:
             return op
@@ -308,8 +313,18 @@ class HyFlashIndexer(nn.Module):
         op = pallas.jax_op(key, fn, donate_argnums=(7, 8))
         width = self.width
 
-        def fake(query, head_weights, token_keys, seq_lens, block_tables,
-                 query_start_loc, distribution, raw_cache, pool_cache, *args):
+        def fake(
+            query,
+            head_weights,
+            token_keys,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            distribution,
+            raw_cache,
+            pool_cache,
+            *args,
+        ):
             return (
                 torch.empty(
                     (query.shape[0], width), dtype=torch.int32, device=query.device

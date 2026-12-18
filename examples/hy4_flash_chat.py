@@ -141,7 +141,7 @@ def main() -> int:
             think = not think
             print(f"(thinking {'on' if think else 'off'})\n")
             continue
-        messages = ([{"role": "system", "content": args.system}] if args.system else [])
+        messages = [{"role": "system", "content": args.system}] if args.system else []
         messages += history + [{"role": "user", "content": user}]
         payload = {
             "model": model,
@@ -157,7 +157,9 @@ def main() -> int:
         }
         sys.stdout.write("bot> ")
         try:
-            text, tokens, ttft, total = _stream_chat(args.base_url, payload, args.timeout)
+            text, tokens, ttft, total = _stream_chat(
+                args.base_url, payload, args.timeout
+            )
         except (urllib.error.URLError, OSError) as error:
             print(f"\n(request failed: {error})\n")
             continue

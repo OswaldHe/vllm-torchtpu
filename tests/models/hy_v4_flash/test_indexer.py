@@ -119,7 +119,10 @@ def test_indexpool_matches_reference_over_two_steps(group_topk):
         tok[counts[0] : total] = keys[1][chunks[1][0] : chunks[1][1]]
         out, raw, pool = jax.jit(
             indexpool.make_indexpool_fn(
-                theta=THETA, eps=EPS, group_topk=group_topk, width=width,
+                theta=THETA,
+                eps=EPS,
+                group_topk=group_topk,
+                width=width,
                 chunk_tokens=8,
             )
         )(
@@ -141,7 +144,13 @@ def test_indexpool_matches_reference_over_two_steps(group_topk):
         for req, (a, b) in enumerate(chunks):
             for pos in range(a, b):
                 expected = _ref_select(
-                    q[token], hw[token], keys[req], pos, w, ape, norm,
+                    q[token],
+                    hw[token],
+                    keys[req],
+                    pos,
+                    w,
+                    ape,
+                    norm,
                     group_topk - 1,
                 )
                 row = out[token]
@@ -158,8 +167,11 @@ def test_window_indices():
     qsl = jnp.asarray([0, 2, 5, 5], jnp.int32)
     out = np.asarray(
         indexpool.window_topk(
-            seq_lens, qsl, jnp.asarray([0, 0, 2], jnp.int32),
-            num_tokens=8, window=512,
+            seq_lens,
+            qsl,
+            jnp.asarray([0, 0, 2], jnp.int32),
+            num_tokens=8,
+            window=512,
         )
     )
     assert out[0, 0] == 698 - 511 and out[0, 511] == 698

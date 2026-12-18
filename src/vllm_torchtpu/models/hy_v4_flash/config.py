@@ -21,6 +21,7 @@ vision tower, which this TPU port does not serve.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from transformers import PretrainedConfig
@@ -185,3 +186,32 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
         heads = (text.engram_max_ngram_size - 1) * text.engram_n_head_per_ngram
         if text.engram_layer_ids and tp > heads:
             raise ValueError("Engram needs at least one hash head per TP rank")
+        _default_sparse_mla_layout()
+
+
+def _default_sparse_mla_layout() -> None:
+    """Use the TensorCore sparse-MLA cache layout on chips whose SparseCore
+    cannot run the native gather (it needs 16 lanes; v6e has 8).
+
+    Runs before the engine processes start, so they inherit the variables;
+    explicit settings win.
+    """
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
+    from vllm_torchtpu.tpu_info import get_chip_version
+
+    chip = get_chip_version()
+    sparse_core = pltpu.get_tpu_info_for_chip(chip, 1).sparse_core
+    if sparse_core is not None and sparse_core.num_lanes == native_sc_gather.NUM_LANES:
+        return
+    for name in ("TPU_SPARSE_MLA_NOPE_LAYOUT", "TPU_SPARSE_MLA_ROPE_LAYOUT"):
+        os.environ.setdefault(name, "tensorcore")
+    logger.info(
+        "Hy4-Flash: %s has no 16-lane SparseCore; sparse MLA caches use the "
+        "%s/%s layouts.",
+        chip.value,
+        envs.TPU_SPARSE_MLA_NOPE_LAYOUT,
+        envs.TPU_SPARSE_MLA_ROPE_LAYOUT,
+    )

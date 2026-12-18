@@ -100,9 +100,7 @@ class HYV4FlashHooks(ModelHooks):
         return buffer[:num_tokens]
 
     @staticmethod
-    def _history(
-        runner: Any, num_tokens: int
-    ) -> tuple[np.ndarray | None, np.ndarray]:
+    def _history(runner: Any, num_tokens: int) -> tuple[np.ndarray | None, np.ndarray]:
         """`[num_tokens, 3]` ids at `p, p-1, p-2` (`-1` before the sequence
         start, and for padding) and the per-token liveness, from the host
         inputs of the chunk that `_prepare_inputs` just built."""

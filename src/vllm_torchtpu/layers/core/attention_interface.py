@@ -14,7 +14,7 @@
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -1018,6 +1018,18 @@ def sparse_mla_write_kv_shard(
         nope_spec=nope_spec,
         rope_spec=rope_spec,
     )
+
+
+@overload
+def sparse_mla_attention(
+    *args: Any, return_lse: Literal[True], **kwargs: Any
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]: ...
+
+
+@overload
+def sparse_mla_attention(
+    *args: Any, return_lse: Literal[False] = False, **kwargs: Any
+) -> tuple[jax.Array, jax.Array, jax.Array]: ...
 
 
 def sparse_mla_attention(
