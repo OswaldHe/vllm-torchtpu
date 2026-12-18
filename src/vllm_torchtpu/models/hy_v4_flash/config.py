@@ -146,10 +146,6 @@ def register_hy_v4_flash_config() -> None:
 class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
     """Rejects or adjusts the engine options the TPU Hy4-Flash port needs.
 
-    - Engram hashes the n-grams that end at each scheduled token on the host
-      before the step's forward, so the step's token ids must be on the host:
-      async scheduling, which leaves the previous step's sampled token on the
-      device, is turned off.
     - The compressed indexer and Engram keep no per-block state that prefix
       caching could share, so prefix caching is turned off.
     - Only tensor parallelism (with or without expert parallelism) on one
@@ -158,13 +154,6 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        scheduler = vllm_config.scheduler_config
-        if scheduler.async_scheduling:
-            logger.warning(
-                "Hy4-Flash: Engram hashes the step's tokens on the host; "
-                "turning async scheduling off."
-            )
-            scheduler.async_scheduling = False
         cache = vllm_config.cache_config
         if cache.enable_prefix_caching:
             logger.warning("Hy4-Flash: turning prefix caching off.")
