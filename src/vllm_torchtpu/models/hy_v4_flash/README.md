@@ -34,16 +34,44 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
 
 ## Serving
 
+On a TPU v6e-8:
+
 ```bash
 vllm serve tencent/Hy4-flash-FP8 \
   --tensor-parallel-size 8 --enable-expert-parallel \
   --kv-cache-dtype fp8 --no-enable-prefix-caching \
-  --max-model-len 10240 --max-num-batched-tokens 1024 --max-num-seqs 64 \
-  --num-gpu-blocks-override 256
+  --max-model-len 10240 --max-num-batched-tokens 1024 --max-num-seqs 64
 ```
 
 `examples/hy4_flash_chat.py` is an interactive chat client for the server
 (`/think` toggles `reasoning_effort` between `no_think` and `high`).
+
+On v6e, which has no FP8 MXU path, the dense FP8 linears (`q_b_proj`,
+`linear_gate`, `o_proj`) load dequantized to bf16; XLA runs FP8-weight
+matmuls there at under 100 GB/s, which cost 5.7 of 15.7 ms per decode step.
+The routed experts stay FP8 (`gmm_v2`).
+
+### Performance (v6e-8, TP8 + EP, `vllm bench serve`, random data)
+
+The setup was the one above, with `--num-gpu-blocks-override 240` and
+`--ignore-eos`. TTFT, TPOT and E2E are medians.
+
+| Input / output | Concurrency | Requests | Output tok/s | Total tok/s | TTFT (ms) | TPOT (ms) | E2E (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k / 1k | 1 | 6 | 111 | 223 | 234 | 8.8 | 9.2 |
+| 1k / 1k | 8 | 32 | 614 | 1228 | 823 | 12.3 | 13.3 |
+| 1k / 1k | 32 | 128 | 1261 | 2522 | 826 | 24.5 | 25.8 |
+| 1k / 1k | 64 | 256 | 1670 | 3341 | 828 | 37.3 | 39.0 |
+| 8k / 1k | 1 | 4 | 86 | 772 | 1776 | 9.9 | 11.9 |
+| 8k / 1k | 8 | 32 | 300 | 2697 | 2613 | 24.1 | 27.0 |
+| 8k / 1k | 16 | 64 | 383 | 3449 | 2614 | 38.8 | 42.4 |
+| 8k / 1k | 32 | 96 | 403 | 3631 | 13049 | 60.0 | 74.6 |
+
+With 240 blocks of 1,024 tokens, the KV cache holds 26 requests of 8k / 1k,
+so at concurrency 32 some requests queue (see the TTFT). Without the
+override, the default sizing gives 287 blocks. Prefill is dominated by the sparse MLA
+kernel's per-token KV gather (`sc_dsa_gather`, about 44 % of an 8k prefill):
+every query token gathers its 512 (sliding-window) or 2,048 (DSA) positions.
 
 ## Limitations
 
@@ -51,6 +79,9 @@ vllm serve tencent/Hy4-flash-FP8 \
   history of each request on the host before every step.
 - No pipeline, data or context parallelism, and no speculative decoding (the
   checkpoint's DFly draft is not loaded).
-- `--num-gpu-blocks-override` is needed until the memory profile accounts for
-  the sparse attention workspace (the IndexPool side caches add about 12 %
-  to the KV cache).
+- No reasoning parser: in `reasoning_effort=high` mode the reasoning and its
+  closing `</think:opensource>` tag arrive in `content`.
+- The IndexPool caches live outside the MLA KV cache spec; the
+  `kv_cache_budget` runner hook sets aside their share (about 12 % of the KV
+  budget at TP8). They are not covered by KV offloading or disaggregated
+  serving.

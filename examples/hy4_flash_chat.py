@@ -80,7 +80,9 @@ def _stream_chat(
                     if first is None:
                         first = time.perf_counter() - start
                     pieces.append(text)
-                    sys.stdout.write(text)
+                    shown = text.replace(THINK_OPEN, "")
+                    shown = shown.replace(THINK_CLOSE, "\n--- answer ---\n")
+                    sys.stdout.write(shown)
                     sys.stdout.flush()
     total = time.perf_counter() - start
     return "".join(pieces), tokens, first or total, total
