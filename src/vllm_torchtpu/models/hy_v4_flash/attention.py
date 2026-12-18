@@ -11,15 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash attention: gated sparse MLA with learnable sinks on TPU.
+"""Hy4-Flash attention: gated MLA with learnable sinks on TPU.
 
-Every layer is MLA (latent 512 + RoPE 64) on the TPU sparse MLA kernel. A
+Every layer is MLA (latent 512 + RoPE 64) on the TensorCore kernels in
+`kernels/hy_v4_flash`: `write_kv` quantizes this step's latents into the
+paged caches, and `hy4_flash_mla` streams the cache pages with a mask. A
 sliding-window layer attends to its last `sliding_window` positions; a DSA
-layer attends to the positions its IndexPool selects (`indexer.py`). Each
-head has a learnable sink logit `s`: the softmax denominator gains `exp(s)`,
-so the output is scaled by `sigmoid(lse - s)`, with `lse` the log-sum-exp
-the kernel returns. The scale is per (token, head), so it is applied to the
-latent output before the `W_UV` up-projection.
+layer to the groups its IndexPool (`kernels/hy_v4_flash/indexpool.py`)
+selects, passed as group bits.
+Each head has a learnable sink logit `s` that joins the softmax denominator
+(`exp(s - max)`) inside the kernel.
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ from typing import Any, cast
 
 import jax
 import torch
+from jax.experimental import shard_map
+from jax.sharding import PartitionSpec as P
 from torch import nn
 from torch.tpu import pallas
 from vllm.config import VllmConfig
@@ -46,12 +49,12 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_torchtpu.kernels.hy_v4_flash import indexpool, kv_write
+from vllm_torchtpu.kernels.hy_v4_flash import mla as flash_mla
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUMLAAttention,
 )
-from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
-from vllm_torchtpu.models.hy_v4_flash import indexer as indexpool
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -78,66 +81,120 @@ def rope_interleaved(
     return out.flatten(-2)
 
 
-def _sink_mla_op(layer: HyFlashMLA):
-    """The sparse MLA op that also returns the log-sum-exp, shared by the
-    layers with the same head count and scales."""
+def _flash_mla_op(layer: HyFlashMLA, window: int | None):
+    """The cache write + masked MLA op, shared by the layers with the same
+    head count, scales and window."""
     impl = cast(PallasMLAttentionBackendImpl, layer.impl)
-    k_scale = None
+    k_scale = 1.0
     if layer.kv_cache_quantized_dtype is not None:
-        _, k_scale, _ = impl._get_kv_scales(layer)
-    key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}"
+        _, scale, _ = impl._get_kv_scales(layer)
+        k_scale = float(scale) if scale is not None else 1.0
+    key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}_w{window}"
     if key in _OPS:
         return _OPS[key]
-    context = get_vllm_model_wrapper_context()
+    mesh = get_vllm_model_wrapper_context().mesh
+    sm_scale = layer.scale
 
-    def core(
-        kv_cache_nope: jax.Array,
-        kv_cache_rope: jax.Array,
-        ql_nope: jax.Array,
-        q_pe: jax.Array,
-        kv_c_normed: jax.Array,
-        k_pe: jax.Array,
-        topk_indices: jax.Array,
-        seq_lens: jax.Array,
-        block_tables: jax.Array,
-        query_start_loc: jax.Array,
-        request_distribution: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        nope_spec, rope_spec = layer.mla_kv_spec
-        return sparse_mla_attention(
+    def run(nope, rope, ql_nope, q_pe, kv_c, k_pe, *meta_sinks_words):
+        seq_lens, tables, qsl, dist, sinks, *words = meta_sinks_words
+        nope, rope = kv_write.write_kv(
+            nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
+        )
+        out = flash_mla.hy4_flash_mla(
             ql_nope,
             q_pe,
-            kv_c_normed,
-            k_pe,
-            kv_cache_nope,
-            kv_cache_rope,
-            topk_indices,
+            nope,
+            rope,
             seq_lens,
-            block_tables,
-            query_start_loc,
-            request_distribution,
-            context.mesh,
-            nope_spec,
-            rope_spec,
-            sm_scale=layer.scale,
+            tables,
+            qsl,
+            dist,
+            sinks,
+            words[0] if words else None,
+            window=window,
+            sm_scale=sm_scale,
             k_scale=k_scale,
-            return_lse=True,
         )
+        return nope, rope, out
+
+    def sharded(*args):
+        specs = tuple(P() for _ in args)
+        return jax.jit(
+            shard_map.shard_map(
+                run,
+                mesh=mesh,
+                in_specs=specs,
+                out_specs=(P(), P(), P()),
+                check_rep=False,
+            )
+        )(*args)
+
+    if window is None:
+
+        def core(
+            nope: jax.Array,
+            rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c: jax.Array,
+            k_pe: jax.Array,
+            seq_lens: jax.Array,
+            tables: jax.Array,
+            qsl: jax.Array,
+            dist: jax.Array,
+            sinks: jax.Array,
+            words: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return sharded(
+                nope,
+                rope,
+                ql_nope,
+                q_pe,
+                kv_c,
+                k_pe,
+                seq_lens,
+                tables,
+                qsl,
+                dist,
+                sinks,
+                words,
+            )
+
+    else:
+
+        def core(  # type: ignore[misc]
+            nope: jax.Array,
+            rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c: jax.Array,
+            k_pe: jax.Array,
+            seq_lens: jax.Array,
+            tables: jax.Array,
+            qsl: jax.Array,
+            dist: jax.Array,
+            sinks: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return sharded(
+                nope,
+                rope,
+                ql_nope,
+                q_pe,
+                kv_c,
+                k_pe,
+                seq_lens,
+                tables,
+                qsl,
+                dist,
+                sinks,
+            )
 
     op = pallas.jax_op(
-        f"pallas::hy_v4_flash_sink_mla_{len(_OPS)}", core, donate_argnums=(0, 1)
+        f"pallas::hy_v4_flash_mla_{len(_OPS)}", core, donate_argnums=(0, 1)
     )
 
-    def fake(kv_cache_nope, kv_cache_rope, ql_nope, *args, **kwargs):
-        tokens, heads, rank = ql_nope.shape
-        return (
-            torch.empty_like(kv_cache_nope),
-            torch.empty_like(kv_cache_rope),
-            torch.empty(
-                (tokens, heads, rank), dtype=ql_nope.dtype, device=ql_nope.device
-            ),
-            torch.empty((tokens, heads), dtype=torch.float32, device=ql_nope.device),
-        )
+    def fake(nope, rope, ql_nope, *args, **kwargs):
+        return torch.empty_like(nope), torch.empty_like(rope), torch.empty_like(ql_nope)
 
     op.register_fake(fake)
     _OPS[key] = op
@@ -145,13 +202,15 @@ def _sink_mla_op(layer: HyFlashMLA):
 
 
 class HyFlashMLA(VllmTPUMLAAttention):
-    """TPU MLA layer with a sink-aware sparse forward."""
+    """TPU MLA layer whose forward is the Hy4-Flash masked MLA kernel."""
+
+    window: int | None = None
 
     def process_weights_after_loading(self, *args, **kwargs) -> None:
         super().process_weights_after_loading(*args, **kwargs)
         # Build the op outside the compiled forward (Dynamo cannot trace
         # `pallas.jax_op`).
-        object.__setattr__(self, "_sink_op", _sink_mla_op(self))
+        object.__setattr__(self, "_flash_op", _flash_mla_op(self, self.window))
 
     def forward_with_sinks(
         self,
@@ -159,7 +218,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
         q_pe: torch.Tensor,
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
-        topk_indices: torch.Tensor,
+        mask_words: torch.Tensor | None,
         sinks: torch.Tensor,
     ) -> torch.Tensor:
         """`[T, heads * v_head_dim]` attention output.
@@ -169,11 +228,11 @@ class HyFlashMLA(VllmTPUMLAAttention):
             q_pe: `[T, heads, qk_rope_head_dim]` (RoPE applied).
             kv_c_normed: `[T, kv_lora_rank]`.
             k_pe: `[T, qk_rope_head_dim]` (RoPE applied).
-            topk_indices: `[T, width]` int32 positions, packed, `-1` padded.
+            mask_words: `[T, 1, W]` int32 group bits (DSA layers), or None
+                (sliding-window layers).
             sinks: `[heads]` f32 sink logits.
         """
         attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
-        impl = cast(PallasMLAttentionBackendImpl, self.impl)
         num_tokens = q_nope.shape[0]
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
             # Memory probe before the cache is bound.
@@ -182,31 +241,30 @@ class HyFlashMLA(VllmTPUMLAAttention):
             )
             return torch.ones_like(template)
         input_dtype = q_nope.dtype
-        w_uk_t = self.W_UK_T.to(input_dtype)
-        ql_nope = torch.bmm(q_nope.transpose(0, 1), w_uk_t)
+        ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T.to(input_dtype))
         if hasattr(self, "W_UK_T_scale"):
             ql_nope = ql_nope * self.W_UK_T_scale
         ql_nope = ql_nope.transpose(0, 1).to(input_dtype).contiguous()
-        kv_c, k_pe = impl._quantized_kv_latents(self, kv_c_normed, k_pe)
-        op = self.__dict__["_sink_op"]
+        op = self.__dict__["_flash_op"]
         nope_cache, rope_cache = kv_cache
-        new_nope, new_rope, out, lse = op(
+        args = [
             nope_cache,
             rope_cache,
             ql_nope,
             q_pe.contiguous(),
-            kv_c,
-            k_pe,
-            topk_indices,
+            kv_c_normed.contiguous(),
+            k_pe.contiguous(),
             attn_metadata.seq_lens,
             attn_metadata.block_tables,
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
-        )
+            sinks,
+        ]
+        if mask_words is not None:
+            args.append(mask_words)
+        new_nope, new_rope, out = op(*args)
         nope_cache.copy_(new_nope)
         rope_cache.copy_(new_rope)
-        sink_scale = torch.sigmoid(lse - sinks.to(torch.float32)[None, :])
-        out = (out.to(torch.float32) * sink_scale[..., None]).to(input_dtype)
         out = torch.bmm(out.transpose(0, 1), self.W_UV.to(input_dtype))
         if hasattr(self, "W_UV_scale"):
             out = out * self.W_UV_scale
@@ -221,7 +279,8 @@ def _load_sink(param: torch.Tensor, loaded: torch.Tensor) -> None:
 
 
 class HyFlashIndexer(nn.Module):
-    """IndexPool projections and its two side caches (see `indexer.py`)."""
+    """IndexPool projections and its two side caches (see
+    `kernels/hy_v4_flash/indexpool.py`)."""
 
     def __init__(
         self,
@@ -235,10 +294,9 @@ class HyFlashIndexer(nn.Module):
         self.ratio = config.compressed_indexer_compress_ratio
         self.num_heads = config.compressed_indexer_num_attention_heads
         self.group_topk = config.compressed_indexer_group_topk
-        self.width = self.group_topk * self.ratio
         self.eps = config.rms_norm_eps
         self.theta = config.rope_theta_for_layer(layer_idx)
-        dim = indexpool.INDEX_DIM
+        dim = indexpool.DIM
         self.query_projection = ReplicatedLinear(
             config.q_lora_rank,
             self.num_heads * dim,
@@ -270,22 +328,23 @@ class HyFlashIndexer(nn.Module):
         self.intra_group_ape = nn.Parameter(
             torch.empty(self.ratio, dim, dtype=torch.float32), requires_grad=False
         )
-        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.chunk_tokens = min(128, max_tokens)
         self._indexpool_op = self._op()
         # Set by `allocate_caches` once the MLA block count is known.
-        self.raw_cache: torch.Tensor | None = None
+        self.tail_cache: torch.Tensor | None = None
         self.pool_cache: torch.Tensor | None = None
 
     def allocate_caches(self, num_blocks: int, block_size: int, device) -> None:
-        dim = indexpool.INDEX_DIM
-        if block_size % self.ratio:
-            raise ValueError("The KV block size must be a multiple of 4")
-        self.raw_cache = torch.zeros(
-            (num_blocks + 1, block_size, dim), dtype=torch.bfloat16, device=device
+        if block_size % indexpool.TILE_TOKENS:
+            raise ValueError(
+                f"The KV block size must be a multiple of {indexpool.TILE_TOKENS}"
+            )
+        self.tail_cache = torch.zeros(
+            (num_blocks, indexpool.TAIL_ROWS, indexpool.DIM),
+            dtype=torch.float32,
+            device=device,
         )
         self.pool_cache = torch.zeros(
-            (num_blocks + 1, block_size // self.ratio, dim),
+            (num_blocks, block_size // self.ratio, indexpool.DIM),
             dtype=torch.bfloat16,
             device=device,
         )
@@ -294,7 +353,7 @@ class HyFlashIndexer(nn.Module):
         key = (
             (
                 f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
-                f"_g{self.group_topk}_c{self.chunk_tokens}"
+                f"_g{self.group_topk}"
             )
             .replace(".", "p")
             .replace("+", "")
@@ -303,15 +362,45 @@ class HyFlashIndexer(nn.Module):
         op = _OPS.get(key)
         if op is not None:
             return op
-        fn = indexpool.make_indexpool_fn(
-            theta=self.theta,
-            eps=self.eps,
-            group_topk=self.group_topk,
-            width=self.width,
-            chunk_tokens=self.chunk_tokens,
-        )
-        op = pallas.jax_op(key, fn, donate_argnums=(7, 8))
-        width = self.width
+        theta, eps, group_topk = self.theta, self.eps, self.group_topk
+
+        def run(
+            query: jax.Array,
+            head_weights: jax.Array,
+            token_keys: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            tail_cache: jax.Array,
+            pool_cache: jax.Array,
+            key_projection: jax.Array,
+            ape: jax.Array,
+            key_norm: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            meta = (seq_lens, block_tables, query_start_loc, distribution)
+            tail_cache, pool_cache = indexpool.update_pool(
+                tail_cache,
+                pool_cache,
+                token_keys,
+                *meta,
+                key_projection,
+                ape,
+                key_norm,
+                theta=theta,
+                eps=eps,
+            )
+            words = indexpool.select_groups(
+                query,
+                head_weights,
+                pool_cache,
+                *meta,
+                theta=theta,
+                group_topk=group_topk,
+            )
+            return words, tail_cache, pool_cache
+
+        op = pallas.jax_op(key, run, donate_argnums=(7, 8))
 
         def fake(
             query,
@@ -321,15 +410,17 @@ class HyFlashIndexer(nn.Module):
             block_tables,
             query_start_loc,
             distribution,
-            raw_cache,
+            tail_cache,
             pool_cache,
             *args,
         ):
+            pages_per_seq = block_tables.shape[0] // seq_lens.shape[0]
+            words = indexpool.mask_words(pages_per_seq * pool_cache.shape[1])
             return (
                 torch.empty(
-                    (query.shape[0], width), dtype=torch.int32, device=query.device
+                    (query.shape[0], 1, words), dtype=torch.int32, device=query.device
                 ),
-                torch.empty_like(raw_cache),
+                torch.empty_like(tail_cache),
                 torch.empty_like(pool_cache),
             )
 
@@ -344,15 +435,18 @@ class HyFlashIndexer(nn.Module):
         attn_metadata: Any,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
-        if attn_metadata is None or self.raw_cache is None:
-            return _first_only(num_tokens, self.width, hidden_states.device)
+        if attn_metadata is None or self.tail_cache is None:
+            # Memory probe: the MLA layer returns before reading the mask.
+            return torch.zeros(
+                (num_tokens, 1, 128), dtype=torch.int32, device=hidden_states.device
+            )
         query = self.query_projection(q_c)[0].view(num_tokens, self.num_heads, -1)
         head_weights = self.head_weight_projection(hidden_states)[0]
         keys = self.token_key_norm(self.token_key_projection(hidden_states)[0])
         key_projection = torch.cat(
             (self.key_value_projection.weight, self.key_gate_projection.weight), 0
         )
-        topk, raw, pool = self._indexpool_op(
+        words, tail, pool = self._indexpool_op(
             query,
             head_weights,
             keys.to(torch.bfloat16),
@@ -360,53 +454,15 @@ class HyFlashIndexer(nn.Module):
             attn_metadata.block_tables,
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
-            self.raw_cache,
+            self.tail_cache,
             self.pool_cache,
             key_projection,
             self.intra_group_ape,
             self.key_norm.weight,
         )
-        self.raw_cache.copy_(raw)
+        self.tail_cache.copy_(tail)
         self.pool_cache.copy_(pool)
-        return topk
-
-
-def _first_only(num_tokens: int, width: int, device) -> torch.Tensor:
-    out = torch.full((num_tokens, width), -1, dtype=torch.int32, device=device)
-    out[:, 0] = 0
-    return out
-
-
-def _window_op(window: int):
-    key = f"pallas::hy_v4_flash_window_{window}"
-    op = _OPS.get(key)
-    if op is not None:
-        return op
-
-    def fn(
-        positions: jax.Array,
-        seq_lens: jax.Array,
-        query_start_loc: jax.Array,
-        distribution: jax.Array,
-    ) -> jax.Array:
-        return indexpool.window_topk(
-            seq_lens,
-            query_start_loc,
-            distribution,
-            num_tokens=positions.shape[0],
-            window=window,
-        )
-
-    op = pallas.jax_op(key, fn)
-
-    def fake(positions, *args):
-        return torch.empty(
-            (positions.shape[0], window), dtype=torch.int32, device=positions.device
-        )
-
-    op.register_fake(fake)
-    _OPS[key] = op
-    return op
+        return words
 
 
 class HyFlashAttention(nn.Module):
@@ -504,7 +560,6 @@ class HyFlashAttention(nn.Module):
             theta ** (-torch.arange(0, rope, 2, dtype=torch.float32) / rope),
             persistent=False,
         )
-        self._window_op = _window_op(self.window) if self.is_window else None
         self.compressed_indexer = (
             None
             if self.is_window
@@ -526,6 +581,7 @@ class HyFlashAttention(nn.Module):
             prefix=f"{prefix}.attn",
             use_sparse=True,
         )
+        self.mla_attn.window = self.window if self.is_window else None
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
@@ -542,21 +598,12 @@ class HyFlashAttention(nn.Module):
         q_pe = rope_interleaved(q[..., self.nope :], positions, self.inv_freq).to(
             hidden_states.dtype
         )
-        attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
+        words = None
         if self.compressed_indexer is not None:
-            topk = self.compressed_indexer(hidden_states, q_c, attn_metadata)
-        elif attn_metadata is None:
-            topk = _first_only(num_tokens, self.window, hidden_states.device)
-        else:
-            assert self._window_op is not None
-            topk = self._window_op(
-                positions,
-                attn_metadata.seq_lens,
-                attn_metadata.query_start_loc,
-                attn_metadata.request_distribution,
-            )
+            attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
+            words = self.compressed_indexer(hidden_states, q_c, attn_metadata)
         out = self.mla_attn.forward_with_sinks(
-            q_nope, q_pe, kv_c, k_pe, topk, self.learnable_sink_param
+            q_nope, q_pe, kv_c, k_pe, words, self.learnable_sink_param
         )
         gate = self.linear_gate(hidden_states)[0]
         out = (out.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))).to(

@@ -190,28 +190,18 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
 
 
 def _default_sparse_mla_layout() -> None:
-    """Use the TensorCore sparse-MLA cache layout on chips whose SparseCore
-    cannot run the native gather (it needs 16 lanes; v6e has 8).
+    """Allocate the sparse-MLA caches in the TensorCore layout, which the
+    Hy4-Flash kernels (`kernels/hy_v4_flash`) read and write.
 
-    Runs before the engine processes start, so they inherit the variables;
-    explicit settings win.
+    Runs before the engine processes start, so they inherit the variables.
     """
-    from jax.experimental.pallas import tpu as pltpu
-
     from vllm_torchtpu import envs
-    from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
-    from vllm_torchtpu.tpu_info import get_chip_version
 
-    chip = get_chip_version()
-    sparse_core = pltpu.get_tpu_info_for_chip(chip, 1).sparse_core
-    if sparse_core is not None and sparse_core.num_lanes == native_sc_gather.NUM_LANES:
-        return
     for name in ("TPU_SPARSE_MLA_NOPE_LAYOUT", "TPU_SPARSE_MLA_ROPE_LAYOUT"):
         os.environ.setdefault(name, "tensorcore")
-    logger.info(
-        "Hy4-Flash: %s has no 16-lane SparseCore; sparse MLA caches use the "
-        "%s/%s layouts.",
-        chip.value,
-        envs.TPU_SPARSE_MLA_NOPE_LAYOUT,
-        envs.TPU_SPARSE_MLA_ROPE_LAYOUT,
-    )
+    layouts = (envs.TPU_SPARSE_MLA_NOPE_LAYOUT, envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
+    if layouts != ("tensorcore", "tensorcore"):
+        raise ValueError(
+            "Hy4-Flash needs the tensorcore sparse-MLA cache layouts, got "
+            f"TPU_SPARSE_MLA_NOPE_LAYOUT/ROPE_LAYOUT={layouts}"
+        )
