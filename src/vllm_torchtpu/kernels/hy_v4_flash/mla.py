@@ -21,15 +21,21 @@ paged sparse-MLA caches (layout in `kernels/mla/masked_dense/kernel.py`):
   group, as one bit per group in `mask_words` (`[T, 1, W]` int32: bit `b` of
   word `w` is group `32 * w + b`, i.e. KV positions `128 * w + 4 * b + 0..3`).
 
-The kernel streams the KV blocks covering each query block straight from the
-cache pages (no gather) and runs an online softmax. Each head's learnable
+The kernels stream the KV blocks covering each query block straight from the
+cache pages (no gather) and run an online softmax. Each head's learnable
 sink logit `s` joins the softmax denominator, so the output is
 `acc / (l + exp(s - m))`. Queries and outputs are latent (absorbed) MLA:
 `q_nope [T, H, 512]`, `q_pe [T, H, 64]`, output `[T, H, 512]`.
 
-The work runs as two calls: the decode requests (one query each) and the
-rest, each a grid over requests with a double-buffered DMA pipeline that
-crosses request boundaries.
+The work runs as two calls. The decode call (one query per request) walks a
+flat list of KV items, two at a time with a deep DMA queue, since a few
+heads leave the MXU idle on any single item. The other call is a grid over
+requests with a double-buffered pipeline of query and KV blocks.
+
+The caches' (4, 128) u8 tiles load as u32 rows, and the FP8 bytes become bf16
+with integer ops (`_raw_rope`, `_raw_nope`): this rescales every value by a
+power of two (folded into the scores and output) and permutes the keys in a
+block (`raw_key_order`, which the masks follow).
 """
 
 from __future__ import annotations
@@ -52,6 +58,64 @@ DEFAULT_VMEM_LIMIT_BYTES = 96 * 1024 * 1024
 
 # Scalar state slots (SMEM scratch).
 _KV_SLOT, _Q_SLOT, _O_Q0, _O_NQ = 0, 1, 2, 4
+
+
+# `_raw_rope` reads an FP8 byte as bf16 `value * 2**-RAW_SHIFT`; queries and
+# probabilities are scaled by the exact `2**PRE_SHIFT` before multiplying raw
+# keys so that no product falls below the f32 normal range.
+RAW_SHIFT = 120
+PRE_SHIFT = 64
+
+
+def _u32(v):
+    return jnp.uint32(v)
+
+
+def _widen(z):
+    """Two FP8 bytes at bits 0..7 and 16..23 -> two raw bf16 in one word."""
+    return ((z << 8) & _u32(0x80008000)) | ((z << 4) & _u32(0x07F007F0))
+
+
+def _byte_pair(a, c, b):
+    """Byte `b` of `a` at bits 0..7 and byte `b` of `c` at bits 16..23."""
+    lo = a >> (8 * b)
+    if b < 3:
+        lo &= _u32(0xFF)
+    hi = c << (16 - 8 * b) if b < 2 else c >> (8 * b - 16)
+    return lo | (hi & _u32(0xFF0000))
+
+
+def _raw_rope(words):
+    """`[n / 4, L]` u32, tokens `4k..4k+3` in bytes 0..3 -> raw bf16 `[n, L]`.
+
+    A raw bf16 is an FP8 e4m3 byte shifted into bf16 (sign to bit 15,
+    exponent and mantissa to bits 4..10): `value * 2**-RAW_SHIFT` for every
+    byte, subnormals included, and finite for any byte, so stale cache bytes
+    never make NaN. Row `r` holds token `raw_key_order(r, n)`.
+    """
+    even = _widen(words & _u32(0x00FF00FF))  # tokens 4k, 4k + 2
+    odd = _widen((words >> 8) & _u32(0x00FF00FF))  # tokens 4k + 1, 4k + 3
+    return pltpu.bitcast(jnp.concatenate([even, odd], axis=0), jnp.bfloat16)
+
+
+def _raw_nope(ref):
+    """`[n, 128]` u32 ref of tokens (word `l` holds dims `l + 128 * b` in byte
+    `b`) -> raw bf16 `[n, 512]` in the token order of `_raw_rope`."""
+    n = ref.shape[0]
+    t = [ref[pl.ds(c, n // 4, stride=4), :] for c in range(GROUP)]
+    blocks = []
+    for b in range(4):
+        even = _widen(_byte_pair(t[0], t[2], b))
+        odd = _widen(_byte_pair(t[1], t[3], b))
+        blocks.append(pltpu.bitcast(jnp.concatenate([even, odd], axis=0), jnp.bfloat16))
+    return jnp.concatenate(blocks, axis=1)
+
+
+def raw_key_order(r, n):
+    """Token of row `r` of `_raw_rope` and `_raw_nope` on `n` tokens."""
+    half = n // 2
+    rr = r % half
+    return 4 * (rr // 2) + 2 * (rr % 2) + r // half
 
 
 def _cdiv(a, b):
@@ -78,8 +142,8 @@ def _kernel(
     qn_buf,  # [2, bq, H, 512] bf16
     qp_buf,  # [2, bq, H, 128] bf16
     w_buf,  # [2, bq, 1, W] i32
-    kvn_buf,  # [2, bkv, 4, 128] u8
-    kvr_buf,  # [2, bkv // 4, 4, 128] u8
+    kvn_buf,  # [2, bkv, 128] u32: one token per row
+    kvr_buf,  # [2, bkv // 4, 128] u32: four tokens per row
     o_buf,  # [2, bq, H, 512] bf16
     sems,  # DMA [6, 2]
     state,  # SMEM i32[8]
@@ -101,8 +165,9 @@ def _kernel(
     heads = q_nope_hbm.shape[1]
     rows = bq * heads
     width = w_buf.shape[-1]
-    nope_flat = nope_hbm.reshape(num_pages * page_size, 4, 128)
-    rope_flat = rope_hbm.reshape(num_pages * page_size // GROUP, 4, 128)
+    # The caches' (4, 128) u8 tiles as u32 rows (bytes 0..3 = tile rows 0..3).
+    nope_flat = nope_hbm.reshape(num_pages * page_size * 4, 128).bitcast(jnp.uint32)
+    rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
 
     first, end = segment_ref[0], segment_ref[1]
     seq = first + pl.program_id(0)
@@ -203,15 +268,16 @@ def _kernel(
             start_block(seq, 0, 0, 0)
 
         def q_block(b, carry):
-            q0, nq, p0, kv_len, j_lo, j_hi = info(seq, b)
+            q0, nq, p0, _, j_lo, j_hi = info(seq, b)
             q_slot = state[_Q_SLOT]
             for cp in q_copies(q0, nq, q_slot):
                 cp.wait()
             m_ref[...] = jnp.full_like(m_ref, MASK_VALUE)
             l_ref[...] = jnp.zeros_like(l_ref)
             acc_ref[...] = jnp.zeros_like(acc_ref)
-            q_nope = load_rows(qn_buf, q_slot, LATENT)
-            q_pe = load_rows(qp_buf, q_slot, ROPE_LANES)
+            pre = jnp.bfloat16(2.0**PRE_SHIFT)
+            q_nope = load_rows(qn_buf, q_slot, LATENT) * pre
+            q_pe = load_rows(qp_buf, q_slot, ROPE_LANES) * pre
             if use_words:
                 words = w_buf[q_slot, :, 0, :]  # [bq, W]
             token = lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
@@ -237,43 +303,38 @@ def _kernel(
                 for cp in kv_waits(slot):
                     cp.wait()
 
-                key = j * bkv + lax.broadcasted_iota(jnp.int32, (bkv, 1), 0)
-                live = key < kv_len
-                nope = kvn_buf[slot].reshape(bkv, LATENT)
-                nope = pltpu.bitcast(nope, jnp.float8_e4m3fn).astype(jnp.bfloat16)
-                nope = jnp.where(live, nope, 0)
-                rope = kvr_buf[slot].reshape(bkv, ROPE_LANES)
-                rope = pltpu.bitcast(rope, jnp.float8_e4m3fn).astype(jnp.bfloat16)
-                lane = lax.broadcasted_iota(jnp.int32, (bkv, ROPE_LANES), 1)
-                rope = jnp.where(live & (lane < ROPE), rope, 0)
-
+                # Keys in `raw_key_order`; masked scores drop them, and raw
+                # keys are finite, so stale rows need no zeroing.
+                nope = _raw_nope(kvn_buf.at[slot])
+                rope = _raw_rope(kvr_buf[slot])
                 s = jnp.einsum(
                     "nd,md->nm", q_nope, nope, preferred_element_type=jnp.float32
                 )
                 s += jnp.einsum(
                     "nd,md->nm", q_pe, rope, preferred_element_type=jnp.float32
                 )
-                s *= sm_scale * k_scale
+                s *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
 
-                key_row = j * bkv + lax.broadcasted_iota(jnp.int32, (bq, bkv), 1)
+                col = raw_key_order(lax.broadcasted_iota(jnp.int32, (bq, bkv), 1), bkv)
+                key_row = j * bkv + col
                 mask = key_row <= position
                 if window is not None:
                     mask &= key_row > position - window
                 if use_words:
-                    chunks = []
                     word_lane = lax.broadcasted_iota(jnp.int32, (bq, width), 1)
-                    shift = lax.broadcasted_iota(jnp.int32, (bq, 128), 1) // GROUP
+                    local_word = col // TOKENS_PER_WORD
+                    value = jnp.zeros((bq, bkv), jnp.int32)
                     for c in range(bkv // TOKENS_PER_WORD):
                         index = j * (bkv // TOKENS_PER_WORD) + c
-                        col = jnp.max(
+                        word = jnp.max(
                             jnp.where(
                                 word_lane == index, words, jnp.iinfo(jnp.int32).min
                             ),
                             axis=1,
                             keepdims=True,
                         )
-                        chunks.append(((col >> shift) & 1) == 1)
-                    mask &= jnp.concatenate(chunks, axis=1)
+                        value = jnp.where(local_word == c, word, value)
+                    mask &= ((value >> ((col % TOKENS_PER_WORD) // GROUP)) & 1) == 1
                 s = jnp.where(mask[:, None, :], s.reshape(bq, heads, bkv), MASK_VALUE)
                 s = s.reshape(rows, bkv)
 
@@ -288,12 +349,10 @@ def _kernel(
                 m_ref[...] = jnp.broadcast_to(m_new, m_ref.shape)
                 pv = jnp.einsum(
                     "nm,md->nd",
-                    p.astype(jnp.bfloat16),
+                    (p * 2.0**PRE_SHIFT).astype(jnp.bfloat16),
                     nope,
                     preferred_element_type=jnp.float32,
                 )
-                if k_scale != 1.0:
-                    pv *= k_scale
                 acc_ref[...] = alpha * acc_ref[...] + pv
                 state[_KV_SLOT] = 1 - slot
                 return carry
@@ -302,7 +361,8 @@ def _kernel(
 
             sink = sink_ref[:, :1]
             m = m_ref[:, :1]
-            out = acc_ref[...] / (l_ref[:, :1] + jnp.exp(sink - m))
+            scale = k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
+            out = acc_ref[...] * scale / (l_ref[:, :1] + jnp.exp(sink - m))
             wait_out(q_slot)
             o_buf.bitcast(jnp.uint32).at[q_slot].reshape(rows // 2, LATENT)[...] = (
                 pltpu.bitcast(out.astype(jnp.bfloat16), jnp.uint32)
@@ -319,6 +379,379 @@ def _kernel(
         def _():
             wait_out(0)
             wait_out(1)
+
+
+def _decode_kernel(
+    # Scalar prefetch.
+    seq_lens_ref,  # [S]
+    block_tables_ref,  # [S * pages_per_seq]
+    cu_q_ref,  # [S + 1]
+    segment_ref,  # [2]: first, end request of this call
+    # Inputs.
+    q_nope_hbm,  # [T, H, 512] bf16
+    q_pe_hbm,  # [T, H, 128] bf16
+    nope_hbm,  # [P, ps, 4, 128] u8
+    rope_hbm,  # [P, ps // 4, 4, 128] u8
+    words_hbm,  # [T, 1, W] i32 (DSA) or [1, 1, 128] (unused)
+    sink_ref,  # [H, 128] f32 (VMEM)
+    out_init_hbm,  # [T, H, 512] bf16, aliased to the output
+    # Output.
+    out_hbm,
+    # Scratch.
+    qn_all,  # [D, H, 512] bf16: the first D query rows
+    qp_all,  # [D, H, 128] bf16
+    w_all,  # [D, 1, W] i32 (DSA) or [1, 1, 128]
+    kvn_buf,  # [NB, bkv, 128] u32: one token per row
+    kvr_buf,  # [NB, bkv // 4, 128] u32: four tokens per row
+    o_buf,  # [2, 1, H, 512] bf16
+    kv_sems,  # DMA [2, NB]
+    io_sems,  # DMA [5]: q nope, q pe, words, out slot 0, out slot 1
+    items,  # SMEM [3, max_items]: request, first chunk, chunk count
+    state,  # SMEM i32[1]: finished requests
+    m_ref,  # [H, 128] f32
+    l_ref,  # [H, 128] f32
+    acc_ref,  # [H, 512] f32
+    *,
+    bkv: int,
+    chunk: int,
+    window: int | None,
+    sm_scale: float,
+    k_scale: float,
+    use_words: bool,
+):
+    """One query per request: a flat list of items, each up to `bkv` KV tokens
+    of one request DMAed in `chunk`-token pieces (a sliding window fits one
+    item). Items run in pairs, each with its own softmax merged into its
+    request afterwards, so the two dependency chains overlap; `NB - 2` items
+    are in flight."""
+    del out_init_hbm
+    num_pages, page_size = nope_hbm.shape[:2]
+    num_seqs = seq_lens_ref.shape[0]
+    pages_per_seq = block_tables_ref.shape[0] // num_seqs
+    heads = q_nope_hbm.shape[1]
+    q_rows = qn_all.shape[0]
+    width = w_all.shape[-1]
+    nbuf = kvn_buf.shape[0]
+    max_items = items.shape[1]
+    # The caches' (4, 128) u8 tiles as u32 rows (bytes 0..3 = tile rows 0..3).
+    nope_flat = nope_hbm.reshape(num_pages * page_size * 4, 128).bitcast(jnp.uint32)
+    rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
+    first, end = segment_ref[0], segment_ref[1]
+
+    def copy(src, dst, sem):
+        return pltpu.make_async_copy(src, dst, sem)
+
+    def chunk_copies(slot, k, s=0, c=0):
+        start = c * chunk
+        page = block_tables_ref[s * pages_per_seq + start // page_size]
+        row = page * page_size + start % page_size
+        return (
+            copy(
+                nope_flat.at[pl.ds(row, chunk)],
+                kvn_buf.at[slot, pl.ds(k * chunk, chunk)],
+                kv_sems.at[0, slot],
+            ),
+            copy(
+                rope_flat.at[pl.ds(row // GROUP, chunk // GROUP)],
+                kvr_buf.at[slot, pl.ds(k * chunk // GROUP, chunk // GROUP)],
+                kv_sems.at[1, slot],
+            ),
+        )
+
+    def kv_start(i, slot):
+        for k in range(bkv // chunk):
+
+            @pl.when(k < items[2, i])
+            def _(*, k=k):
+                for cp in chunk_copies(slot, k, items[0, i], items[1, i] + k):
+                    cp.start()
+
+    def kv_wait(i, slot):
+        for k in range(bkv // chunk):
+
+            @pl.when(k < items[2, i])
+            def _(*, k=k):
+                for cp in chunk_copies(slot, k):
+                    cp.wait()
+
+    def out_copy(row, slot):
+        return copy(o_buf.at[slot], out_hbm.at[pl.ds(row, 1)], io_sems.at[3 + slot])
+
+    @pl.when(end > first)
+    def _():
+        q_cps = [
+            copy(q_nope_hbm.at[pl.ds(0, q_rows)], qn_all, io_sems.at[0]),
+            copy(q_pe_hbm.at[pl.ds(0, q_rows)], qp_all, io_sems.at[1]),
+        ]
+        if use_words:
+            q_cps.append(copy(words_hbm.at[pl.ds(0, q_rows)], w_all, io_sems.at[2]))
+        for cp in q_cps:
+            cp.start()
+
+        def add_request(s, n):
+            pos = seq_lens_ref[s] - 1
+            lo = 0 if window is None else jnp.maximum(pos - window + 1, 0)
+            c_lo, c_hi = lo // chunk, pos // chunk + 1
+            per_item = bkv // chunk
+
+            def add(k, n):
+                c0 = c_lo + k * per_item
+                items[0, n] = s
+                items[1, n] = c0
+                items[2, n] = jnp.minimum(per_item, c_hi - c0)
+                return n + 1
+
+            return lax.fori_loop(0, _cdiv(c_hi - c_lo, per_item), add, n)
+
+        num_items = lax.fori_loop(first, end, add_request, jnp.int32(0))
+        state[0] = 0
+        for k in range(nbuf - 2):
+
+            @pl.when(k < num_items)
+            def _(*, k=k):
+                kv_start(k, k)
+
+        for cp in q_cps:
+            cp.wait()
+
+        def local(i, slot):
+            """Block-local softmax of item `i`: (max, sum, unnormalized out)."""
+            s = items[0, i]
+            base = items[1, i] * chunk
+            position = seq_lens_ref[s] - 1
+            row = cu_q_ref[s]
+            pre = jnp.bfloat16(2.0**PRE_SHIFT)
+            q_nope = pltpu.bitcast(
+                qn_all.bitcast(jnp.uint32).at[row][...], jnp.bfloat16
+            )
+            q_pe = pltpu.bitcast(qp_all.bitcast(jnp.uint32).at[row][...], jnp.bfloat16)
+            # Keys in `raw_key_order`; masked scores drop them, and raw keys
+            # are finite, so stale rows need no zeroing.
+            nope = _raw_nope(kvn_buf.at[slot])
+            rope = _raw_rope(kvr_buf[slot])
+            s_ = jnp.einsum(
+                "nd,md->nm", q_nope * pre, nope, preferred_element_type=jnp.float32
+            )
+            s_ += jnp.einsum(
+                "nd,md->nm", q_pe * pre, rope, preferred_element_type=jnp.float32
+            )
+            s_ *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
+
+            col = raw_key_order(lax.broadcasted_iota(jnp.int32, (1, bkv), 1), bkv)
+            key_row = base + col
+            mask = key_row <= position
+            if window is not None:
+                mask &= key_row > position - window
+            if use_words:
+                words = w_all[row]  # [1, W]
+                word_lane = lax.broadcasted_iota(jnp.int32, (1, width), 1)
+                local_word = col // TOKENS_PER_WORD
+                value = jnp.zeros((1, bkv), jnp.int32)
+                for c in range(bkv // TOKENS_PER_WORD):
+                    index = base // TOKENS_PER_WORD + c
+                    word = jnp.max(
+                        jnp.where(word_lane == index, words, jnp.iinfo(jnp.int32).min),
+                        axis=1,
+                        keepdims=True,
+                    )
+                    value = jnp.where(local_word == c, word, value)
+                mask &= ((value >> ((col % TOKENS_PER_WORD) // GROUP)) & 1) == 1
+            s_ = jnp.where(mask, s_, MASK_VALUE)
+            m = jnp.max(s_, axis=1, keepdims=True)
+            p = jnp.where(s_ == MASK_VALUE, 0.0, jnp.exp(s_ - m))
+            acc = jnp.einsum(
+                "nm,md->nd",
+                (p * 2.0**PRE_SHIFT).astype(jnp.bfloat16),
+                nope,
+                preferred_element_type=jnp.float32,
+            )
+            return m, jnp.sum(p, axis=1, keepdims=True), acc
+
+        def merge(i, m, total, acc):
+            """Fold item `i`'s local softmax into its request; finish it."""
+            s = items[0, i]
+            first_block = (i == 0) | (items[0, jnp.maximum(i - 1, 0)] != s)
+            last_block = (i + 1 == num_items) | (
+                items[0, jnp.minimum(i + 1, max_items - 1)] != s
+            )
+
+            @pl.when(first_block)
+            def _():
+                m_ref[...] = jnp.broadcast_to(m, m_ref.shape)
+                l_ref[...] = jnp.broadcast_to(total, l_ref.shape)
+                acc_ref[...] = acc
+
+            @pl.when(jnp.logical_not(first_block))
+            def _():
+                m_prev = m_ref[:, :1]
+                m_new = jnp.maximum(m_prev, m)
+                a_prev = jnp.exp(m_prev - m_new)
+                a_new = jnp.exp(m - m_new)
+                l_ref[...] = jnp.broadcast_to(
+                    a_prev * l_ref[:, :1] + a_new * total, l_ref.shape
+                )
+                m_ref[...] = jnp.broadcast_to(m_new, m_ref.shape)
+                acc_ref[...] = a_prev * acc_ref[...] + a_new * acc
+
+            @pl.when(last_block)
+            def _():
+                m_fin = m_ref[:, :1]
+                scale = k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
+                out = (
+                    acc_ref[...]
+                    * scale
+                    / (l_ref[:, :1] + jnp.exp(sink_ref[:, :1] - m_fin))
+                )
+                done = state[0]
+                o_slot = lax.rem(done, 2)
+
+                @pl.when(done >= 2)
+                def _():
+                    out_copy(0, o_slot).wait()
+
+                o_buf.bitcast(jnp.uint32).at[o_slot].reshape(heads // 2, LATENT)[
+                    ...
+                ] = pltpu.bitcast(out.astype(jnp.bfloat16), jnp.uint32)
+                out_copy(cu_q_ref[s], o_slot).start()
+                state[0] = done + 1
+
+        def pair(t, carry):
+            """Items `2t` and `2t + 1`: two independent chains to overlap."""
+            i0, i1 = 2 * t, 2 * t + 1
+            for k in (i0 + nbuf - 2, i0 + nbuf - 1):
+
+                @pl.when(k < num_items)
+                def _(*, k=k):
+                    kv_start(k, lax.rem(k, nbuf))
+
+            slot0, slot1 = lax.rem(i0, nbuf), lax.rem(i1, nbuf)
+            has1 = i1 < num_items
+            kv_wait(i0, slot0)
+
+            @pl.when(has1)
+            def _():
+                kv_wait(i1, slot1)
+
+            r0 = local(i0, slot0)
+            # Past the last item, run on stale bytes and drop the result.
+            r1 = local(jnp.minimum(i1, num_items - 1), slot1)
+            merge(i0, *r0)
+
+            @pl.when(has1)
+            def _():
+                merge(i1, *r1)
+
+            return carry
+
+        lax.fori_loop(0, _cdiv(num_items, 2), pair, None)
+        for k in range(2):
+
+            @pl.when(state[0] > k)
+            def _(*, k=k):
+                out_copy(0, k).wait()
+
+
+def _decode_call(
+    q_nope,
+    q_pe,
+    cache_nope,
+    cache_rope,
+    words,
+    sinks,
+    out,
+    seq_lens,
+    block_tables,
+    cu_q,
+    segment,
+    *,
+    bkv: int,
+    window_chunk: int,
+    num_bufs: int,
+    window: int | None,
+    sm_scale: float,
+    k_scale: float,
+    vmem_limit_bytes: int,
+):
+    num_tokens, heads, _ = q_nope.shape
+    num_seqs = seq_lens.shape[0]
+    page_size = cache_nope.shape[1]
+    pages_per_seq = block_tables.shape[0] // num_seqs
+    use_words = window is None
+    if use_words:
+        chunk = bkv
+        if page_size % bkv or bkv % TOKENS_PER_WORD:
+            raise ValueError(
+                f"bkv {bkv} must divide the page ({page_size}) and be a multiple of 128"
+            )
+        blocks = pages_per_seq * (page_size // bkv)
+    else:
+        # One item covers the window: its chunks starting at most `chunk - 1`
+        # tokens early.
+        chunk = window_chunk
+        if page_size % chunk or chunk % 32:
+            raise ValueError(f"window chunk {chunk} must divide the page, % 32")
+        bkv = chunk * (_cdiv(window - 1, chunk) + 1)
+        blocks = 1
+    if heads % 2 or num_bufs < 4 or num_bufs % 2:
+        raise ValueError("need an even head count and an even num_bufs >= 4")
+    q_rows = min(num_seqs, num_tokens)
+    sink_rows = jnp.broadcast_to(sinks.astype(jnp.float32)[:, None], (heads, 128))
+    width = words.shape[-1]
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    kernel = functools.partial(
+        _decode_kernel,
+        bkv=bkv,
+        chunk=chunk,
+        window=window,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        use_words=use_words,
+    )
+    name = f"hy4_flash_mla_decode-{'swa' if window else 'dsa'}-bkv{bkv}-h{heads}"
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(1,),
+            in_specs=[hbm, hbm, hbm, hbm, hbm, vmem, hbm],
+            out_specs=hbm,
+            scratch_shapes=[
+                pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
+                pltpu.VMEM((q_rows, heads, ROPE_LANES), jnp.bfloat16),
+                pltpu.VMEM((q_rows, 1, width) if use_words else (1, 1, 128), jnp.int32),
+                pltpu.VMEM((num_bufs, bkv, 128), jnp.uint32),
+                pltpu.VMEM((num_bufs, bkv // GROUP, 128), jnp.uint32),
+                pltpu.VMEM((2, 1, heads, LATENT), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((2, num_bufs)),
+                pltpu.SemaphoreType.DMA((5,)),
+                pltpu.SMEM((3, q_rows * blocks), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.VMEM((heads, 128), jnp.float32),
+                pltpu.VMEM((heads, 128), jnp.float32),
+                pltpu.VMEM((heads, LATENT), jnp.float32),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
+        input_output_aliases={10: 0},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem_limit_bytes,
+        ),
+        name=name,
+    )(
+        seq_lens,
+        block_tables,
+        cu_q,
+        segment,
+        q_nope,
+        q_pe,
+        cache_nope,
+        cache_rope,
+        words,
+        sink_rows,
+        out,
+    )
 
 
 def _call(
@@ -378,8 +811,8 @@ def _call(
                 pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
                 pltpu.VMEM((2, bq, heads, ROPE_LANES), jnp.bfloat16),
                 pltpu.VMEM((2, bq, 1, width if use_words else 128), jnp.int32),
-                pltpu.VMEM((2, bkv, 4, 128), jnp.uint8),
-                pltpu.VMEM((2, bkv // GROUP, 4, 128), jnp.uint8),
+                pltpu.VMEM((2, bkv, 128), jnp.uint32),
+                pltpu.VMEM((2, bkv // GROUP, 128), jnp.uint32),
                 pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
                 pltpu.SemaphoreType.DMA((6, 2)),
                 pltpu.SMEM((8,), jnp.int32),
@@ -426,7 +859,9 @@ def hy4_flash_mla(
     sm_scale: float,
     k_scale: float = 1.0,
     prefill_bq: int = 128,
-    decode_bkv: int = 256,
+    decode_bkv: int = 1024,
+    window_chunk: int = 256,
+    decode_bufs: int = 6,
     prefill_bkv: int = 512,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
 ) -> jax.Array:
@@ -448,7 +883,12 @@ def hy4_flash_mla(
         sm_scale: Softmax scale.
         k_scale: FP8 cache scale.
         prefill_bq: Query tokens per block outside the decode call.
-        decode_bkv, prefill_bkv: KV tokens per streamed block.
+        decode_bkv, prefill_bkv: KV tokens per streamed block (`decode_bkv`
+            at most the page).
+        window_chunk: DMA tokens per piece of a sliding-window decode block,
+            which spans the window in such pieces.
+        decode_bufs: KV block buffers of the decode call, even (two in use,
+            the rest in flight).
 
     Returns:
         `[T, H, 512]` bf16; rows past the scheduled tokens are zero.
@@ -467,13 +907,14 @@ def hy4_flash_mla(
     )
     args = (q_nope, q_pe, cache_nope, cache_rope, words, sinks)
     meta = (seq_lens, block_tables, query_start_loc)
-    out = _call(
+    out = _decode_call(
         *args,
         out,
         *meta,
         jnp.stack([jnp.int32(0), decode_end]).astype(jnp.int32),
-        bq=1,
-        bkv=decode_bkv,
+        bkv=min(decode_bkv, cache_nope.shape[1]),
+        window_chunk=min(window_chunk, cache_nope.shape[1]),
+        num_bufs=decode_bufs,
         **common,
     )
     return _call(

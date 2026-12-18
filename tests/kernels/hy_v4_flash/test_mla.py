@@ -136,13 +136,13 @@ def test_write_kv_matches_direct_store():
     np.testing.assert_array_equal(rope[untouched], batch.rope[untouched])
 
 
-def _reference(batch, q_nope, q_pe, sinks, visible):
+def _reference(batch, q_nope, q_pe, sinks, visible, k_scale=1.0):
     out = np.zeros(q_nope.shape, np.float32)
     for i, (kv, q) in enumerate(REQUESTS):
         keys = np.arange(kv)
         pages, slots = batch.tables[i, keys // PAGE], keys % PAGE
-        k_nope = _fp8_values(batch.nope[pages, slots])
-        k_pe = _fp8_values(batch.rope[pages, slots, :64])
+        k_nope = _fp8_values(batch.nope[pages, slots]) * k_scale
+        k_pe = _fp8_values(batch.rope[pages, slots, :64]) * k_scale
         for j in range(q):
             t, pos = batch.starts[i] + j, kv - q + j
             m = (keys <= pos) & visible(t, pos, keys)
@@ -154,8 +154,14 @@ def _reference(batch, q_nope, q_pe, sinks, visible):
     return out
 
 
+# The decode call's window items span the window in 256 or 128-token DMA
+# chunks (three or five per item); DSA items are page-sized.
+CONFIGS = [{}, {"window_chunk": 128, "decode_bufs": 4, "k_scale": 0.5}]
+
+
+@pytest.mark.parametrize("config", CONFIGS, ids=["default", "chunk128"])
 @pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
-def test_mla_matches_reference(dsa):
+def test_mla_matches_reference(dsa, config):
     batch = _Batch(1)
     nope, rope = _write(batch)
     heads = 4 if dsa else 8
@@ -198,6 +204,7 @@ def test_mla_matches_reference(dsa):
             sm_scale=SCALE,
             decode_bkv=PAGE,
             prefill_bkv=PAGE,
+            **config,
         )
     )(q_nope, q_pe, nope, rope, *batch.meta, jnp.asarray(sinks), words)
     got = np.asarray(got, np.float32)
@@ -207,6 +214,7 @@ def test_mla_matches_reference(dsa):
         np.asarray(q_pe, np.float32),
         sinks,
         visible,
+        config.get("k_scale", 1.0),
     )
     total = batch.total
     rel = np.linalg.norm(got[:total] - want[:total]) / np.linalg.norm(want[:total])
