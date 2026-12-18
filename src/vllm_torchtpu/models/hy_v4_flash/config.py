@@ -187,6 +187,19 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
         if text.engram_layer_ids and tp > heads:
             raise ValueError("Engram needs at least one hash head per TP rank")
         _default_sparse_mla_layout()
+        _default_onehot_moe_permute(
+            vllm_config.scheduler_config.max_num_seqs * text.num_experts_per_tok
+        )
+
+
+def _default_onehot_moe_permute(decode_routes: int) -> None:
+    """Permute and combine the routed tokens of decode-only steps with one-hot
+    matmuls on the TensorCore instead of SparseCore gathers: up to
+    `max_num_seqs * top_k` routed rows, they cost less (1k/1k at concurrency
+    1: 7.58 instead of 8.05 ms per output token). Larger prefill steps keep
+    the gathers. Runs before the engine processes start, so they inherit it.
+    """
+    os.environ.setdefault("ONEHOT_MOE_PERMUTE_THRESHOLD", str(decode_routes))
 
 
 def _default_sparse_mla_layout() -> None:
