@@ -1,0 +1,203 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash IndexPool kernels against a loop reference (interpret mode).
+
+The reference follows upstream vLLM's `hy_v4_flash` Triton kernels one token
+at a time: butterfly FWHT, per-group pooling from the full key history, a
+scan over the visible groups and an explicit tail. The kernels run over
+several steps of mixed decode and prefill chunks, so groups complete across
+step boundaries and the tail buffer carries members between steps.
+"""
+
+import jax
+import jax.numpy as jnp
+import ml_dtypes
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.hy_v4_flash import indexpool
+
+RATIO = 4
+THETA = 10000.0
+EPS = 1e-5
+HEADS = 16
+PAGE = 512
+PAGES_PER_SEQ = 3
+PAGES = 13
+SLOTS = 6
+# Per request, the positions each step schedules: decodes, page-crossing and
+# mid-group prefill chunks.
+PLANS = [
+    [(0, 37), (37, 38), (38, 39), (39, 40), (40, 41)],
+    [(0, 5), (5, 70), (70, 71), (71, 72), (72, 73)],
+    [(0, 130), (130, 131), (131, 530), (530, 531), (531, 532)],
+    [(0, 3), (3, 4), (4, 5), (5, 6), (6, 7)],
+]
+
+
+def _bf16(x):
+    return np.asarray(x, np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
+
+
+def _fwht(v):
+    v = v.copy()
+    h = 1
+    while h < v.shape[-1]:
+        v = v.reshape(*v.shape[:-1], -1, 2, h)
+        a, b = v[..., 0, :].copy(), v[..., 1, :].copy()
+        v[..., 0, :], v[..., 1, :] = a + b, a - b
+        v = v.reshape(*v.shape[:-3], -1)
+        h *= 2
+    return v
+
+
+def _ref_quant(x, pos):
+    """RoPE lanes 64.., Hadamard, power-of-two FP8 (upstream reference)."""
+    x = _bf16(x)
+    inv = THETA ** (-np.arange(0, 64, 2, dtype=np.float32) / 64)
+    f = np.float32(pos) * inv
+    even, odd = x[64::2], x[65::2]
+    r0 = _bf16(even * np.cos(f) - odd * np.sin(f))
+    r1 = _bf16(odd * np.cos(f) + even * np.sin(f))
+    y = _fwht(np.concatenate([x[:64], r0, r1])) / np.sqrt(128)
+    scale = 2.0 ** np.ceil(np.log2(max(np.abs(y).max(), 1e-4) / 448.0))
+    q = np.clip(y / scale, -448, 448).astype(ml_dtypes.float8_e4m3fn)
+    return q.astype(np.float32), np.float32(scale)
+
+
+def _ref_pool(keys, w, ape, norm):
+    raw = keys.astype(np.float32)  # [4, 128]
+    proj = raw @ w.T
+    value, gate = proj[:, :128], proj[:, 128:] + ape
+    weight = np.exp(gate - gate.max(0)) / np.exp(gate - gate.max(0)).sum(0)
+    pooled = (weight * value).sum(0)
+    pooled = pooled / np.sqrt((pooled**2).mean() + EPS) * norm
+    return _bf16(pooled)
+
+
+def _ref_keys(keys, w, ape, norm):
+    """Each complete group's dequantized FP8 pooled key, `[G, 128]`."""
+    out = []
+    for g in range(len(keys) // RATIO):
+        k8, ks = _ref_quant(_ref_pool(keys[g * 4 : g * 4 + 4], w, ape, norm), g * 4)
+        out.append(k8 * ks)
+    return np.asarray(out, np.float32).reshape(-1, 128)
+
+
+def _ref_groups(q, hw, pooled, pos, budget):
+    """The groups token `pos` attends to: the best `budget`, plus its own."""
+    upper = pos // RATIO
+    q8, qs = zip(*(_ref_quant(q[h], pos) for h in range(HEADS)))
+    weights = hw * HEADS**-0.5 * 128**-0.5 * np.array(qs)
+    dots = np.stack(q8) @ pooled[:upper].T  # [H, upper]
+    scores = (weights[:, None] * np.maximum(dots, 0)).sum(0)
+    chosen = np.argsort(-scores, kind="stable")[:budget].tolist()
+    return sorted(chosen + [upper])
+
+
+def _groups(words):
+    bits = np.unpackbits(words.reshape(-1).view(np.uint8), bitorder="little")
+    return np.flatnonzero(bits).tolist()
+
+
+@pytest.mark.parametrize("group_topk", [6, 64])
+def test_indexpool_matches_reference_over_steps(group_topk):
+    # Compiled on a TPU, emulated elsewhere.
+    interpret = jax.default_backend() != "tpu"
+    rng = np.random.default_rng(0)
+    w = rng.normal(size=(256, 128)).astype(np.float32) * 0.1
+    ape = rng.normal(size=(RATIO, 128)).astype(np.float32)
+    norm = rng.normal(size=128).astype(np.float32)
+    keys = [_bf16(rng.normal(size=(plan[-1][1], 128))) for plan in PLANS]
+    ref_keys = [_ref_keys(k, w, ape, norm) for k in keys]
+    pages = rng.permutation(PAGES)[: len(PLANS) * PAGES_PER_SEQ]
+    tables = pages.reshape(len(PLANS), PAGES_PER_SEQ)
+    tail = jnp.zeros((PAGES, indexpool.TAIL_ROWS, 128), jnp.float32)
+    pool = jnp.zeros((PAGES, PAGE // RATIO, 128), jnp.bfloat16)
+    for step in range(len(PLANS[0])):
+        chunks = [plan[step] for plan in PLANS]
+        # Decodes first, as the runner orders them.
+        order = sorted(range(len(PLANS)), key=lambda i: chunks[i][1] - chunks[i][0] > 1)
+        num_decodes = sum(chunks[i][1] - chunks[i][0] == 1 for i in order)
+        seq_lens = np.zeros(SLOTS, np.int32)
+        starts = np.zeros(SLOTS + 1, np.int32)
+        block_tables = np.zeros((SLOTS, PAGES_PER_SEQ), np.int32)
+        for j, i in enumerate(order):
+            a, b = chunks[i]
+            starts[j + 1] = starts[j] + b - a
+            seq_lens[j] = b
+            block_tables[j] = tables[i]
+        starts[len(order) + 1 :] = starts[len(order)]
+        total = int(starts[len(order)])
+        num_tokens = total + 3  # padded
+        q = _bf16(rng.normal(size=(num_tokens, HEADS, 128)))
+        hw = rng.normal(size=(num_tokens, HEADS)).astype(np.float32)
+        token_keys = np.zeros((num_tokens, 128), np.float32)
+        for j, i in enumerate(order):
+            a, b = chunks[i]
+            token_keys[starts[j] : starts[j + 1]] = keys[i][a:b]
+        meta = (
+            jnp.asarray(seq_lens),
+            jnp.asarray(block_tables.reshape(-1)),
+            jnp.asarray(starts),
+            jnp.asarray([num_decodes, len(order), len(order)], jnp.int32),
+        )
+        tail, pool = indexpool.update_pool(
+            tail,
+            pool,
+            jnp.asarray(token_keys, jnp.bfloat16),
+            *meta,
+            jnp.asarray(w),
+            jnp.asarray(ape),
+            jnp.asarray(norm),
+            theta=THETA,
+            eps=EPS,
+            interpret=interpret,
+        )
+        words = indexpool.select_groups(
+            jnp.asarray(q, jnp.bfloat16),
+            jnp.asarray(hw),
+            pool,
+            *meta,
+            theta=THETA,
+            group_topk=group_topk,
+            prefill_rows=16,
+            interpret=interpret,
+        )
+        words = np.asarray(words)
+        pooled = np.asarray(pool.astype(jnp.float32))
+        for j, i in enumerate(order):
+            a, b = chunks[i]
+            for g in range(b // RATIO):
+                got = pooled[tables[i][g * 4 // PAGE], g % (PAGE // RATIO)]
+                want = ref_keys[i][g]
+                np.testing.assert_allclose(
+                    got, want, rtol=0.07, atol=0.07 * np.abs(want).max()
+                )
+            for k, pos in enumerate(range(a, b)):
+                t = starts[j] + k
+                expected = _ref_groups(q[t], hw[t], ref_keys[i], pos, group_topk - 1)
+                assert _groups(words[t]) == expected, (step, i, pos)
+        assert (words[total:] == 0).all()
+
+
+def test_hadamard_signs_follow_interleaved_rope():
+    # Rows in interleaved order times the signs equal the Hadamard transform
+    # of the de-interleaved vector.
+    x = np.random.default_rng(1).normal(size=128).astype(np.float32)
+    interleaved = x.copy()
+    interleaved[64::2], interleaved[65::2] = x[64:96], x[96:128]
+    np.testing.assert_allclose(
+        interleaved @ indexpool.hadamard_signs(), _fwht(x), rtol=1e-5, atol=1e-5
+    )
