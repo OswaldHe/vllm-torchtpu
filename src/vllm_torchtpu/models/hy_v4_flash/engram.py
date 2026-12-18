@@ -33,6 +33,9 @@ copies them to a device buffer that the compiled forward reads.
 
 from __future__ import annotations
 
+import ctypes
+import mmap
+import platform
 from collections.abc import Sequence
 
 import numpy as np
@@ -44,9 +47,15 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+from vllm_torchtpu.worker import cpu_pinning
+
+logger = init_logger(__name__)
 
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
+_MPOL_PREFERRED = 1
+_SYS_MBIND = {"x86_64": 237, "aarch64": 235}
 
 
 def head_range(sizes: Sequence[int], tp: int, rank: int) -> tuple[int, int]:
@@ -148,6 +157,42 @@ class EngramHasher:
         return out
 
 
+def node_local_buffer(nbytes: int) -> mmap.mmap:
+    """Anonymous host memory placed on the NUMA node of this worker's chip.
+
+    The explicit memory policy also keeps the kernel's automatic NUMA
+    balancing, which moves only pages under the default policy, from
+    migrating the pages while the hook gathers from them: on a v6e-8 such
+    migrations stalled one rank's prefill gathers for up to 100 ms.
+    Without a single chip node, or off Linux, the memory keeps the default
+    policy.
+    """
+    buf = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    nodes = {node for node, _ in cpu_pinning.my_chip_devices() if node >= 0}
+    nr = _SYS_MBIND.get(platform.machine())
+    if len(nodes) != 1 or nr is None or nbytes == 0:
+        return buf
+    (node,) = nodes
+    mask = ctypes.c_ulong(1 << node)
+    libc = ctypes.CDLL(None, use_errno=True)
+    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    # mbind(addr, len, mode, nodemask, maxnode, flags), before the first touch.
+    if libc.syscall(
+        nr,
+        ctypes.c_void_p(addr),
+        ctypes.c_ulong(nbytes),
+        _MPOL_PREFERRED,
+        ctypes.byref(mask),
+        ctypes.c_ulong(64),
+        0,
+    ):
+        logger.warning_once(
+            "Hy4-Flash: mbind of the Engram tables failed (errno %d)",
+            ctypes.get_errno(),
+        )
+    return buf
+
+
 class HostEngramTable:
     """One Engram layer's local table rows in host memory."""
 
@@ -162,6 +207,7 @@ class HostEngramTable:
         self.dim = dim
         self.rows: torch.Tensor | None = None
         self._rows_np: np.ndarray | None = None
+        self._buffer: mmap.mmap | None = None
 
     @property
     def num_local_heads(self) -> int:
@@ -172,9 +218,10 @@ class HostEngramTable:
             raise ValueError(f"Invalid Engram table shape {tuple(value.shape)}")
         if value.dtype != torch.bfloat16:
             raise ValueError(f"Only bf16 Engram tables are supported: {value.dtype}")
-        self.rows = (
-            value[self.vocab_start : self.vocab_end].to("cpu").contiguous().clone()
-        )
+        local = value[self.vocab_start : self.vocab_end]
+        self._buffer = node_local_buffer(local.numel() * local.element_size())
+        self.rows = torch.frombuffer(self._buffer, dtype=local.dtype).view(local.shape)
+        self.rows.copy_(local)
         self._rows_np = None
 
     def gather(self, buckets: np.ndarray, out: torch.Tensor) -> None:

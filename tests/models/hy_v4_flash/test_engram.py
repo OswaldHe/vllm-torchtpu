@@ -13,6 +13,8 @@
 # limitations under the License.
 """Hy4-Flash Engram hashing against a per-token port of upstream's kernel."""
 
+import ctypes
+import platform
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,6 +25,7 @@ from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, head_range
 
 VOCAB = 300
 PAD = 7
+_SYS_GET_MEMPOLICY = {"x86_64": 239, "aarch64": 236}
 
 
 def _config():
@@ -125,6 +128,41 @@ def test_table_gather_writes_local_rows(monkeypatch):
     want[2] = weight[[16, 23]]
     torch.testing.assert_close(staging[:, 1 : 1 + 2 * dim], want.view(3, -1))
     assert (staging[:, 0] == 7).all() and (staging[:, 1 + 2 * dim :] == 7).all()
+
+
+@pytest.mark.skipif(
+    platform.system() != "Linux" or platform.machine() not in _SYS_GET_MEMPOLICY,
+    reason="NUMA memory policies are Linux syscalls",
+)
+def test_table_memory_prefers_the_chip_node(monkeypatch):
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(
+        engram.cpu_pinning, "my_chip_devices", lambda: [(0, "0000:00:04.0")]
+    )
+    buf = engram.node_local_buffer(1 << 20)
+    torch.frombuffer(buf, dtype=torch.uint8).fill_(1)
+    mode, nodes = ctypes.c_int(-1), ctypes.c_ulong(0)
+    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    libc = ctypes.CDLL(None, use_errno=True)
+    # get_mempolicy(mode, nodemask, maxnode, addr, MPOL_F_ADDR)
+    err = libc.syscall(
+        _SYS_GET_MEMPOLICY[platform.machine()],
+        ctypes.byref(mode),
+        ctypes.byref(nodes),
+        ctypes.c_ulong(64),
+        ctypes.c_void_p(addr),
+        ctypes.c_ulong(2),
+    )
+    assert err == 0, ctypes.get_errno()
+    assert (mode.value, nodes.value) == (1, 1)  # MPOL_PREFERRED, node 0
+
+
+def test_table_memory_keeps_the_default_policy_without_a_chip(monkeypatch):
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram.cpu_pinning, "my_chip_devices", lambda: [])
+    assert len(engram.node_local_buffer(4096)) == 4096
 
 
 def _gated_update_reference(hidden, proj, live, key_norm, query_norm, gamma, scales):

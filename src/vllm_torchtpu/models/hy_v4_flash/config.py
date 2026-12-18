@@ -28,6 +28,7 @@ from transformers import PretrainedConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -191,6 +192,10 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
             vllm_config.scheduler_config.max_num_seqs * text.num_experts_per_tok
         )
         _default_skip_padded_moe_tokens()
+        # Each worker's threads run on its chip's NUMA node after warmup, next
+        # to its Engram tables (`engram.node_local_buffer`). A default only:
+        # `tpu_cpu_pinning: false` still turns it off.
+        vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
 
 
 def _default_onehot_moe_permute(decode_routes: int) -> None:
