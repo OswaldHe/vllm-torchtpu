@@ -649,6 +649,7 @@ class HYV4FlashForCausalLM(nn.Module):
         # Engram host tables are not parameters; report their parameters.
         for layer in layers:
             if layer.engram_layer is not None:
+                layer.engram_layer.densify()
                 for pname, _ in layer.engram_layer.named_parameters():
                     loaded.add(f"{layer.engram_layer.prefix}.{pname}")
         return loaded

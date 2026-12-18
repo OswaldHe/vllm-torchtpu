@@ -273,6 +273,15 @@ class FlashEngram(nn.Module):
         getattr(self, targets[family]).data[index].copy_(value.to(torch.bfloat16))
         return True
 
+    def densify(self) -> None:
+        """Rebuild each parameter as one dense device buffer.
+
+        `load_weight` fills them row by row; on TPU that leaves each one a
+        strided view, which the runtime re-materializes before every forward.
+        """
+        for param in self.parameters():
+            param.data = param.data.cpu().to(param.device)
+
     def forward(
         self, hidden: torch.Tensor, rows: torch.Tensor, live: torch.Tensor
     ) -> torch.Tensor:
