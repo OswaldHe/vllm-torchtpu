@@ -130,6 +130,17 @@ class ModelHooks:
         """`initialize_kv_cache`, after the runner set its prefill checkpoint
         units and before the cache is allocated."""
 
+    def kv_cache_budget(self, runner: Any, available: int) -> int:
+        """The part of the measured KV budget (`available` bytes) the KV
+        cache may take.
+
+        A model that keeps per-block state outside its KV cache spec (side
+        buffers addressed by the block table) returns less, so the blocks
+        vLLM sizes from the budget leave room for that state.
+        """
+        del runner
+        return available
+
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
         """Top of `_sample_spec_verify_chunk`: the chunk's
         [num_reqs, 1 + K] selected tokens when the model samples it, else

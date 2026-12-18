@@ -62,6 +62,7 @@ from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.model_adapters import model_hooks
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning
@@ -792,6 +793,9 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
+        local_available = model_hooks(self.model_runner).kv_cache_budget(
+            self.model_runner, local_available
+        )
         available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)

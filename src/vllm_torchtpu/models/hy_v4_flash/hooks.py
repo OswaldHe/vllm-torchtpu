@@ -33,6 +33,13 @@ from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks
 logger = init_logger(__name__)
 
 
+def indexpool_bytes_per_token(ratio: int) -> int:
+    """HBM bytes the IndexPool caches of one DSA layer take per KV token."""
+    from vllm_torchtpu.models.hy_v4_flash.indexer import INDEX_DIM
+
+    return INDEX_DIM * 2 + INDEX_DIM * 2 // ratio
+
+
 def _backbone(runner: Any):
     from vllm_torchtpu.models.hy_v4_flash.model import HYV4FlashModel
 
@@ -65,6 +72,37 @@ class HYV4FlashHooks(ModelHooks):
                 num_blocks,
                 block_size,
             )
+
+    def kv_cache_budget(self, runner: Any, available: int) -> int:
+        """Leave room for the IndexPool caches, which hold per-block state
+        outside the MLA KV cache spec (see `on_kv_cache_config`)."""
+        from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+
+        backbone = _backbone(runner)
+        indexers = backbone.indexers()
+        if not indexers:
+            return available
+        config = backbone.config
+        block_size = runner.cache_config.block_size
+        mla_block = PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+            block_size,
+            config.kv_lora_rank + config.qk_rope_head_dim,
+            runner.cache_config.cache_dtype,
+        ) * len(backbone.layers)
+        # Raw keys plus one pooled key per group, bf16.
+        index_block = (
+            len(indexers) * block_size * indexpool_bytes_per_token(indexers[0].ratio)
+        )
+        # One scratch block per indexer cache.
+        budget = available - index_block
+        budget = budget * mla_block // (mla_block + index_block)
+        logger.info(
+            "Hy4-Flash: KV budget %.2f GiB of %.2f GiB; the rest holds the "
+            "IndexPool caches.",
+            budget / 2**30,
+            available / 2**30,
+        )
+        return max(budget, 0)
 
     def try_forward(self, runner: Any, inputs: ForwardInputs) -> tuple | None:
         backbone = _backbone(runner)
