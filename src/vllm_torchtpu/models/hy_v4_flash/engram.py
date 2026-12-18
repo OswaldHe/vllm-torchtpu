@@ -203,7 +203,6 @@ class FlashEngram(nn.Module):
         self,
         config: HYV4FlashTextConfig,
         sizes: Sequence[int],
-        max_tokens: int,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -231,17 +230,6 @@ class FlashEngram(nn.Module):
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
         self.unified_pre_gamma = param(hidden)
-        # Filled on the host side before each forward (`hooks.py`).
-        self.register_buffer(
-            "rows",
-            torch.zeros((max_tokens, self.local_width), dtype=torch.bfloat16),
-            persistent=False,
-        )
-        self.register_buffer(
-            "live",
-            torch.zeros((max_tokens, 1, 1), dtype=torch.bfloat16),
-            persistent=False,
-        )
 
     def load_weight(self, name: str, value: torch.Tensor) -> bool:
         """Load one checkpoint tensor (`name` relative to `engram_layer.`).
@@ -290,11 +278,20 @@ class FlashEngram(nn.Module):
         getattr(self, targets[family]).data[index].copy_(value.to(torch.bfloat16))
         return True
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        """`hidden` is the `[T, hc, hidden]` iHC residual."""
+    def forward(
+        self, hidden: torch.Tensor, rows: torch.Tensor, live: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply the gated update.
+
+        Args:
+            hidden: `[T, hc, hidden]` iHC residual.
+            rows: `[T, local_heads * head_dim]` table rows the runner hook
+                gathered (zero for missing buckets).
+            live: `[T, 1, 1]`, 1 for tokens that have buckets, else 0.
+        """
         num_tokens = hidden.shape[0]
         dtype = hidden.dtype
-        rows = self.rows[:num_tokens].view(num_tokens, -1, self.head_dim)
+        rows = rows.reshape(num_tokens, -1, self.head_dim)
         rows = rows.to(torch.float32)
         rows = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + _FP32_EPS)
         rows = (rows * self.lookup_norm_weight.to(torch.float32)).to(dtype)
@@ -325,5 +322,5 @@ class FlashEngram(nn.Module):
             (gate[..., None] + self.hc_scale_weight.to(torch.float32))
             * signal[:, None, :]
         ).to(dtype)
-        live = self.live[:num_tokens].to(torch.float32)
+        live = live.to(torch.float32)
         return (query + update.to(torch.float32) * live).to(dtype)

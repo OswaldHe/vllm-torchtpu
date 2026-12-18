@@ -74,6 +74,48 @@ def _text_config(vllm_config: VllmConfig) -> HYV4FlashTextConfig:
     return config
 
 
+@functools.cache
+def dense_fp8_supported() -> bool:
+    """Whether dense linears keep the checkpoint's FP8 weights.
+
+    On chips whose MXU has no FP8 path (v6e), XLA runs FP8-weight matmuls at
+    a fraction of HBM bandwidth, so the dense FP8 linears load dequantized to
+    bf16 (`HYV4FlashForCausalLM.load_weights`).
+    """
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.tpu_info import get_tpu_type, is_matmul_supported
+
+    supported = is_matmul_supported(
+        get_tpu_type(), jnp.bfloat16, jnp.float8_e4m3fn
+    ) or is_matmul_supported(get_tpu_type(), jnp.float8_e4m3fn, jnp.float8_e4m3fn)
+    if not supported:
+        logger.info_once(
+            "Hy4-Flash: this TPU has no FP8 matmul; dense FP8 linears load "
+            "dequantized to bf16."
+        )
+    return supported
+
+
+def dequantize_block_fp8(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_size: tuple[int, int] = (128, 128),
+) -> torch.Tensor:
+    """bf16 `weight * scale_inv` for a block-scaled FP8 `[out, in]` weight."""
+    out_dim, in_dim = weight.shape
+    block_out, block_in = block_size
+    if scale_inv.shape != (-(-out_dim // block_out), -(-in_dim // block_in)):
+        raise ValueError(
+            f"Block scales {tuple(scale_inv.shape)} do not match weight "
+            f"{tuple(weight.shape)} with blocks {block_size}"
+        )
+    scale = scale_inv.to(torch.float32)
+    scale = scale.repeat_interleave(block_out, 0)[:out_dim]
+    scale = scale.repeat_interleave(block_in, 1)[:, :in_dim]
+    return (weight.to(torch.float32) * scale).to(torch.bfloat16)
+
+
 def _skipped_modules(vllm_config: VllmConfig) -> frozenset[str]:
     """The checkpoint's unquantized modules, in this model's names."""
     quant = getattr(vllm_config.model_config.hf_config, "quantization_config", None)
@@ -229,9 +271,14 @@ class FlashDecoderLayer(nn.Module):
         self.layer_idx = layer_idx
         skipped = _skipped_modules(vllm_config)
         quant_config = vllm_config.quant_config
-        quant_for = functools.partial(quant_or_none, quant_config, skipped)
+        # Dense linears: FP8 only where the MXU multiplies FP8 (see
+        # `dense_fp8_supported`); the routed experts keep FP8 either way.
+        dense_quant = quant_config if dense_fp8_supported() else None
+        quant_for = functools.partial(quant_or_none, dense_quant, skipped)
         self.engram_index = engram_index
         self.engram_layer = engram
+        # This layer's columns of the backbone's `engram_inputs`.
+        self.engram_columns = (0, 0)
         self.hc_attn_layer = HCLayer(config)
         self.hc_mlp_layer = HCLayer(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -244,9 +291,16 @@ class FlashDecoderLayer(nn.Module):
         else:
             self.mlp = FlashMoE(config, quant_config, quant_for, f"{prefix}.mlp")
 
-    def forward(self, positions: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden: torch.Tensor,
+        engram_inputs: torch.Tensor,
+    ) -> torch.Tensor:
         if self.engram_layer is not None:
-            hidden = self.engram_layer(hidden)
+            start, end = self.engram_columns
+            live = engram_inputs[:, -1:].unsqueeze(-1)
+            hidden = self.engram_layer(hidden, engram_inputs[:, start:end], live)
         x, post = self.hc_attn_layer.hc_pre(hidden)
         x = self.self_attn(positions, self.input_layernorm(x))
         hidden = HCLayer.post(x, hidden, post)
@@ -286,7 +340,6 @@ class HYV4FlashModel(nn.Module):
                 engram = FlashEngram(
                     config,
                     self.hasher.sizes[index],
-                    max_tokens,
                     f"{prefix}.layers.{idx}.engram_layer",
                 )
             layers.append(
@@ -300,6 +353,19 @@ class HYV4FlashModel(nn.Module):
                 )
             )
         self.layers = nn.ModuleList(layers)
+        # Engram inputs of every Engram layer, filled by the runner hook
+        # (`hooks.py`) before each forward in one host-to-device copy: each
+        # layer's gathered table rows, then one liveness column.
+        width = 0
+        for layer in layers:
+            if layer.engram_layer is not None:
+                layer.engram_columns = (width, width + layer.engram_layer.local_width)
+                width += layer.engram_layer.local_width
+        self.register_buffer(
+            "engram_inputs",
+            torch.zeros((max_tokens, width + 1), dtype=torch.bfloat16),
+            persistent=False,
+        )
         self.hc_head = HCHead(config)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
@@ -316,13 +382,21 @@ class HYV4FlashModel(nn.Module):
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         hidden = inputs_embeds.unsqueeze(1).repeat(1, self.hc_mult, 1)
+        engram_inputs = self.engram_inputs[: positions.shape[0]]
         for layer in self.layers:
-            hidden = layer(positions, hidden)
+            hidden = layer(positions, hidden, engram_inputs)
         return self.norm(self.hc_head(hidden))
 
     def engram_layers(self) -> list[FlashEngram]:
         return [
             cast(FlashEngram, layer.engram_layer)
+            for layer in self.layers
+            if layer.engram_layer is not None
+        ]
+
+    def engram_decoder_layers(self) -> list[FlashDecoderLayer]:
+        return [
+            cast(FlashDecoderLayer, layer)
             for layer in self.layers
             if layer.engram_layer is not None
         ]
@@ -391,7 +465,14 @@ class HYV4FlashForCausalLM(nn.Module):
         )
         loaded: set[str] = set()
         layers = self.model.layers
-        for name, value in weights:
+        # FP8 dense weights whose parameter is bf16 wait for their block
+        # scales (either may come first).
+        pending: dict[str, dict[str, torch.Tensor]] = {}
+        quant = getattr(
+            self.vllm_config.model_config.hf_config, "quantization_config", None
+        )
+        block_size = tuple((quant or {}).get("weight_block_size") or (128, 128))
+        for name, value in self._dequantized(weights, params, pending, block_size):
             if name.startswith(_SKIPPED_PREFIXES):
                 continue
             match = _LAYER.match(name)
@@ -431,6 +512,8 @@ class HYV4FlashForCausalLM(nn.Module):
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, value)
                 loaded.add(name)
+        if pending:
+            raise ValueError(f"FP8 weights without scales: {sorted(pending)}")
         missing = [
             layer.engram_layer.prefix
             for layer in layers
@@ -444,6 +527,42 @@ class HYV4FlashForCausalLM(nn.Module):
                 for pname, _ in layer.engram_layer.named_parameters():
                     loaded.add(f"{layer.engram_layer.prefix}.{pname}")
         return loaded
+
+    @staticmethod
+    def _dequantized(
+        weights: Iterable[tuple[str, torch.Tensor]],
+        params: dict[str, nn.Parameter],
+        pending: dict[str, dict[str, torch.Tensor]],
+        block_size: tuple[int, ...],
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Pass `weights` through, pairing each dense FP8 weight that loads
+        into a bf16 parameter with its `weight_scale_inv` and yielding the
+        dequantized weight."""
+        for name, value in weights:
+            base, _, leaf = name.rpartition(".")
+            param = params.get(f"{base}.weight")
+            dequantize = (
+                ".mlp.experts." not in name
+                and leaf in ("weight", "weight_scale_inv")
+                and param is not None
+                and param.dtype == torch.bfloat16
+                and (leaf == "weight_scale_inv" or value.dtype == torch.float8_e4m3fn)
+            )
+            if not dequantize:
+                yield name, value
+                continue
+            parts = pending.setdefault(base, {})
+            parts[leaf] = value
+            if len(parts) == 2:
+                del pending[base]
+                yield (
+                    f"{base}.weight",
+                    dequantize_block_fp8(
+                        parts["weight"],
+                        parts["weight_scale_inv"],
+                        (block_size[0], block_size[1]),
+                    ),
+                )
 
     @staticmethod
     def _load_packed_experts(

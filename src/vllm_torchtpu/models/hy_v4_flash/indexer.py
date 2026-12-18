@@ -228,7 +228,8 @@ def indexpool_topk(
     # 4. Score every visible group, keep the best, expand to positions.
     num_groups = pages_per_seq * groups_per_block
     budget = min(group_topk - 1, num_groups)
-    upper = position // ratio
+    # Padding tokens see no groups.
+    upper = jnp.where(live, position // ratio, 0)
     pad = -num_tokens % chunk_tokens
     num_chunks = (num_tokens + pad) // chunk_tokens
 
@@ -236,22 +237,46 @@ def indexpool_topk(
         x = jnp.pad(x, [(0, pad)] + [(0, 0)] * (x.ndim - 1))
         return x.reshape(num_chunks, chunk_tokens, *x.shape[1:])
 
-    def select(args):
-        q_c, w_c, req_c, upper_c = args
-        pages = jnp.clip(table[req_c], 0, scratch)
-        keys = pool_cache[pages].reshape(chunk_tokens, num_groups, INDEX_DIM)
-        scores = jnp.einsum(
-            "chd,cgd->chg",
-            q_c.astype(jnp.bfloat16),
-            keys,
-            preferred_element_type=jnp.float32,
-        )
+    def top_groups(scores, w_c, upper_c):
         logits = jnp.einsum("chg,ch->cg", jax.nn.relu(scores), w_c)
         visible = jnp.arange(num_groups, dtype=jnp.int32)[None, :] < upper_c[:, None]
         logits = jnp.where(visible, logits, -jnp.inf)
         values, index = jax.lax.top_k(logits, budget)
         chosen = values > -jnp.inf
         return jnp.sort(jnp.where(chosen, index, _BIG), axis=-1)
+
+    def per_token(q_c, w_c, req_c, upper_c):
+        pages = jnp.clip(table[req_c], 0, scratch)
+        keys = pool_cache[pages].reshape(chunk_tokens, num_groups, INDEX_DIM)
+        scores = jnp.einsum(
+            "chd,cgd->chg", q_c, keys, preferred_element_type=jnp.float32
+        )
+        return top_groups(scores, w_c, upper_c)
+
+    def one_request(q_c, w_c, req_c, upper_c):
+        # Every token that sees a group belongs to `req_c[0]`: gather its
+        # keys once (prefill chunks).
+        pages = jnp.clip(table[req_c[0]], 0, scratch)
+        keys = pool_cache[pages].reshape(num_groups, INDEX_DIM)
+        scores = jnp.einsum(
+            "chd,gd->chg", q_c, keys, preferred_element_type=jnp.float32
+        )
+        return top_groups(scores, w_c, upper_c)
+
+    def every_visible(q_c, w_c, req_c, upper_c):
+        # No token sees more groups than the budget: all are selected, in
+        # order (short contexts).
+        index = jnp.arange(budget, dtype=jnp.int32)[None, :]
+        return jnp.where(index < upper_c[:, None], index, _BIG)
+
+    def select(args):
+        q_c, w_c, req_c, upper_c = args
+        q_c = q_c.astype(jnp.bfloat16)
+        single = jnp.all((req_c == req_c[0]) | (upper_c == 0))
+        branch = jnp.where(jnp.max(upper_c) <= budget, 0, jnp.where(single, 1, 2))
+        return jax.lax.switch(
+            branch, (every_visible, one_request, per_token), q_c, w_c, req_c, upper_c
+        )
 
     groups = jax.lax.map(
         select, (chunked(q8), chunked(weights), chunked(request), chunked(upper))

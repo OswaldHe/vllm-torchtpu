@@ -44,7 +44,8 @@ def _backbone(runner: Any):
 
 class HYV4FlashHooks(ModelHooks):
     def __init__(self) -> None:
-        self._staging: dict[int, torch.Tensor] = {}
+        # Host copy of the backbone's `engram_inputs`.
+        self._staging: torch.Tensor | None = None
 
     def on_kv_cache_config(self, runner: Any, kv_cache_config: Any) -> None:
         backbone = _backbone(runner)
@@ -71,33 +72,28 @@ class HYV4FlashHooks(ModelHooks):
         if not engrams:
             return None
         num_tokens = int(inputs.positions.shape[-1])
+        if self._staging is None:
+            self._staging = torch.zeros(
+                backbone.engram_inputs.shape, dtype=torch.bfloat16
+            )
+        staging = self._staging[:num_tokens]
         history, live = self._history(runner, num_tokens)
         if history is None:
-            for engram in engrams:
-                engram.live[:num_tokens].zero_()
-            return None
-        buckets = backbone.hasher.buckets(history)
-        # Upstream updates a token only if it has a bucket (not pad, not
-        # padding); every layer skips the same tokens.
-        live &= (buckets[0] >= 0).any(-1)
-        live_host = torch.from_numpy(live.astype(np.float32)).to(torch.bfloat16)
-        live_host = live_host.view(num_tokens, 1, 1)
-        for index, engram in enumerate(engrams):
-            staging = self._staging_buffer(engram, num_tokens)
-            engram.table.gather(buckets[index], staging)
-            engram.rows[:num_tokens].copy_(staging.to(engram.rows.device))
-            engram.live[:num_tokens].copy_(live_host.to(engram.live.device))
+            staging[:, -1] = 0
+        else:
+            buckets = backbone.hasher.buckets(history)
+            # Upstream updates a token only if it has a bucket (not pad, not
+            # padding); every layer skips the same tokens.
+            live &= (buckets[0] >= 0).any(-1)
+            for layer in backbone.engram_decoder_layers():
+                start, end = layer.engram_columns
+                engram = layer.engram_layer
+                assert engram is not None and layer.engram_index is not None
+                engram.table.gather(buckets[layer.engram_index], staging[:, start:end])
+            staging[:, -1] = torch.from_numpy(live).to(torch.bfloat16)
+        target = backbone.engram_inputs[:num_tokens]
+        target.copy_(staging.to(target.device, non_blocking=True))
         return None
-
-    def _staging_buffer(self, engram: Any, num_tokens: int) -> torch.Tensor:
-        key = id(engram)
-        buffer = self._staging.get(key)
-        if buffer is None or buffer.shape[0] < num_tokens:
-            buffer = torch.empty(
-                (engram.rows.shape[0], engram.local_width), dtype=torch.bfloat16
-            )
-            self._staging[key] = buffer
-        return buffer[:num_tokens]
 
     @staticmethod
     def _history(runner: Any, num_tokens: int) -> tuple[np.ndarray | None, np.ndarray]:

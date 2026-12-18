@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, head_range
 
@@ -102,3 +103,83 @@ def test_head_range_covers_heads(tp):
     ranges = [head_range(sizes, tp, r) for r in range(tp)]
     assert ranges[0][0] == 0 and ranges[-1][1] == len(sizes)
     assert all(a[1] == b[0] and a[0] < a[1] for a, b in zip(ranges, ranges[1:]))
+
+
+def _gated_update_reference(hidden, proj, live, key_norm, query_norm, gamma, scales):
+    """Upstream `_gated_update_kernel`, one (token, channel) at a time."""
+    eps = torch.finfo(torch.float32).eps
+    dim = hidden.shape[-1]
+    hc = hidden.shape[1]
+    out = hidden.clone()
+    for t in range(hidden.shape[0]):
+        if not live[t]:
+            continue
+        value = proj[t, hc].float()
+        signal = gamma.float() * value * torch.rsqrt((value * value).sum() / dim + eps)
+        for c in range(hc):
+            query = hidden[t, c].float()
+            key = proj[t, c].float()
+            key = key * torch.rsqrt((key * key).sum() / dim + eps) * key_norm[c].float()
+            key = key.bfloat16()
+            normed = query * torch.rsqrt((query * query).sum() / dim + eps)
+            normed = (normed * query_norm[c].float()).bfloat16()
+            products = (key.float() * normed.float()).bfloat16()
+            dot = products.float().sum().bfloat16().float()
+            dot = (dot * (1.0 / dim**0.5)).bfloat16().float()
+            magnitude = dot.abs().clamp_min(1e-6).sqrt().bfloat16().float()
+            gate = torch.sigmoid(torch.sign(dot) * magnitude).bfloat16().float()
+            update = ((gate + scales[c].float()) * signal).bfloat16().float()
+            out[t, c] = (query + update).bfloat16()
+    return out
+
+
+def test_gated_update_matches_reference():
+    from unittest import mock
+
+    from vllm_torchtpu.models.hy_v4_flash import engram as engram_module
+
+    config = SimpleNamespace(
+        hidden_size=64,
+        hc_mult=4,
+        engram_n_embed_per_ngram=32,
+        engram_n_head_per_ngram=4,
+    )
+    sizes = [11, 13, 17, 19, 23, 29, 31, 37]
+    with (
+        mock.patch.object(
+            engram_module, "get_tensor_model_parallel_world_size", return_value=1
+        ),
+        mock.patch.object(
+            engram_module, "get_tensor_model_parallel_rank", return_value=0
+        ),
+        mock.patch.object(
+            engram_module, "tensor_model_parallel_all_reduce", side_effect=lambda x: x
+        ),
+    ):
+        layer = engram_module.FlashEngram(config, sizes, "engram")
+        generator = torch.Generator().manual_seed(0)
+        for param in layer.parameters():
+            param.data.normal_(generator=generator)
+        hidden = torch.randn(6, 4, 64, generator=generator).bfloat16()
+        rows = torch.randn(6, layer.local_width, generator=generator).bfloat16()
+        live = torch.tensor([1, 0, 1, 1, 0, 1], dtype=torch.bool)
+        out = layer(hidden, rows, live.to(torch.bfloat16).view(-1, 1, 1))
+
+    # The projection input: per-head RMS-normalized rows (upstream lookup_norm).
+    eps = torch.finfo(torch.float32).eps
+    x = rows.view(6, -1, layer.head_dim).float()
+    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    x = (x * layer.lookup_norm_weight.float()).bfloat16().view(6, -1)
+    proj = torch.nn.functional.linear(
+        x, layer.proj_weight.flatten(0, 1), layer.proj_bias.flatten()
+    ).view(6, 5, 64)
+    expected = _gated_update_reference(
+        hidden,
+        proj,
+        live,
+        layer.key_norm_weight,
+        layer.query_norm_weight,
+        layer.unified_pre_gamma,
+        layer.hc_scale_weight,
+    )
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
