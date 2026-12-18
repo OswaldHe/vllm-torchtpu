@@ -3764,6 +3764,9 @@ class TPUModelRunner(GPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
+        # Input-batch row of this chunk's first request, for model hooks that
+        # read the chunk's host inputs (`ModelHooks.try_forward`).
+        self.chunk_start_index = start_index
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None

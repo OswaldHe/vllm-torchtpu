@@ -69,6 +69,8 @@ class LatentMoE(nn.Module):
             ``latent_size`` is set.
         use_score_correction_bias: Adds the router's
             ``gate.e_score_correction_bias``.
+        swiglu_limit: Clamps the routed experts' SwiGLU inputs (gate to at
+            most, up to within, this limit), as vLLM's ``swiglu_limit``.
     """
 
     def __init__(
@@ -94,6 +96,7 @@ class LatentMoE(nn.Module):
         situ_beta: float | None = None,
         situ_linear_beta: float | None = None,
         min_intermediate_per_partition: int = 128,
+        swiglu_limit: float | None = None,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -199,6 +202,7 @@ class LatentMoE(nn.Module):
                 routed_scaling_factor=routed_scaling_factor,
                 routed_input_transform=self.routed_expert_down_proj,
                 routed_output_transform=routed_output_transform,
+                swiglu_limit=swiglu_limit,
             )
         if padded_intermediate_size != intermediate_size:
             routed_experts = self.experts.routed_experts

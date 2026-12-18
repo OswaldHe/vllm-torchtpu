@@ -1,0 +1,328 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash Engram: frozen hashed n-gram embeddings, host-offloaded.
+
+Upstream vLLM's `hy_v4_flash/common/engram*.py` semantics:
+
+- For each token, the n-grams ending at it (orders 2 and 3) are hashed with a
+  rolling XOR of `token_map[id] * multiplier[shift]` (int64, wrapping); a
+  missing history position (before the sequence start) blocks the rest of the
+  n-gram, which then hashes the pad id. Each of 8 heads per order takes the
+  hash modulo its own prime, offset into one flat table per layer
+  (`[sum(primes), 96]`, about 31.7 GB in bf16 for each of the 4 layers).
+- Tokens equal to `engram_pad_id` get no buckets and pass through.
+- The rows are RMS-normalized per head, projected to `hc_mult` keys plus one
+  value (`[hc+1, hidden]`), and gate a per-stream update of the iHC residual.
+
+The tables do not fit in HBM, so each TP rank keeps its heads' rows (the
+upstream `head_range` split) in host memory. Before each forward the runner
+hook (`hooks.py`) hashes the step's tokens on the host, gathers the rows and
+copies them to a device buffer that the compiled forward reads.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+import torch
+from torch import nn
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
+
+from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+
+_FP32_EPS = float(torch.finfo(torch.float32).eps)
+
+
+def head_range(sizes: Sequence[int], tp: int, rank: int) -> tuple[int, int]:
+    """Upstream's balanced split of hash heads over TP ranks."""
+    if not 1 <= tp <= len(sizes) or not 0 <= rank < tp:
+        raise ValueError("Engram requires at least one complete hash head per TP rank")
+    prefix = np.cumsum([0, *sizes]).tolist()
+    boundaries = [0]
+    for r in range(1, tp):
+        target = prefix[-1] * r / tp
+        candidates = range(boundaries[-1] + 1, len(sizes) - (tp - r) + 1)
+        boundaries.append(min(candidates, key=lambda i: abs(prefix[i] - target)))
+    boundaries.append(len(sizes))
+    return boundaries[rank], boundaries[rank + 1]
+
+
+class EngramHasher:
+    """Host-side n-gram buckets for every Engram layer."""
+
+    def __init__(self, config: HYV4FlashTextConfig) -> None:
+        self.layer_ids = tuple(config.engram_layer_ids or ())
+        self.max_ngram = config.engram_max_ngram_size
+        self.heads = config.engram_n_head_per_ngram
+        self.pad_token_id = config.engram_pad_id
+        self.vocab_size = config.vocab_size
+        self.seed = config.engram_seed
+        groups = config.engram_layer_head_vocab_sizes
+        self.sizes = [
+            [p for order in groups.get(str(i), groups.get(i)) for p in order]
+            for i in self.layer_ids
+        ]
+        self.primes = np.array(self.sizes, dtype=np.int64)
+        self.offsets = np.array(
+            [np.cumsum([0, *sizes[:-1]]) for sizes in self.sizes], dtype=np.int64
+        )
+        self.token_map: np.ndarray | None = None
+        self.multipliers: np.ndarray | None = None
+        self.pad_id = 0
+
+    def load_lookup(self, lookup: np.ndarray) -> None:
+        lookup = np.asarray(lookup, dtype=np.int64)
+        if self.token_map is not None:
+            if not np.array_equal(self.token_map[: lookup.shape[0]], lookup):
+                raise ValueError("Engram layers must share the same token map")
+            return
+        compressed = int(lookup.max()) + 1
+        pad = int(lookup[self.pad_token_id])
+        token_map = np.full(self.vocab_size, pad, dtype=np.int64)
+        token_map[: lookup.shape[0]] = lookup
+        self.token_map = token_map
+        self.pad_id = pad
+        bound = max(1, (np.iinfo(np.int64).max // compressed) // 2)
+        self.multipliers = np.stack(
+            [
+                np.random.default_rng(self.seed + 10007 * layer).integers(
+                    0, bound, size=self.max_ngram, dtype=np.int64
+                )
+                * 2
+                + 1
+                for layer in self.layer_ids
+            ]
+        )
+
+    @property
+    def ready(self) -> bool:
+        return self.token_map is not None
+
+    def buckets(self, history: np.ndarray) -> np.ndarray:
+        """Global buckets of each token's n-grams.
+
+        Args:
+            history: `[T, max_ngram]` int64 ids at positions `p, p-1, ...`;
+                `-1` where the position is before the sequence start.
+
+        Returns:
+            `[layers, T, (max_ngram - 1) * heads]` int64 buckets, `-1` for
+            tokens that get none.
+        """
+        assert self.token_map is not None and self.multipliers is not None
+        num_tokens = history.shape[0]
+        own = history[:, 0]
+        skip = (own < 0) | (own >= self.vocab_size) | (own == self.pad_token_id)
+        out = np.empty(
+            (len(self.layer_ids), num_tokens, (self.max_ngram - 1) * self.heads),
+            dtype=np.int64,
+        )
+        with np.errstate(over="ignore"):
+            for layer in range(len(self.layer_ids)):
+                blocked = np.zeros(num_tokens, dtype=bool)
+                rolling = np.zeros(num_tokens, dtype=np.int64)
+                for shift in range(self.max_ngram):
+                    ids = history[:, shift]
+                    dead = (ids < 0) | (ids >= self.vocab_size)
+                    blocked |= dead
+                    source = self.token_map[np.clip(ids, 0, self.vocab_size - 1)]
+                    value = np.where(blocked, self.pad_id, source)
+                    rolling ^= value * self.multipliers[layer, shift]
+                    if shift == 0:
+                        continue
+                    cols = slice((shift - 1) * self.heads, shift * self.heads)
+                    primes = self.primes[layer, cols]
+                    out[layer, :, cols] = (
+                        np.mod(rolling[:, None], primes[None, :])
+                        + self.offsets[layer, cols][None, :]
+                    )
+        out[:, skip, :] = -1
+        return out
+
+
+class HostEngramTable:
+    """One Engram layer's local table rows in host memory."""
+
+    def __init__(self, sizes: Sequence[int], dim: int) -> None:
+        tp = get_tensor_model_parallel_world_size()
+        self.head_start, self.head_end = head_range(
+            sizes, tp, get_tensor_model_parallel_rank()
+        )
+        self.vocab_start = int(sum(sizes[: self.head_start]))
+        self.vocab_end = int(sum(sizes[: self.head_end]))
+        self.num_embeddings = int(sum(sizes))
+        self.dim = dim
+        self.rows: torch.Tensor | None = None
+
+    @property
+    def num_local_heads(self) -> int:
+        return self.head_end - self.head_start
+
+    def load(self, value: torch.Tensor) -> None:
+        if tuple(value.shape) != (self.num_embeddings, self.dim):
+            raise ValueError(f"Invalid Engram table shape {tuple(value.shape)}")
+        if value.dtype != torch.bfloat16:
+            raise ValueError(f"Only bf16 Engram tables are supported: {value.dtype}")
+        self.rows = (
+            value[self.vocab_start : self.vocab_end].to("cpu").contiguous().clone()
+        )
+
+    def gather(self, buckets: np.ndarray, out: torch.Tensor) -> None:
+        """Rows of `buckets` (`[T, all heads]`) for the local heads into
+        `out` (`[T, local_heads * dim]`, host); missing rows are zero."""
+        assert self.rows is not None
+        local = buckets[:, self.head_start : self.head_end]
+        found = local >= 0
+        index = torch.from_numpy(np.where(found, local - self.vocab_start, 0).ravel())
+        rows = self.rows.index_select(0, index)
+        rows = rows.view(local.shape[0], -1, self.dim)
+        rows[~torch.from_numpy(found)] = 0
+        out.copy_(rows.view(local.shape[0], -1))
+
+
+class FlashEngram(nn.Module):
+    """Device side of one Engram layer: normalize, project, gated update."""
+
+    def __init__(
+        self,
+        config: HYV4FlashTextConfig,
+        sizes: Sequence[int],
+        max_tokens: int,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.hidden_size = config.hidden_size
+        self.hc_mult = config.hc_mult
+        head_dim = config.engram_n_embed_per_ngram // config.engram_n_head_per_ngram
+        self.table = HostEngramTable(sizes, head_dim)
+        self.head_dim = head_dim
+        local_heads = self.table.num_local_heads
+        self.local_width = local_heads * head_dim
+        self.total_width = len(sizes) * head_dim
+        self.rank = get_tensor_model_parallel_rank()
+        hidden, hc = self.hidden_size, self.hc_mult
+
+        def param(*shape: int) -> nn.Parameter:
+            return nn.Parameter(
+                torch.zeros(shape, dtype=torch.bfloat16), requires_grad=False
+            )
+
+        self.proj_weight = param(hc + 1, hidden, self.local_width)
+        self.proj_bias = param(hc + 1, hidden)
+        self.lookup_norm_weight = param(local_heads, head_dim)
+        self.key_norm_weight = param(hc, hidden)
+        self.query_norm_weight = param(hc, hidden)
+        self.hc_scale_weight = param(hc, hidden)
+        self.unified_pre_gamma = param(hidden)
+        # Filled on the host side before each forward (`hooks.py`).
+        self.register_buffer(
+            "rows",
+            torch.zeros((max_tokens, self.local_width), dtype=torch.bfloat16),
+            persistent=False,
+        )
+        self.register_buffer(
+            "live", torch.zeros((max_tokens, 1, 1), dtype=torch.bfloat16),
+            persistent=False,
+        )
+
+    def load_weight(self, name: str, value: torch.Tensor) -> bool:
+        """Load one checkpoint tensor (`name` relative to `engram_layer.`).
+
+        Returns False for a tensor this rank does not keep.
+        """
+        if name == "multi_head_embedding.embedding.weight":
+            self.table.load(value)
+            return True
+        family, _, rest = name.partition(".")
+        hc = self.hc_mult
+        targets = {
+            "key_projs": "proj",
+            "value_proj": "proj",
+            "norm_key": "key_norm_weight",
+            "norm_query": "query_norm_weight",
+            "unified_per_hc_scales": "hc_scale_weight",
+            "lookup_per_head_norms": "lookup_norm_weight",
+        }
+        if family == "unified_pre_gamma":
+            self.unified_pre_gamma.data.copy_(value.to(torch.bfloat16))
+            return True
+        if family not in targets:
+            raise ValueError(f"Unknown Engram weight {name}")
+        if family == "value_proj":
+            index, leaf = hc, rest
+        else:
+            number, _, leaf = rest.partition(".")
+            index = int(number)
+        if family in ("key_projs", "value_proj"):
+            if leaf == "weight":
+                if tuple(value.shape) != (self.hidden_size, self.total_width):
+                    raise ValueError(f"Engram projection shape {tuple(value.shape)}")
+                start = self.table.head_start * self.head_dim
+                self.proj_weight.data[index].copy_(
+                    value[:, start : start + self.local_width].to(torch.bfloat16)
+                )
+            else:
+                bias = value if self.rank == 0 else torch.zeros_like(value)
+                self.proj_bias.data[index].copy_(bias.to(torch.bfloat16))
+            return True
+        if family == "lookup_per_head_norms":
+            if not self.table.head_start <= index < self.table.head_end:
+                return False
+            index -= self.table.head_start
+        getattr(self, targets[family]).data[index].copy_(value.to(torch.bfloat16))
+        return True
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        """`hidden` is the `[T, hc, hidden]` iHC residual."""
+        num_tokens = hidden.shape[0]
+        dtype = hidden.dtype
+        rows = self.rows[:num_tokens].view(num_tokens, -1, self.head_dim)
+        rows = rows.to(torch.float32)
+        rows = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + _FP32_EPS)
+        rows = (rows * self.lookup_norm_weight.to(torch.float32)).to(dtype)
+        proj = torch.nn.functional.linear(
+            rows.view(num_tokens, -1),
+            self.proj_weight.flatten(0, 1),
+            self.proj_bias.flatten(),
+        )
+        proj = tensor_model_parallel_all_reduce(proj)
+        proj = proj.view(num_tokens, self.hc_mult + 1, self.hidden_size)
+        key = proj[:, : self.hc_mult].to(torch.float32)
+        value = proj[:, self.hc_mult].to(torch.float32)
+        query = hidden.to(torch.float32)
+
+        def rms(x: torch.Tensor) -> torch.Tensor:
+            return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + _FP32_EPS)
+
+        key = (rms(key) * self.key_norm_weight.to(torch.float32)).to(dtype)
+        normed_query = (rms(query) * self.query_norm_weight.to(torch.float32)).to(dtype)
+        products = (key.to(torch.float32) * normed_query.to(torch.float32)).to(dtype)
+        dot = products.to(torch.float32).sum(-1).to(dtype).to(torch.float32)
+        dot = (dot * self.hidden_size**-0.5).to(dtype).to(torch.float32)
+        magnitude = torch.sqrt(torch.clamp(dot.abs(), min=1e-6)).to(dtype)
+        gate = torch.sigmoid(torch.sign(dot) * magnitude.to(torch.float32))
+        gate = gate.to(dtype).to(torch.float32)
+        signal = self.unified_pre_gamma.to(torch.float32) * rms(value)
+        update = (
+            (gate[..., None] + self.hc_scale_weight.to(torch.float32))
+            * signal[:, None, :]
+        ).to(dtype)
+        live = self.live[:num_tokens].to(torch.float32)
+        return (query + update.to(torch.float32) * live).to(dtype)

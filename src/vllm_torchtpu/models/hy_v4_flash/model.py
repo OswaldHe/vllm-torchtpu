@@ -1,0 +1,469 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tencent Hy4-Flash (HYV4Flash) text backbone on TPU.
+
+A TPU port of upstream vLLM's `vllm/models/hy_v4_flash` (CUDA only) for the
+text modality:
+
+- iHC residual: 4 parallel residual streams; each sub-block reduces them with
+  sigmoid gates (`hc_pre`) and scatters its output back (`hc_post`); a head
+  (`hc_head`) merges them before the final norm.
+- Attention (`attention.py`): gated MLA with learnable sinks on every layer;
+  sliding-window (512) or IndexPool-selected (2048) positions.
+- MLP: dense SwiGLU on layer 0, else a latent MoE (512 experts, top-16,
+  sigmoid routing with a correction bias, clamped SwiGLU, 1536-dim latent)
+  plus a shared expert; both followed by a sandwich RMSNorm.
+- Engram (`engram.py`) on 4 layers, host-offloaded.
+
+The vision tower and the DFly draft layers in the checkpoint are skipped.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Iterable
+from typing import Any, cast
+
+import torch
+from torch import nn
+from vllm.compilation.decorators import support_torch_compile
+from vllm.config import VllmConfig
+from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.utils import maybe_prefix
+from vllm.sequence import IntermediateTensors
+
+from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
+from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.hy_v4_flash.attention import HyFlashAttention, quant_or_none
+from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
+
+logger = init_logger(__name__)
+
+_SKIPPED_PREFIXES = ("vit.", "model.dfly_layers.", "model.mtp_layers.")
+
+
+def _text_config(vllm_config: VllmConfig) -> HYV4FlashTextConfig:
+    config = vllm_config.model_config.hf_text_config
+    if not isinstance(config, HYV4FlashTextConfig):
+        raise TypeError(
+            "Hy4-Flash needs the TPU HYV4FlashTextConfig; got "
+            f"{type(config).__qualname__}"
+        )
+    return config
+
+
+def _skipped_modules(vllm_config: VllmConfig) -> frozenset[str]:
+    """The checkpoint's unquantized modules, in this model's names."""
+    quant = getattr(vllm_config.model_config.hf_config, "quantization_config", None)
+    names = (quant or {}).get("modules_to_not_convert") or ()
+    return frozenset(n.removeprefix("language_model.model.") for n in names)
+
+
+class HCPre(nn.Module):
+    """iHC reduction gates (`hc_fn`, `hc_scale`, `hc_base`)."""
+
+    def __init__(self, config: HYV4FlashTextConfig) -> None:
+        super().__init__()
+        hc, hidden = config.hc_mult, config.hidden_size
+        self.hc = hc
+        self.magnitude = float(config.hc_magnitude)
+        self.hc_eps = float(config.hc_eps)
+        self.eps = float(config.rms_norm_eps)
+        self.hc_fn = nn.Parameter(
+            torch.zeros(2 * hc, hc * hidden, dtype=torch.float32), requires_grad=False
+        )
+        self.hc_scale = nn.Parameter(
+            torch.zeros(2, dtype=torch.float32), requires_grad=False
+        )
+        self.hc_base = nn.Parameter(
+            torch.zeros(2 * hc, dtype=torch.float32), requires_grad=False
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """`x` `[T, hc, d]` -> (reduced `[T, d]`, post gates `[T, hc]`)."""
+        hc = self.hc
+        flat = x.flatten(1).to(torch.float32)
+        rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.eps)
+        mixes = torch.matmul(flat, self.hc_fn.t()) * rstd
+        pre = torch.sigmoid(mixes[:, :hc] * self.hc_scale[0] + self.hc_base[:hc])
+        pre = pre + self.hc_eps
+        post = torch.sigmoid(mixes[:, hc:] * self.hc_scale[1] + self.hc_base[hc:])
+        post = self.magnitude * post + self.hc_eps
+        y = torch.sum(pre.unsqueeze(-1) * x.to(torch.float32), dim=1)
+        return y.to(x.dtype), post
+
+
+class HCLayer(nn.Module):
+    def __init__(self, config: HYV4FlashTextConfig) -> None:
+        super().__init__()
+        self.hc_pre = HCPre(config)
+
+    @staticmethod
+    def post(
+        out: torch.Tensor, residual: torch.Tensor, post: torch.Tensor
+    ) -> torch.Tensor:
+        y = post.unsqueeze(-1) * out.to(torch.float32).unsqueeze(1)
+        return (y + residual.to(torch.float32)).to(out.dtype)
+
+
+class HCHead(nn.Module):
+    def __init__(self, config: HYV4FlashTextConfig) -> None:
+        super().__init__()
+        hc, hidden = config.hc_mult, config.hidden_size
+        self.hc_eps = float(config.hc_eps)
+        self.eps = float(config.rms_norm_eps)
+        self.hc_head_fn = nn.Parameter(
+            torch.zeros(hc, hc * hidden, dtype=torch.float32), requires_grad=False
+        )
+        self.hc_head_scale = nn.Parameter(
+            torch.zeros(1, dtype=torch.float32), requires_grad=False
+        )
+        self.hc_head_base = nn.Parameter(
+            torch.zeros(hc, dtype=torch.float32), requires_grad=False
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        flat = x.flatten(1).to(torch.float32)
+        rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.eps)
+        mixes = torch.matmul(flat, self.hc_head_fn.t()) * rstd
+        pre = torch.sigmoid(mixes * self.hc_head_scale + self.hc_head_base)
+        pre = pre + self.hc_eps
+        y = torch.sum(pre.unsqueeze(-1) * x.to(torch.float32), dim=1)
+        return y.to(x.dtype)
+
+
+class DenseFeedForward(nn.Module):
+    """Layer 0's dense SwiGLU (not clamped) with the sandwich post-norm."""
+
+    def __init__(self, config: HYV4FlashTextConfig, quant_for, prefix: str) -> None:
+        super().__init__()
+        self.mlp = GatedMLP(
+            config.hidden_size,
+            config.intermediate_size,
+            config.hidden_act,
+            quant_config=quant_for(f"{prefix}.down_proj"),
+            prefix=prefix,
+        )
+        self.post_fc2_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.post_fc2_norm(self.mlp(x))
+
+
+class FlashMoE(nn.Module):
+    """Latent routed experts plus a shared expert, then the sandwich norm."""
+
+    def __init__(
+        self, config: HYV4FlashTextConfig, quant_config, quant_for, prefix: str
+    ) -> None:
+        super().__init__()
+        shared = None
+        if config.n_shared_experts:
+            shared = GatedMLP(
+                config.hidden_size,
+                config.moe_intermediate_size * config.n_shared_experts,
+                config.hidden_act,
+                quant_config=quant_for(f"{prefix}.shared_experts.down_proj"),
+                prefix=f"{prefix}.shared_experts",
+                reduce_results=False,
+            )
+        swiglu_limit = getattr(config, "swiglu_limit", None)
+        self.moe = LatentMoE(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            intermediate_size=config.moe_intermediate_size,
+            hidden_act=config.hidden_act,
+            quant_config=quant_config,
+            prefix=prefix,
+            shared_experts=shared,
+            scoring_func="sigmoid",
+            renormalize=bool(config.norm_topk_prob),
+            routed_scaling_factor=float(config.routed_scaling_factor),
+            use_score_correction_bias=True,
+            latent_size=config.routed_expert_hidden_size,
+            use_grouped_topk=True,
+            num_expert_group=1,
+            topk_group=1,
+            swiglu_limit=float(swiglu_limit) if swiglu_limit else None,
+        )
+        self.combine_output_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.combine_output_norm(self.moe(x))
+
+
+class FlashDecoderLayer(nn.Module):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config: HYV4FlashTextConfig,
+        layer_idx: int,
+        engram_index: int | None,
+        engram: FlashEngram | None,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        skipped = _skipped_modules(vllm_config)
+        quant_config = vllm_config.quant_config
+        quant_for = functools.partial(quant_or_none, quant_config, skipped)
+        self.engram_index = engram_index
+        self.engram_layer = engram
+        self.hc_attn_layer = HCLayer(config)
+        self.hc_mlp_layer = HCLayer(config)
+        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.self_attn = HyFlashAttention(
+            vllm_config, config, layer_idx, quant_for, f"{prefix}.self_attn"
+        )
+        if config.mlp_layer_types[layer_idx] == "dense":
+            self.mlp: nn.Module = DenseFeedForward(config, quant_for, f"{prefix}.mlp")
+        else:
+            self.mlp = FlashMoE(config, quant_config, quant_for, f"{prefix}.mlp")
+
+    def forward(self, positions: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        if self.engram_layer is not None:
+            hidden = self.engram_layer(hidden)
+        x, post = self.hc_attn_layer.hc_pre(hidden)
+        x = self.self_attn(positions, self.input_layernorm(x))
+        hidden = HCLayer.post(x, hidden, post)
+        x, post = self.hc_mlp_layer.hc_pre(hidden)
+        x = self.mlp(self.post_attention_layernorm(x))
+        return HCLayer.post(x, hidden, post)
+
+
+@support_torch_compile(
+    dynamic_arg_dims={"input_ids": 0, "positions": 0, "inputs_embeds": 0}
+)
+class HYV4FlashModel(nn.Module):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = _text_config(vllm_config)
+        self.config = config
+        self.prefix = prefix
+        self.hc_mult = config.hc_mult
+        self.embed_tokens = VocabParallelEmbedding(
+            config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
+        )
+        self.hasher = EngramHasher(config)
+        max_tokens = max(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.scheduler_config.max_num_seqs,
+        )
+        # engram_layer_ids are 1-based; the Engram runs before that layer.
+        engram_layers = {
+            layer_id - 1: index
+            for index, layer_id in enumerate(config.engram_layer_ids or ())
+        }
+        layers = []
+        for idx in range(config.num_hidden_layers):
+            engram = None
+            index = engram_layers.get(idx)
+            if index is not None:
+                engram = FlashEngram(
+                    config,
+                    self.hasher.sizes[index],
+                    max_tokens,
+                    f"{prefix}.layers.{idx}.engram_layer",
+                )
+            layers.append(
+                FlashDecoderLayer(
+                    vllm_config,
+                    config,
+                    idx,
+                    index,
+                    engram,
+                    prefix=f"{prefix}.layers.{idx}",
+                )
+            )
+        self.layers = nn.ModuleList(layers)
+        self.hc_head = HCHead(config)
+        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if inputs_embeds is None:
+            assert input_ids is not None
+            inputs_embeds = self.embed_input_ids(input_ids)
+        hidden = inputs_embeds.unsqueeze(1).repeat(1, self.hc_mult, 1)
+        for layer in self.layers:
+            hidden = layer(positions, hidden)
+        return self.norm(self.hc_head(hidden))
+
+    def engram_layers(self) -> list[FlashEngram]:
+        return [
+            cast(FlashEngram, layer.engram_layer)
+            for layer in self.layers
+            if layer.engram_layer is not None
+        ]
+
+    def indexers(self) -> list[Any]:
+        return [
+            layer.self_attn.compressed_indexer
+            for layer in self.layers
+            if layer.self_attn.compressed_indexer is not None
+        ]
+
+
+class HYV4FlashForCausalLM(nn.Module):
+    """Hy4-Flash causal LM (text only) on TPU."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = _text_config(vllm_config)
+        self.config = config
+        self.vllm_config = vllm_config
+        self.model = HYV4FlashModel(
+            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+        )
+        self.lm_head = ParallelLMHead(
+            config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
+        )
+        self.logits_processor = LogitsProcessor(config.vocab_size)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert intermediate_tensors is None, "Hy4-Flash on TPU rejects PP"
+        return self.model(input_ids, positions, inputs_embeds)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.logits_processor(self.lm_head, hidden_states)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        config = self.config
+        params = dict(self.named_parameters())
+        expert_mapping = fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=config.n_routed_experts,
+        )
+        expert_lookup = {
+            weight_name: (param_name, expert_id, shard_id)
+            for param_name, weight_name, expert_id, shard_id in expert_mapping
+        }
+        stacked = (
+            (".mlp.mlp.gate_up_proj.", ".mlp.gate_proj.", 0),
+            (".mlp.mlp.gate_up_proj.", ".mlp.up_proj.", 1),
+            (".shared_experts.gate_up_proj.", ".shared_experts.gate_proj.", 0),
+            (".shared_experts.gate_up_proj.", ".shared_experts.up_proj.", 1),
+        )
+        loaded: set[str] = set()
+        layers = self.model.layers
+        for name, value in weights:
+            if name.startswith(_SKIPPED_PREFIXES):
+                continue
+            if ".engram_layer." in name:
+                head, _, leaf = name.partition(".engram_layer.")
+                layer = layers[int(head.rsplit(".", 1)[1])]
+                if leaf == "lookup_table":
+                    self.model.hasher.load_lookup(value.numpy())
+                elif layer.engram_layer.load_weight(leaf, value):
+                    loaded.add(f"{head}.engram_layer.{leaf}")
+                continue
+            if ".mlp.experts." in name:
+                self._load_packed_experts(name, value, params, expert_lookup, loaded)
+                continue
+            name = name.replace(".mlp.shared_experts.", ".mlp.moe.shared_experts.")
+            name = name.replace(".mlp.gate.", ".mlp.moe.gate.")
+            name = name.replace(".mlp.routed_expert_", ".mlp.moe.routed_expert_")
+            for param_name, weight_name, shard in stacked:
+                dense = weight_name in (".mlp.gate_proj.", ".mlp.up_proj.")
+                if weight_name in name and (not dense or ".layers.0." in name):
+                    candidate = name.replace(weight_name, param_name)
+                    if candidate in params:
+                        param = params[candidate]
+                        cast(Any, param).weight_loader(param, value, shard)
+                        loaded.add(candidate)
+                        break
+            else:
+                if ".mlp.down_proj." in name and ".mlp.moe." not in name:
+                    name = name.replace(".mlp.down_proj.", ".mlp.mlp.down_proj.")
+                if name not in params:
+                    raise ValueError(f"Unknown Hy4-Flash weight {name}")
+                param = params[name]
+                loader = getattr(param, "weight_loader", default_weight_loader)
+                loader(param, value)
+                loaded.add(name)
+        missing = [
+            layer.engram_layer.prefix
+            for layer in layers
+            if layer.engram_layer is not None and layer.engram_layer.table.rows is None
+        ]
+        if missing or not self.model.hasher.ready:
+            raise ValueError(f"Missing Engram tables or token map: {missing}")
+        # Engram host tables are not parameters; report their parameters.
+        for layer in layers:
+            if layer.engram_layer is not None:
+                for pname, _ in layer.engram_layer.named_parameters():
+                    loaded.add(f"{layer.engram_layer.prefix}.{pname}")
+        return loaded
+
+    @staticmethod
+    def _load_packed_experts(
+        name: str,
+        value: torch.Tensor,
+        params: dict[str, nn.Parameter],
+        expert_lookup: dict[str, tuple[str, int, str]],
+        loaded: set[str],
+    ) -> None:
+        """`experts.gate_up_proj[_scale_inv]` `[E, 2I, H]` and
+        `experts.down_proj[_scale_inv]` `[E, H, I]` -> per-expert loads."""
+        prefix, _, leaf = name.partition(".mlp.experts.")
+        prefix = f"{prefix}.mlp.moe."
+        if leaf.startswith("gate_up_proj"):
+            projections = ("gate_proj", "up_proj")
+        elif leaf.startswith("down_proj"):
+            projections = ("down_proj",)
+        else:
+            raise ValueError(f"Unknown Hy4-Flash expert weight {name}")
+        suffix = "weight_scale_inv" if leaf.endswith("_scale_inv") else "weight"
+        for expert in range(value.shape[0]):
+            pieces = value[expert].chunk(len(projections), dim=-2)
+            for projection, piece in zip(projections, pieces):
+                param_prefix, expert_id, shard = expert_lookup[
+                    f"experts.{expert}.{projection}."
+                ]
+                target = f"{prefix}{param_prefix}{suffix}"
+                param = params[target]
+                cast(Any, param).weight_loader(
+                    param, piece, target, shard_id=shard, expert_id=expert_id
+                )
+                loaded.add(target)
