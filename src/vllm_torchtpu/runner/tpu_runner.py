@@ -3297,27 +3297,15 @@ class TPUModelRunner(GPUModelRunner):
         self._modify_prev_results()
         self._pre_async_results = None
 
-    def _modify_prev_results(self):
-        if self._pre_async_results is None:
-            return
-
-        pre_req_ids = self._pre_async_results.req_ids
-        pre_request_seq_lens = self._pre_async_results.request_seq_lens
-        pre_discard_sampled_tokens_req_indices = (
-            self._pre_async_results.discard_sampled_tokens_req_indices
-        )
-        # Per-request draft count from the previous step (keyed by the
-        # request_seq_lens index); sizes the optimistic-placeholder rollback
-        # below. None/absent -> 0 drafts (non-spec or a non-spec mixed chunk).
-        pre_num_draft_per_req = self._pre_async_results.num_draft_per_req
-
-        # Wait even when there is nothing to roll back: every caller drops or
-        # replaces these results afterwards, and on non-output TP ranks they can
-        # be the only owner of the in-flight D2H copy.
-        pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
+    def _prev_async_sampled_token_ids(self) -> list[list[int]]:
+        """The previous async step's sampled tokens per request (empty for a
+        discarded one), after waiting for their D2H copy."""
+        pre = self._pre_async_results
+        assert pre is not None
+        pre_next_tokens_cpu = pre.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
-        pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
+        pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre.req_ids)]
         max_gen_len = pre_next_tokens_cpu.shape[-1]
 
         if max_gen_len == 1:
@@ -3329,8 +3317,53 @@ class TPUModelRunner(GPUModelRunner):
                 seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
             ]
 
-        for i in pre_discard_sampled_tokens_req_indices:
+        for i in pre.discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
+        return valid_sampled_token_ids
+
+    def write_prev_async_token_ids(self) -> None:
+        """Write the previous async step's sampled tokens into
+        `input_batch.token_ids_cpu` now, waiting for their D2H copy.
+
+        Under async scheduling those slots hold stale ids until the next
+        `sample_tokens` settles the step, after this step's forward. A model
+        hook that hashes host token ids before the forward calls this first.
+        It writes the slots and values `_modify_prev_results` writes later and
+        leaves the request state to it.
+        """
+        pre = self._pre_async_results
+        if pre is None:
+            return
+        sampled = self._prev_async_sampled_token_ids()
+        batch = self.input_batch
+        for pre_req_idx, _req_state, _seq_len, req_id in pre.request_seq_lens:
+            ids = sampled[pre_req_idx]
+            row = batch.req_id_to_index.get(req_id)
+            if not ids or row is None:
+                continue
+            # The previous step appended 1 + num_draft optimistic placeholders.
+            n_placeholder = 1 + (
+                pre.num_draft_per_req.get(pre_req_idx, 0)
+                if pre.num_draft_per_req
+                else 0
+            )
+            start = int(batch.num_tokens_no_spec[row]) - n_placeholder
+            batch.token_ids_cpu[row, start : start + len(ids)] = ids
+
+    def _modify_prev_results(self):
+        if self._pre_async_results is None:
+            return
+
+        pre_request_seq_lens = self._pre_async_results.request_seq_lens
+        # Per-request draft count from the previous step (keyed by the
+        # request_seq_lens index); sizes the optimistic-placeholder rollback
+        # below. None/absent -> 0 drafts (non-spec or a non-spec mixed chunk).
+        pre_num_draft_per_req = self._pre_async_results.num_draft_per_req
+
+        # Wait even when there is nothing to roll back: every caller drops or
+        # replaces these results afterwards, and on non-output TP ranks they can
+        # be the only owner of the in-flight D2H copy.
+        valid_sampled_token_ids = self._prev_async_sampled_token_ids()
 
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]

@@ -18,6 +18,8 @@
 - `try_forward`: before every forward, hashes the chunk's n-grams on the host,
   gathers the local Engram rows and copies them to the device buffers that the
   compiled forward reads. It always returns None (the stock forward runs).
+  Under async scheduling a decode token was sampled by the previous step,
+  still in flight, so the hook first waits for that step's sampled tokens.
 """
 
 from __future__ import annotations
@@ -114,6 +116,9 @@ class HYV4FlashHooks(ModelHooks):
                 backbone.engram_inputs.shape, dtype=torch.bfloat16
             )
         staging = self._staging[:num_tokens]
+        # The ids `_history` reads must include the tokens the previous async
+        # step sampled; the runner settles them only after this forward.
+        runner.write_prev_async_token_ids()
         history, live = self._history(runner, num_tokens)
         if history is None:
             staging[:, -1] = 0
