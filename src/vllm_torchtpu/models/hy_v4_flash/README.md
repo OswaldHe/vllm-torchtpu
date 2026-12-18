@@ -68,10 +68,26 @@ The setup was the one above, with `--num-gpu-blocks-override 240` and
 | 8k / 1k | 32 | 96 | 403 | 3631 | 13049 | 60.0 | 74.6 |
 
 With 240 blocks of 1,024 tokens, the KV cache holds 26 requests of 8k / 1k,
-so at concurrency 32 some requests queue (see the TTFT). Without the
-override, the default sizing gives 287 blocks. Prefill is dominated by the sparse MLA
-kernel's per-token KV gather (`sc_dsa_gather`, about 44 % of an 8k prefill):
-every query token gathers its 512 (sliding-window) or 2,048 (DSA) positions.
+so at concurrency 32 some requests queue (see the TTFT). The default sizing
+(no override) gives 287 blocks, or 31 such requests: at 8k / 1k, concurrency
+32, it reached 425 output tok/s with a 4.2 s median TTFT.
+
+Prefill is dominated by the sparse MLA kernel's per-token KV gather
+(`sc_dsa_gather`, about 44 % of an 8k prefill): every query token gathers
+its 512 (sliding-window) or 2,048 (DSA) positions.
+
+### Accuracy (v6e-8, `reasoning_effort=no_think`)
+
+| Benchmark | Protocol | Score | Model card (Base) |
+| :--- | :--- | ---: | ---: |
+| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.4 / 82.9 | 71.1 (5-shot) |
+| ARC-Challenge | 1,172 questions, 0-shot | 96.8 | 95.0 (0-shot) |
+| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 80.3 | 69.8 (5-shot) |
+
+The model card reports these benchmarks for the Base model only, so the
+instruct checkpoint scoring above them is expected; a broken port scores far
+below. The U-MATH judge saw every `\boxed{}` answer and the problem; an
+earlier judge pass that saw only the last box gave 76.7.
 
 ## Limitations
 
@@ -82,6 +98,6 @@ every query token gathers its 512 (sliding-window) or 2,048 (DSA) positions.
 - No reasoning parser: in `reasoning_effort=high` mode the reasoning and its
   closing `</think:opensource>` tag arrive in `content`.
 - The IndexPool caches live outside the MLA KV cache spec; the
-  `kv_cache_budget` runner hook sets aside their share (about 12 % of the KV
-  budget at TP8). They are not covered by KV offloading or disaggregated
+  `kv_cache_budget` runner hook sets aside their share (about 12.5 % of the
+  KV budget at TP8). They are not covered by KV offloading or disaggregated
   serving.
