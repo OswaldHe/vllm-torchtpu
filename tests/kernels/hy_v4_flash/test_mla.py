@@ -1,0 +1,215 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU tests of the Hy4-Flash cache writer and masked MLA kernel.
+
+The reference is float32 numpy over the same FP8 values: `write_kv` must
+leave the caches byte-identical to a direct quantize-and-store, and
+`hy4_flash_mla` must match a dense softmax (with the sink in the
+denominator) over the keys each token may see.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.hy_v4_flash import kv_write, mla
+
+pytestmark = pytest.mark.tpu_test
+
+PAGE = 256
+PAGES_PER_SEQ = 8
+PAGES = 48
+SLOTS = 8
+# (kv_len, q_len): two decodes, then prefill chunks (one starts mid-page and
+# mid-rope-tile, one is a whole first chunk).
+REQUESTS = [(700, 1), (1801, 1), (1500, 300), (1290, 515), (5, 5)]
+NUM_TOKENS = 1152
+SCALE = 256**-0.5
+
+
+def _fp8_bytes(x):
+    x8 = jnp.asarray(x, jnp.float32).astype(jnp.float8_e4m3fn)
+    return np.asarray(jax.lax.bitcast_convert_type(x8, jnp.uint8))
+
+
+def _fp8_values(u8):
+    x8 = jax.lax.bitcast_convert_type(jnp.asarray(u8), jnp.float8_e4m3fn)
+    return np.asarray(x8.astype(jnp.float32))
+
+
+class _Batch:
+    def __init__(self, seed):
+        rng = np.random.default_rng(seed)
+        self.rng = rng
+        self.seq_lens = np.zeros(SLOTS, np.int32)
+        self.starts = np.zeros(SLOTS + 1, np.int32)
+        for i, (kv, q) in enumerate(REQUESTS):
+            self.seq_lens[i] = kv
+            self.starts[i + 1] = self.starts[i] + q
+        self.starts[len(REQUESTS) + 1 :] = self.starts[len(REQUESTS)]
+        self.total = int(self.starts[len(REQUESTS)])
+        perm = rng.permutation(PAGES - 1)
+        self.tables = np.zeros((SLOTS, PAGES_PER_SEQ), np.int32)
+        for i in range(len(REQUESTS)):
+            self.tables[i] = perm[i * PAGES_PER_SEQ : (i + 1) * PAGES_PER_SEQ]
+        self.meta = [
+            jnp.asarray(self.seq_lens),
+            jnp.asarray(self.tables.reshape(-1)),
+            jnp.asarray(self.starts),
+            jnp.asarray([2, len(REQUESTS), len(REQUESTS)], jnp.int32),
+        ]
+        # Latents of every position; earlier positions are already cached.
+        self.latent = [
+            (rng.standard_normal((kv, 512)) * 2).astype(np.float32)
+            for kv, _ in REQUESTS
+        ]
+        self.pe = [
+            rng.standard_normal((kv, 64)).astype(np.float32) for kv, _ in REQUESTS
+        ]
+        self.nope = rng.integers(0, 256, (PAGES, PAGE, 512)).astype(np.uint8)
+        self.rope = rng.integers(0, 256, (PAGES, PAGE, 128)).astype(np.uint8)
+        for i, (kv, q) in enumerate(REQUESTS):
+            for pos in range(kv - q):
+                self._store(i, pos, self.latent[i][pos], self.pe[i][pos])
+        self.kv_c = np.zeros((NUM_TOKENS, 512), np.float32)
+        self.k_pe = np.zeros((NUM_TOKENS, 64), np.float32)
+        for i, (kv, q) in enumerate(REQUESTS):
+            self.kv_c[self.starts[i] : self.starts[i + 1]] = self.latent[i][kv - q :]
+            self.k_pe[self.starts[i] : self.starts[i + 1]] = self.pe[i][kv - q :]
+
+    def slot(self, i, pos):
+        return self.tables[i, pos // PAGE], pos % PAGE
+
+    def _store(self, i, pos, latent, pe):
+        page, slot = self.slot(i, pos)
+        self.nope[page, slot] = _fp8_bytes(latent)
+        self.rope[page, slot, :64] = _fp8_bytes(pe)
+        self.rope[page, slot, 64:] = 0
+
+    def caches(self):
+        return (
+            jnp.asarray(self.nope.reshape(PAGES, PAGE, 4, 128)),
+            jnp.asarray(self.rope.reshape(PAGES, PAGE // 4, 4, 128)),
+        )
+
+
+def _write(batch):
+    kv_c = jnp.asarray(batch.kv_c, jnp.bfloat16)
+    k_pe = jnp.asarray(batch.k_pe, jnp.bfloat16)
+    nope, rope = jax.jit(kv_write.write_kv, donate_argnums=(0, 1))(
+        *batch.caches(), kv_c, k_pe, *batch.meta
+    )
+    # The expected caches: this step's (bf16-rounded) latents stored.
+    kv_c, k_pe = np.asarray(kv_c, np.float32), np.asarray(k_pe, np.float32)
+    for i, (kv, q) in enumerate(REQUESTS):
+        for j, pos in enumerate(range(kv - q, kv)):
+            t = batch.starts[i] + j
+            batch._store(i, pos, kv_c[t], k_pe[t])
+    return nope, rope
+
+
+def test_write_kv_matches_direct_store():
+    batch = _Batch(0)
+    untouched = np.setdiff1d(np.arange(PAGES), batch.tables[: len(REQUESTS)])
+    nope, rope = _write(batch)
+    nope = np.asarray(nope).reshape(PAGES, PAGE, 512)
+    rope = np.asarray(rope).reshape(PAGES, PAGE, 128)
+    # Every cached position; slots past a request's length may change (the
+    # kernel rewrites whole four-token rope tiles).
+    for i, (kv, _) in enumerate(REQUESTS):
+        pages, slots = batch.slot(i, np.arange(kv))
+        np.testing.assert_array_equal(nope[pages, slots], batch.nope[pages, slots])
+        np.testing.assert_array_equal(rope[pages, slots], batch.rope[pages, slots])
+    np.testing.assert_array_equal(nope[untouched], batch.nope[untouched])
+    np.testing.assert_array_equal(rope[untouched], batch.rope[untouched])
+
+
+def _reference(batch, q_nope, q_pe, sinks, visible):
+    out = np.zeros(q_nope.shape, np.float32)
+    for i, (kv, q) in enumerate(REQUESTS):
+        keys = np.arange(kv)
+        pages, slots = batch.tables[i, keys // PAGE], keys % PAGE
+        k_nope = _fp8_values(batch.nope[pages, slots])
+        k_pe = _fp8_values(batch.rope[pages, slots, :64])
+        for j in range(q):
+            t, pos = batch.starts[i] + j, kv - q + j
+            m = (keys <= pos) & visible(t, pos, keys)
+            s = (q_nope[t] @ k_nope[m].T + q_pe[t] @ k_pe[m].T) * SCALE
+            top = s.max(1, keepdims=True)
+            e = np.exp(s - top)
+            denom = e.sum(1, keepdims=True) + np.exp(sinks[:, None] - top)
+            out[t] = (e @ k_nope[m]) / denom
+    return out
+
+
+@pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
+def test_mla_matches_reference(dsa):
+    batch = _Batch(1)
+    nope, rope = _write(batch)
+    heads = 4 if dsa else 8
+    rng = batch.rng
+    q_nope = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 512)) * 0.05, jnp.bfloat16
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
+    )
+    sinks = rng.standard_normal(heads).astype(np.float32)
+    words = None
+    window = 512
+    if dsa:
+        # Random groups before each token's own, plus its own (the tail).
+        groups = {}
+        bits = np.zeros((NUM_TOKENS, 1, 128), np.uint32)
+        for i, (kv, q) in enumerate(REQUESTS):
+            for j in range(q):
+                t, pos = batch.starts[i] + j, kv - q + j
+                g = np.arange(pos // 4)
+                chosen = set(g[rng.random(len(g)) < 0.3].tolist()) | {pos // 4}
+                for c in chosen:
+                    bits[t, 0, c // 32] |= np.uint32(1 << (c % 32))
+                groups[t] = np.asarray(sorted(chosen))
+        words = jnp.asarray(bits.view(np.int32))
+
+        def visible(t, pos, keys):
+            return np.isin(keys // 4, groups[t])
+
+    else:
+
+        def visible(t, pos, keys):
+            return keys > pos - window
+
+    got = jax.jit(
+        lambda *a: mla.hy4_flash_mla(
+            *a,
+            window=None if dsa else window,
+            sm_scale=SCALE,
+            decode_bkv=PAGE,
+            prefill_bkv=PAGE,
+        )
+    )(q_nope, q_pe, nope, rope, *batch.meta, jnp.asarray(sinks), words)
+    got = np.asarray(got, np.float32)
+    want = _reference(
+        batch,
+        np.asarray(q_nope, np.float32),
+        np.asarray(q_pe, np.float32),
+        sinks,
+        visible,
+    )
+    total = batch.total
+    rel = np.linalg.norm(got[:total] - want[:total]) / np.linalg.norm(want[:total])
+    assert rel < 1e-2, rel
+    np.testing.assert_allclose(got[:total], want[:total], atol=0.05, rtol=0)
+    assert (got[total:] == 0).all()
