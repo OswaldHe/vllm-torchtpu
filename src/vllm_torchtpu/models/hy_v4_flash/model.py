@@ -36,8 +36,10 @@ import re
 from collections.abc import Iterable
 from typing import Any, cast
 
+import jax
 import torch
 from torch import nn
+from torch.tpu import pallas
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
@@ -51,6 +53,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
 from vllm_torchtpu.logger import init_logger
@@ -123,16 +126,76 @@ def _skipped_modules(vllm_config: VllmConfig) -> frozenset[str]:
     return frozenset(n.removeprefix("language_model.model.") for n in names)
 
 
+_HC_OPS: dict[str, Any] = {}
+
+
+def _hc_op(config: HYV4FlashTextConfig, add: bool):
+    """The fused iHC op (`kernels/hy_v4_flash/hc.py`), with or without adding
+    the previous block's output to the streams first."""
+    key = f"pallas::hy_v4_flash_hc_{'add_mix' if add else 'mix'}"
+    op = _HC_OPS.get(key)
+    if op is not None:
+        return op
+    hc = config.hc_mult
+    mix = functools.partial(
+        hc_kernel.hc_mix,
+        hc_rms_eps=float(config.rms_norm_eps),
+        hc_eps=float(config.hc_eps),
+        magnitude=float(config.hc_magnitude),
+        norm_eps=float(config.rms_norm_eps),
+    )
+    if add:
+
+        def run(
+            hidden: jax.Array,
+            out: jax.Array,
+            post: jax.Array,
+            hc_fn: jax.Array,
+            hc_scale: jax.Array,
+            hc_base: jax.Array,
+            weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return mix(hidden, out, post, hc_fn, hc_scale, hc_base, weight)
+
+        def fake(hidden, out, post, *args):
+            return (
+                torch.empty_like(hidden),
+                torch.empty_like(out),
+                torch.empty_like(post),
+            )
+
+    else:
+
+        def run(  # type: ignore[misc]
+            hidden: jax.Array,
+            hc_fn: jax.Array,
+            hc_scale: jax.Array,
+            hc_base: jax.Array,
+            weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            _, x, post = mix(hidden, None, None, hc_fn, hc_scale, hc_base, weight)
+            return x, post
+
+        def fake(hidden, *args):  # type: ignore[misc]
+            tokens = hidden.shape[0]
+            return (
+                hidden.new_empty((tokens, hidden.shape[1] // hc)),
+                hidden.new_empty((tokens, hc), dtype=torch.float32),
+            )
+
+    op = pallas.jax_op(key, run)
+    op.register_fake(fake)
+    _HC_OPS[key] = op
+    return op
+
+
 class HCPre(nn.Module):
-    """iHC reduction gates (`hc_fn`, `hc_scale`, `hc_base`)."""
+    """iHC reduction gates (`hc_fn`, `hc_scale`, `hc_base`); `HCLayer.mix`
+    applies them with the fused kernel."""
 
     def __init__(self, config: HYV4FlashTextConfig) -> None:
         super().__init__()
         hc, hidden = config.hc_mult, config.hidden_size
-        self.hc = hc
-        self.magnitude = float(config.hc_magnitude)
-        self.hc_eps = float(config.hc_eps)
-        self.eps = float(config.rms_norm_eps)
         self.hc_fn = nn.Parameter(
             torch.zeros(2 * hc, hc * hidden, dtype=torch.float32), requires_grad=False
         )
@@ -143,24 +206,29 @@ class HCPre(nn.Module):
             torch.zeros(2 * hc, dtype=torch.float32), requires_grad=False
         )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """`x` `[T, hc, d]` -> (reduced `[T, d]`, post gates `[T, hc]`)."""
-        hc = self.hc
-        flat = x.flatten(1).to(torch.float32)
-        rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.eps)
-        mixes = torch.matmul(flat, self.hc_fn.t()) * rstd
-        pre = torch.sigmoid(mixes[:, :hc] * self.hc_scale[0] + self.hc_base[:hc])
-        pre = pre + self.hc_eps
-        post = torch.sigmoid(mixes[:, hc:] * self.hc_scale[1] + self.hc_base[hc:])
-        post = self.magnitude * post + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.to(torch.float32), dim=1)
-        return y.to(x.dtype), post
-
 
 class HCLayer(nn.Module):
     def __init__(self, config: HYV4FlashTextConfig) -> None:
         super().__init__()
         self.hc_pre = HCPre(config)
+        self._add_op = _hc_op(config, add=True)
+        self._mix_op = _hc_op(config, add=False)
+
+    def mix(
+        self,
+        hidden: torch.Tensor,
+        norm: RMSNorm,
+        pending: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`HCPre` and `norm` on the streams `[T, hc * d]`, after adding the
+        previous block's `(out, post)` if pending: (streams, `norm(x)`, post).
+        """
+        pre = self.hc_pre
+        weights = (pre.hc_fn, pre.hc_scale, pre.hc_base, norm.weight)
+        if pending is None:
+            x, post = self._mix_op(hidden, *weights)
+            return hidden, x, post
+        return self._add_op(hidden, *pending, *weights)
 
     @staticmethod
     def post(
@@ -269,6 +337,7 @@ class FlashDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        self.hidden_size = config.hidden_size
         skipped = _skipped_modules(vllm_config)
         quant_config = vllm_config.quant_config
         # Dense linears: FP8 only where the MXU multiplies FP8 (see
@@ -296,17 +365,29 @@ class FlashDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden: torch.Tensor,
         engram_inputs: torch.Tensor,
-    ) -> torch.Tensor:
+        pending: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """One layer on the streams `[T, hc * d]`.
+
+        `pending` is the previous layer's MLP output and post gates, not yet
+        added to the streams; this layer's are returned the same way, so each
+        addition fuses into the next iHC mix.
+        """
         if self.engram_layer is not None:
+            streams = hidden.view(hidden.shape[0], -1, self.hidden_size)
+            if pending is not None:
+                streams = HCLayer.post(pending[0], streams, pending[1])
+                pending = None
             start, end = self.engram_columns
             live = engram_inputs[:, -1:].unsqueeze(-1)
-            hidden = self.engram_layer(hidden, engram_inputs[:, start:end], live)
-        x, post = self.hc_attn_layer.hc_pre(hidden)
-        x = self.self_attn(positions, self.input_layernorm(x))
-        hidden = HCLayer.post(x, hidden, post)
-        x, post = self.hc_mlp_layer.hc_pre(hidden)
-        x = self.mlp(self.post_attention_layernorm(x))
-        return HCLayer.post(x, hidden, post)
+            streams = self.engram_layer(streams, engram_inputs[:, start:end], live)
+            hidden = streams.flatten(1)
+        hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
+        x = self.self_attn(positions, x)
+        hidden, x, post = self.hc_mlp_layer.mix(
+            hidden, self.post_attention_layernorm, (x, post)
+        )
+        return hidden, (self.mlp(x), post)
 
 
 @support_torch_compile(
@@ -381,11 +462,15 @@ class HYV4FlashModel(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
-        hidden = inputs_embeds.unsqueeze(1).repeat(1, self.hc_mult, 1)
+        hidden = inputs_embeds.repeat(1, self.hc_mult)
         engram_inputs = self.engram_inputs[: positions.shape[0]]
+        pending = None
         for layer in self.layers:
-            hidden = layer(positions, hidden, engram_inputs)
-        return self.norm(self.hc_head(hidden))
+            hidden, pending = layer(positions, hidden, engram_inputs, pending)
+        streams = hidden.view(hidden.shape[0], self.hc_mult, -1)
+        assert pending is not None
+        streams = HCLayer.post(pending[0], streams, pending[1])
+        return self.norm(self.hc_head(streams))
 
     def engram_layers(self) -> list[FlashEngram]:
         return [

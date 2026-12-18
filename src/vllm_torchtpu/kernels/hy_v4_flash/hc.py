@@ -1,0 +1,204 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash iHC stream mixing in one pass over the residual streams.
+
+The model keeps `hc` residual streams, `[T, hc * d]` bf16. Around each
+attention and MLP block it
+
+1. adds the previous block's output to every stream, scaled per stream by
+   that block's post gates: `h_i = bf16(post_i * out + h_i)` (optional);
+2. computes the iHC gates from the RMS-normalized streams:
+   `mixes = (flat(h) @ hc_fn.T) * rsqrt(mean(flat(h)^2) + hc_rms_eps)`,
+   `pre = sigmoid(mixes[:hc] * scale_0 + base[:hc]) + hc_eps`,
+   `post = magnitude * sigmoid(mixes[hc:] * scale_1 + base[hc:]) + hc_eps`;
+3. reduces the streams, `y = bf16(sum_i pre_i * h_i)`, and applies the
+   block's RMSNorm: `x = bf16(y * rsqrt(mean(y^2) + eps) * weight)` in f32.
+
+`hc_mix` returns the updated streams, `x` and `post`, for a grid over
+token blocks.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+DEFAULT_BLOCK_TOKENS = 64
+_HIGHEST = lax.Precision.HIGHEST
+
+
+def _mix(
+    streams,
+    fn_ref,
+    scale_ref,
+    base_ref,
+    w_ref,
+    x_ref,
+    post_ref,
+    *,
+    hc_rms_eps,
+    hc_eps,
+    magnitude,
+    norm_eps,
+):
+    """Gates from f32 `streams` (each `[bt, d]`); writes `x` and `post`."""
+    dim = streams[0].shape[1]
+    sumsq = jnp.zeros((streams[0].shape[0], 1), jnp.float32)
+    mixes = jnp.zeros((streams[0].shape[0], fn_ref.shape[0]), jnp.float32)
+    for i, h in enumerate(streams):
+        sumsq += jnp.sum(h * h, axis=1, keepdims=True)
+        mixes += lax.dot_general(
+            h,
+            fn_ref[:, pl.ds(i * dim, dim)],
+            (((1,), (1,)), ((), ())),
+            precision=_HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+    hc = len(streams)
+    rstd = lax.rsqrt(sumsq / (hc * dim) + hc_rms_eps)
+    gates = jax.nn.sigmoid(mixes * rstd * scale_ref[...] + base_ref[...])
+    pre = gates[:, :hc] + hc_eps
+    post_ref[...] = magnitude * gates[:, hc:] + hc_eps
+
+    y = pre[:, :1] * streams[0]
+    for i in range(1, hc):
+        y += pre[:, i : i + 1] * streams[i]
+    y = y.astype(x_ref.dtype).astype(jnp.float32)
+    var = jnp.mean(y * y, axis=1, keepdims=True)
+    x = y * lax.rsqrt(var + norm_eps) * w_ref[...].astype(jnp.float32)
+    x_ref[...] = x.astype(x_ref.dtype)
+
+
+def _mix_kernel(h_ref, *refs, hc, **kw):
+    dim = h_ref.shape[1] // hc
+    streams = [h_ref[:, pl.ds(i * dim, dim)].astype(jnp.float32) for i in range(hc)]
+    _mix(streams, *refs, **kw)
+
+
+def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, **kw):
+    fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
+    dim = h_ref.shape[1] // hc
+    out = out_ref[...].astype(jnp.float32)
+    gate = post_in_ref[...]
+    streams = []
+    for i in range(hc):
+        h = h_ref[:, pl.ds(i * dim, dim)]
+        h = (gate[:, i : i + 1] * out + h.astype(jnp.float32)).astype(h.dtype)
+        h_out_ref[:, pl.ds(i * dim, dim)] = h
+        streams.append(h.astype(jnp.float32))
+    _mix(streams, fn_ref, scale_ref, base_ref, w_ref, x_ref, post_ref, **kw)
+
+
+def hc_mix(
+    hidden: jax.Array,
+    out: jax.Array | None,
+    post: jax.Array | None,
+    hc_fn: jax.Array,
+    hc_scale: jax.Array,
+    hc_base: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    hc_rms_eps: float,
+    hc_eps: float,
+    magnitude: float,
+    norm_eps: float,
+    block_tokens: int = DEFAULT_BLOCK_TOKENS,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Add the previous block's output (if any), gate and reduce the streams.
+
+    Args:
+        hidden: `[T, hc * d]` bf16 residual streams.
+        out: `[T, d]` previous block output, or None to skip step 1.
+        post: `[T, hc]` f32 post gates for `out`.
+        hc_fn: `[2 * hc, hc * d]` f32 gate projection.
+        hc_scale: `[2]` f32: pre and post scales.
+        hc_base: `[2 * hc]` f32 biases.
+        norm_weight: `[d]` RMSNorm weight.
+        interpret: Run the Pallas interpreter (CPU tests).
+
+    Returns:
+        (streams `[T, hc * d]` (`hidden` itself without `out`), normalized
+        reduction `x` `[T, d]`, post gates `[T, hc]` f32).
+    """
+    tokens, width = hidden.shape
+    two_hc = hc_fn.shape[0]
+    hc = two_hc // 2
+    dim = width // hc
+    if hc_fn.shape[1] != width or norm_weight.shape != (dim,):
+        raise ValueError("hc_fn / norm_weight do not match the streams")
+    bt = min(block_tokens, tokens)
+    grid = (pl.cdiv(tokens, bt),)
+    scale = jnp.repeat(hc_scale.astype(jnp.float32), hc)[None, :]
+    base = hc_base.astype(jnp.float32)[None, :]
+    weight = norm_weight[None, :]
+
+    def rows(cols):
+        return pl.BlockSpec((bt, cols), lambda t: (t, 0))
+
+    def whole(shape):
+        return pl.BlockSpec(shape, lambda t: (0,) * len(shape))
+
+    params = [
+        whole((two_hc, width)),
+        whole((1, two_hc)),
+        whole((1, two_hc)),
+        whole((1, dim)),
+    ]
+    x_shape = jax.ShapeDtypeStruct((tokens, dim), hidden.dtype)
+    post_shape = jax.ShapeDtypeStruct((tokens, hc), jnp.float32)
+    kw = dict(
+        hc=hc,
+        hc_rms_eps=hc_rms_eps,
+        hc_eps=hc_eps,
+        magnitude=magnitude,
+        norm_eps=norm_eps,
+    )
+    compiler_params = pltpu.CompilerParams(
+        dimension_semantics=("parallel",), vmem_limit_bytes=64 * 1024 * 1024
+    )
+    mode = pltpu.InterpretParams() if interpret else False
+    if out is not None:
+        assert post is not None
+        new_hidden, x, new_post = pl.pallas_call(
+            functools.partial(_add_mix_kernel, **kw),
+            grid=grid,
+            in_specs=[rows(width), rows(dim), rows(hc), *params],
+            out_specs=[rows(width), rows(dim), rows(hc)],
+            out_shape=[
+                jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
+                x_shape,
+                post_shape,
+            ],
+            compiler_params=compiler_params,
+            interpret=mode,
+            name="hy4_flash_hc_add_mix",
+        )(hidden, out, post.astype(jnp.float32), hc_fn, scale, base, weight)
+        return new_hidden, x, new_post
+    x, new_post = pl.pallas_call(
+        functools.partial(_mix_kernel, **kw),
+        grid=grid,
+        in_specs=[rows(width), *params],
+        out_specs=[rows(dim), rows(hc)],
+        out_shape=[x_shape, post_shape],
+        compiler_params=compiler_params,
+        interpret=mode,
+        name="hy4_flash_hc_mix",
+    )(hidden, hc_fn, scale, base, weight)
+    return hidden, x, new_post
