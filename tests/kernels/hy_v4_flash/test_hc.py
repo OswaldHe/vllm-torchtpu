@@ -13,11 +13,14 @@
 # limitations under the License.
 """Hy4-Flash fused iHC mix against the model's original per-op math."""
 
+import re
+
 import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.hy_v4_flash import hc
 
@@ -146,3 +149,36 @@ def test_one_stream_matches_its_repeated_streams(add, out_norm):
     )
     np.testing.assert_array_equal(one[1], want[1])
     np.testing.assert_array_equal(one[2], want[2])
+
+
+@pytest.mark.parametrize("add", [False, True], ids=["mix", "add_mix"])
+def test_gate_scalars_go_straight_to_the_kernel(add):
+    """`hc_scale` and `hc_base` reach the Mosaic call as they are (SMEM
+    scalars), not reshaped or repeated by XLA ops around every call."""
+    f32, bf16 = jnp.float32, jnp.bfloat16
+    spec = jax.ShapeDtypeStruct
+    gates = (spec((2 * HC, HC * DIM), f32), spec((2,), f32), spec((2 * HC,), f32))
+    kw = dict(hc_rms_eps=EPS, hc_eps=HC_EPS, magnitude=MAGNITUDE, norm_eps=EPS)
+    if add:
+        args = (spec((TOKENS, HC * DIM), bf16), spec((TOKENS, DIM), bf16))
+        args += (spec((TOKENS, HC), f32), *gates, spec((DIM,), bf16))
+
+        def fn(hidden, out, post, hc_fn, scale, base, weight):
+            return hc.hc_mix(hidden, out, post, hc_fn, scale, base, weight, **kw)
+
+        scale_arg, base_arg = 4, 5
+    else:
+        args = (spec((TOKENS, HC * DIM), bf16), *gates, spec((DIM,), bf16))
+
+        def fn(hidden, hc_fn, scale, base, weight):  # type: ignore[misc]
+            return hc.hc_mix(hidden, None, None, hc_fn, scale, base, weight, **kw)
+
+        scale_arg, base_arg = 2, 3
+    mesh = AbstractMesh(
+        (), (), (), abstract_device=AbstractDevice("TPU v6 lite", 1, "tpu")
+    )
+    with use_abstract_mesh(mesh):
+        text = jax.jit(fn).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", text)
+    assert f"%arg{scale_arg}" in operands.split(", "), operands
+    assert f"%arg{base_arg}" in operands.split(", "), operands

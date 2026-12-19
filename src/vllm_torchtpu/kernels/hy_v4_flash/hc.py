@@ -99,7 +99,14 @@ def _mix(
     mixes = by_part[:, :n] + by_part[:, n : 2 * n] + by_part[:, 2 * n :]
     hc = len(streams)
     rstd = lax.rsqrt(sumsq / (hc * dim) + hc_rms_eps)
-    gates = jax.nn.sigmoid(mixes * rstd * scale_ref[...] + base_ref[...])
+    # The scales and biases come as SMEM scalars: the pre gates take the
+    # first scale, the post gates the second.
+    lane = lax.broadcasted_iota(jnp.int32, (1, n), 1)
+    scale = jnp.where(lane < hc, scale_ref[0], scale_ref[1])
+    base = jnp.zeros((1, n), jnp.float32)
+    for j in range(n):
+        base = jnp.where(lane == j, base_ref[j], base)
+    gates = jax.nn.sigmoid(mixes * rstd * scale + base)
     pre = gates[:, :hc] + hc_eps
     post_ref[...] = magnitude * gates[:, hc:] + hc_eps
 
@@ -191,9 +198,10 @@ def hc_mix(
         raise ValueError("hc_fn / norm_weight do not match the streams")
     bt = min(block_tokens, tokens)
     grid = (pl.cdiv(tokens, bt),)
-    scale = jnp.repeat(hc_scale.astype(jnp.float32), hc)[None, :]
-    base = hc_base.astype(jnp.float32)[None, :]
+    scale = hc_scale.astype(jnp.float32)
+    base = hc_base.astype(jnp.float32)
     weight = norm_weight[None, :]
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
 
     def rows(cols):
         return pl.BlockSpec((bt, cols), lambda t: (t, 0))
@@ -201,12 +209,7 @@ def hc_mix(
     def whole(shape):
         return pl.BlockSpec(shape, lambda t: (0,) * len(shape))
 
-    params = [
-        whole((two_hc, width)),
-        whole((1, two_hc)),
-        whole((1, two_hc)),
-        whole((1, dim)),
-    ]
+    params = [whole((two_hc, width)), smem, smem, whole((1, dim))]
     x_shape = jax.ShapeDtypeStruct((tokens, dim), hidden.dtype)
     post_shape = jax.ShapeDtypeStruct((tokens, hc), jnp.float32)
     kw = dict(
