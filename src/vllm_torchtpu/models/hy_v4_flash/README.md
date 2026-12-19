@@ -45,6 +45,8 @@ The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
   masks: one call for decode-only requests, one for the rest. FP8 keys are
   converted to bf16 with integer ops in VMEM.
 - `indexpool.py`: IndexPool's pooled-key cache update and group selection.
+- `indexer_projections.py`: IndexPool's query, head weight and token key
+  projections and the key norm (when their weights load as bf16).
 - `hc.py`: the iHC mix: the previous block's output added to the streams,
   the pre/post gates, the weighted reduction and the block's RMSNorm in one
   pass. With pre gates only it is also the head that merges the streams

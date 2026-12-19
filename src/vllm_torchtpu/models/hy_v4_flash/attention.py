@@ -55,7 +55,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_torchtpu.kernels.hy_v4_flash import indexpool
+from vllm_torchtpu.kernels.hy_v4_flash import indexer_projections, indexpool
 from vllm_torchtpu.kernels.hy_v4_flash import mla as flash_mla
 from vllm_torchtpu.kernels.mla import gated_output as mla_gated_output
 from vllm_torchtpu.kernels.mla import prologue as mla_prologue
@@ -100,6 +100,41 @@ def keeps_unquantized_weights(*linears: nn.Module) -> bool:
     return all(
         isinstance(linear.quant_method, UnquantizedLinearMethod) for linear in linears
     )
+
+
+def _indexer_projections_op(eps: float):
+    """IndexPool's projections op (`kernels/hy_v4_flash/indexer_projections.py`)
+    for a key norm with epsilon `eps`."""
+    key = f"pallas::hy4_flash_indexer_projections_e{eps:.3g}"
+    key = key.replace(".", "p").replace("-", "m")
+    if key in _OPS:
+        return _OPS[key]
+
+    def run(
+        q_c: jax.Array,
+        x: jax.Array,
+        w_query: jax.Array,
+        w_head: jax.Array,
+        w_key: jax.Array,
+        key_norm: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return indexer_projections.indexer_projections(
+            q_c, x, w_query, w_head, w_key, key_norm, eps=eps
+        )
+
+    op = pallas.jax_op(key, run)
+
+    def fake(q_c, x, w_query, w_head, w_key, key_norm):
+        tokens = x.shape[0]
+        return (
+            q_c.new_empty((tokens, w_query.shape[0])),
+            x.new_empty((tokens, w_head.shape[0])),
+            x.new_empty((tokens, w_key.shape[0])),
+        )
+
+    op.register_fake(fake)
+    _OPS[key] = op
+    return op
 
 
 def _mla_prologue_op(eps: float):
@@ -431,6 +466,18 @@ class HyFlashIndexer(nn.Module):
             torch.empty(self.ratio, dim, dtype=torch.float32), requires_grad=False
         )
         self._indexpool_op = self._op()
+        # One kernel for the three input projections and the key norm when the
+        # linears keep bf16 weights.
+        projections = (
+            self.query_projection,
+            self.head_weight_projection,
+            self.token_key_projection,
+        )
+        self.fused_projections = keeps_unquantized_weights(*projections) and all(
+            linear.weight.dtype == torch.bfloat16 for linear in projections
+        )
+        if self.fused_projections:
+            self._projections_op = _indexer_projections_op(self.eps)
         # Set by `allocate_caches` once the MLA block count is known.
         self.tail_cache: torch.Tensor | None = None
         self.pool_cache: torch.Tensor | None = None
@@ -542,9 +589,20 @@ class HyFlashIndexer(nn.Module):
             return torch.zeros(
                 (num_tokens, 1, 128), dtype=torch.int32, device=hidden_states.device
             )
-        query = self.query_projection(q_c)[0].view(num_tokens, self.num_heads, -1)
-        head_weights = self.head_weight_projection(hidden_states)[0]
-        keys = self.token_key_norm(self.token_key_projection(hidden_states)[0])
+        if self.fused_projections:
+            query, head_weights, keys = self._projections_op(
+                q_c,
+                hidden_states,
+                self.query_projection.weight,
+                self.head_weight_projection.weight,
+                self.token_key_projection.weight,
+                self.token_key_norm.weight,
+            )
+        else:
+            query = self.query_projection(q_c)[0]
+            head_weights = self.head_weight_projection(hidden_states)[0]
+            keys = self.token_key_norm(self.token_key_projection(hidden_states)[0])
+        query = query.view(num_tokens, self.num_heads, -1)
         key_projection = torch.cat(
             (self.key_value_projection.weight, self.key_gate_projection.weight), 0
         )
