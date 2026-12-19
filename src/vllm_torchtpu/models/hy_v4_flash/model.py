@@ -18,7 +18,8 @@ text modality:
 
 - iHC residual: 4 parallel residual streams; each sub-block reduces them with
   sigmoid gates (`hc_pre`) and scatters its output back (`hc_post`); a head
-  (`hc_head`) merges them before the final norm.
+  (`hc_head`) merges them before the final norm. The iHC kernel
+  (`kernels/hy_v4_flash/hc.py`) runs all three.
 - Attention (`attention.py`): gated MLA with learnable sinks on every layer;
   sliding-window (512) or IndexPool-selected (2048) positions.
 - MLP: dense SwiGLU on layer 0, else a latent MoE (512 experts, top-16,
@@ -55,6 +56,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
@@ -282,30 +284,34 @@ class HCLayer(nn.Module):
         return (y + residual.to(torch.float32)).to(out.dtype)
 
 
+def _load_pre_gate_rows(param: torch.Tensor, loaded: torch.Tensor) -> None:
+    """The checkpoint's `hc_head` gates into the pre-gate rows of an `HCPre`
+    shaped parameter; the post-gate rows stay zero."""
+    rows = param.shape[0] // 2
+    assert loaded.shape == (rows, *param.shape[1:]), (loaded.shape, param.shape)
+    param.data[:rows].copy_(loaded)
+
+
 class HCHead(nn.Module):
+    """The streams' merge before the final norm: `HCPre`'s reduction with pre
+    gates only. The gates are stored in `HCPre`'s shapes with zero post-gate
+    rows, so the iHC kernel runs it (`HYV4FlashModel.forward`)."""
+
     def __init__(self, config: HYV4FlashTextConfig) -> None:
         super().__init__()
         hc, hidden = config.hc_mult, config.hidden_size
-        self.hc_eps = float(config.hc_eps)
-        self.eps = float(config.rms_norm_eps)
         self.hc_head_fn = nn.Parameter(
-            torch.zeros(hc, hc * hidden, dtype=torch.float32), requires_grad=False
+            torch.zeros(2 * hc, hc * hidden, dtype=torch.float32),
+            requires_grad=False,
         )
         self.hc_head_scale = nn.Parameter(
-            torch.zeros(1, dtype=torch.float32), requires_grad=False
+            torch.zeros(2, dtype=torch.float32), requires_grad=False
         )
         self.hc_head_base = nn.Parameter(
-            torch.zeros(hc, dtype=torch.float32), requires_grad=False
+            torch.zeros(2 * hc, dtype=torch.float32), requires_grad=False
         )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        flat = x.flatten(1).to(torch.float32)
-        rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.eps)
-        mixes = torch.matmul(flat, self.hc_head_fn.t()) * rstd
-        pre = torch.sigmoid(mixes * self.hc_head_scale + self.hc_head_base)
-        pre = pre + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.to(torch.float32), dim=1)
-        return y.to(x.dtype)
+        for param in (self.hc_head_fn, self.hc_head_scale, self.hc_head_base):
+            set_weight_attrs(param, {"weight_loader": _load_pre_gate_rows})
 
 
 @functools.cache
@@ -560,6 +566,7 @@ class HYV4FlashModel(nn.Module):
         )
         self.hc_head = HCHead(config)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self._head_op = _hc_op(config, add=True)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -578,10 +585,22 @@ class HYV4FlashModel(nn.Module):
         pending = None
         for layer in self.layers:
             hidden, pending = layer(positions, hidden, engram_inputs, pending)
-        streams = hidden.view(hidden.shape[0], self.hc_mult, -1)
         assert pending is not None
-        streams = HCLayer.add(streams, pending)
-        return self.norm(self.hc_head(streams))
+        out, post, out_norm = pending
+        head = self.hc_head
+        # The last block's output added to the streams, `HCHead` and the final
+        # norm in one iHC kernel call; its streams and post gates go unused.
+        _, x, _ = self._head_op(
+            hidden,
+            out,
+            post,
+            out_norm.weight,
+            head.hc_head_fn,
+            head.hc_head_scale,
+            head.hc_head_base,
+            self.norm.weight,
+        )
+        return x
 
     def engram_layers(self) -> list[FlashEngram]:
         return [

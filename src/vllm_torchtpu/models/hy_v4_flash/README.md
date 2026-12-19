@@ -47,7 +47,8 @@ The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 - `indexpool.py`: IndexPool's pooled-key cache update and group selection.
 - `hc.py`: the iHC mix: the previous block's output added to the streams,
   the pre/post gates, the weighted reduction and the block's RMSNorm in one
-  pass.
+  pass. With pre gates only it is also the head that merges the streams
+  before the final norm.
 It also uses four shared Pallas kernels: `kernels/mla/prologue.py` runs an
 attention layer's projections, norms, RoPE and key absorption up to the MLA
 kernel's inputs, `kernels/mla/gated_output.py` runs its W_UV up-projection,
