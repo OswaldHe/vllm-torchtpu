@@ -1,0 +1,107 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU test of the fused MLA prologue against the unfused math.
+
+The reference is the PyTorch path's sequence of XLA ops on the same weight
+layouts. Only the matmuls' accumulation order differs, so each output may
+differ from it by the bf16 rounding of a projection.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.mla import prologue
+
+pytestmark = pytest.mark.tpu_test
+
+HIDDEN, Q_LORA, LATENT, NOPE, ROPE = 3072, 1024, 512, 192, 64
+EPS = 1e-6
+
+
+def _rms_norm(x, weight):
+    x = x.astype(jnp.float32)
+    x = x * jax.lax.rsqrt(jnp.mean(x * x, -1, keepdims=True) + EPS)
+    return (x * weight.astype(jnp.float32)).astype(jnp.bfloat16)
+
+
+def _rope(x, positions, inv_freq):
+    freqs = positions.astype(jnp.float32)[:, None] * inv_freq[None, :]
+    shape = (x.shape[0],) + (1,) * (x.ndim - 2) + inv_freq.shape
+    cos = jnp.cos(freqs).astype(jnp.bfloat16).astype(jnp.float32).reshape(shape)
+    sin = jnp.sin(freqs).astype(jnp.bfloat16).astype(jnp.float32).reshape(shape)
+    x = x.astype(jnp.float32)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    out = jnp.stack((even * cos - odd * sin, odd * cos + even * sin), -1)
+    return out.reshape(x.shape).astype(jnp.bfloat16)
+
+
+@jax.jit
+def _reference(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_uk_t):
+    def proj(a, w):
+        return jnp.dot(a, w.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    q_c = _rms_norm(proj(x, w_q_a), q_norm)
+    kv = proj(x, w_kv_a)
+    q = proj(q_c, w_q_b).reshape(x.shape[0], w_uk_t.shape[0], NOPE + ROPE)
+    ql_nope = jnp.einsum(
+        "thn,hnl->thl", q[..., :NOPE], w_uk_t, preferred_element_type=jnp.float32
+    ).astype(jnp.bfloat16)
+    return (
+        q_c,
+        ql_nope,
+        _rope(q[..., NOPE:], positions, inv_freq),
+        _rms_norm(kv[:, :LATENT], kv_norm),
+        _rope(kv[:, LATENT:], positions, inv_freq),
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens, heads",
+    [
+        (16, 8),  # decode, sliding-window layer heads
+        (16, 4),  # decode, DSA layer heads
+        (600, 4),  # a partial last token block
+        (1024, 8),  # two whole token blocks
+    ],
+)
+def test_mla_prologue_matches_unfused_math(num_tokens, heads):
+    rng = np.random.default_rng(num_tokens + heads)
+
+    def weight(*shape):
+        return jnp.asarray(rng.standard_normal(shape) * shape[-1] ** -0.5, jnp.bfloat16)
+
+    args = (
+        jnp.asarray(rng.standard_normal((num_tokens, HIDDEN)), jnp.bfloat16),
+        jnp.asarray(rng.integers(0, 1 << 17, num_tokens), jnp.int32),
+        jnp.asarray(1e4 ** (-np.arange(0, ROPE, 2) / ROPE), jnp.float32),
+        jnp.asarray(rng.uniform(0.5, 1.5, Q_LORA), jnp.bfloat16),
+        jnp.asarray(rng.uniform(0.5, 1.5, LATENT), jnp.bfloat16),
+        weight(LATENT + ROPE, HIDDEN),
+        weight(Q_LORA, HIDDEN),
+        weight(heads * (NOPE + ROPE), Q_LORA),
+        weight(heads, NOPE, LATENT),
+    )
+    got = prologue.mla_prologue(*args, eps=EPS)
+    want = _reference(*args)
+    names = ("q_c", "ql_nope", "q_pe", "kv_c", "k_pe")
+    for name, a, b in zip(names, got, want, strict=True):
+        assert a.shape == b.shape, (name, a.shape, b.shape)
+        a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+        # Two to four bf16 ulps of the largest value: a projection rounded the
+        # other way, carried through the norm or RoPE.
+        tol = 2.0**-6 * np.abs(b).max()
+        np.testing.assert_allclose(a, b, rtol=0, atol=tol, err_msg=name)
+        assert np.mean(a == b) > 0.3, f"{name}: too few bit-exact values"
