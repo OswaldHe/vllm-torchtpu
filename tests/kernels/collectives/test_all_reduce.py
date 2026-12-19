@@ -32,9 +32,24 @@ from jax.sharding import Mesh, PartitionSpec as P
 
 from vllm_torchtpu.kernels.collectives import all_reduce
 
-n, rows = 8, 16
+n = 8
 mesh = Mesh(np.array(jax.devices()[:n]), ("x",))
-for oneshot, cols in ((True, 2048), (False, 2048)):
+# Two-shot splits: 8 column slices, a 2 x 4 grid ([64, 1536] and
+# [128, 512]) and a 4 x 2 grid ([128, 256]).
+cases = (
+    (True, 16, 2048),
+    (False, 16, 2048),
+    (False, 64, 1536),
+    (False, 128, 512),
+    (False, 128, 256),
+)
+assert [all_reduce.two_shot_split(r, c, n) for _, r, c in cases[1:]] == [
+    (1, 8),
+    (2, 4),
+    (2, 4),
+    (4, 2),
+]
+for oneshot, rows, cols in cases:
     x = jax.random.normal(jax.random.key(cols), (n * rows, cols), jnp.float32)
     x = x.astype(jnp.bfloat16)
     total = x.astype(jnp.float32).reshape(n, rows, cols).sum(0)
