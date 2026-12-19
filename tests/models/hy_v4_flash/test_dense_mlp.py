@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU test of the dense SwiGLU MLP op (layer 0, the shared experts) against
-the unfused PyTorch math: `[out, in]` linears around vLLM's `SiluAndMul`."""
+the unfused PyTorch math: linears around vLLM's `SiluAndMul`, the gate and up
+rows `[out, in]` and the down projection `[in, out]` as the TPU linear stores
+it."""
 
 import pytest
 import torch
@@ -24,7 +26,7 @@ HIDDEN, INTER = 1024, 192
 
 
 def _proj(x, weight):
-    return (x.float() @ weight.float().T).bfloat16()
+    return (x.float() @ weight.float()).bfloat16()
 
 
 def test_fused_swiglu_op_matches_the_unfused_math():
@@ -37,13 +39,31 @@ def test_fused_swiglu_op_matches_the_unfused_math():
 
     x = randn(48, HIDDEN)
     w_gate_up = randn(2 * INTER, HIDDEN, scale=HIDDEN**-0.5)
-    w_down = randn(HIDDEN, INTER, scale=INTER**-0.5)
+    w_down = randn(INTER, HIDDEN, scale=INTER**-0.5)
 
     got = _swiglu_mlp_op()(x.to("tpu"), w_gate_up.to("tpu"), w_down.to("tpu"))
 
-    want = _proj(SiluAndMul.forward_native(_proj(x, w_gate_up)), w_down)
+    want = _proj(SiluAndMul.forward_native(_proj(x, w_gate_up.T)), w_down)
     got = got.cpu().float()
     assert got.shape == want.shape
     # An intermediate rounded the other way, carried through down_proj.
     tol = 2.0**-6 * want.float().abs().max().item()
     torch.testing.assert_close(got, want.float(), rtol=0, atol=tol)
+
+
+def test_fused_mlp_takes_the_down_projection_as_the_tpu_linear_stores_it(
+    tensor_parallel_group, vllm_config_context
+):
+    """The down projection takes the TPU linear's method, which stores it
+    `[in, out]` once loaded, so its minor dimension is the hidden size: in
+    vLLM's `[out, in]` it would be the intermediate share (192 on 8 chips),
+    which XLA stores column-major and copies into rows before every call."""
+    from vllm_torchtpu.models.hy_v4_flash.model import FlashGatedMLP
+
+    # vLLM's plain unquantized method on both linears, as the model builds them.
+    mlp = FlashGatedMLP(HIDDEN, INTER, "silu", quant_config=None, prefix="mlp")
+    assert mlp.fused
+    for linear in (mlp.gate_up_proj, mlp.down_proj):
+        linear.quant_method.process_weights_after_loading(linear)
+    assert tuple(mlp.gate_up_proj.weight.shape) == (2 * INTER, HIDDEN)
+    assert tuple(mlp.down_proj.weight.shape) == (INTER, HIDDEN)

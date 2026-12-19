@@ -14,15 +14,19 @@
 """A dense SwiGLU MLP in one TensorCore kernel:
 
     g, u = x @ W_gate_up.T                  (the gate rows, then the up rows)
-    out  = (silu(g) * u) @ W_down.T
+    out  = (silu(g) * u) @ W_down
 
 with `g`, `u`, `silu(g)`, the product and `out` each rounded to bf16, as
 vLLM's `SiluAndMul` between two bf16 linears does. On a TP-sharded MLP the
 output is this chip's partial sum.
 
-The weights are whole VMEM operands in vLLM's `[out, in]` layout
-(`MergedColumnParallelLinear` and `RowParallelLinear`), so XLA can prefetch
-them while earlier ops run; token blocks reuse them.
+The weights are whole VMEM operands, so XLA can prefetch them while earlier
+ops run; token blocks reuse them. The gate and up rows come in vLLM's
+`[out, in]` layout (`MergedColumnParallelLinear`), whose 128-lane minor
+dimension is the hidden size. The down projection comes as `[in, out]`: in
+vLLM's layout its minor dimension would be this chip's share of the
+intermediate size (192 for Hy4-Flash's shared experts on 8 chips), so XLA
+would store it column-major and copy it into rows before every call.
 """
 
 from __future__ import annotations
@@ -36,22 +40,23 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
+_NN = (((1,), (0,)), ((), ()))  # x [m, k] . w [k, n]
 # bf16 rows per sublane tile: the gate / up split must fall on one.
 _BF16_ROWS = 16
 
 
-def _dot_nt(x: jax.Array, w: jax.Array) -> jax.Array:
-    return lax.dot_general(x, w, _NT, preferred_element_type=jnp.float32)
+def _dot(x: jax.Array, w: jax.Array, dims) -> jax.Array:
+    return lax.dot_general(x, w, dims, preferred_element_type=jnp.float32)
 
 
 def _kernel(x_ref, w_gate_up, w_down, out_ref):
-    inter = w_down.shape[1]
+    inter = w_down.shape[0]
     x = x_ref[...]
-    gate = _dot_nt(x, w_gate_up[:inter, :]).astype(jnp.bfloat16)
-    up = _dot_nt(x, w_gate_up[inter:, :]).astype(jnp.bfloat16)
+    gate = _dot(x, w_gate_up[:inter, :], _NT).astype(jnp.bfloat16)
+    up = _dot(x, w_gate_up[inter:, :], _NT).astype(jnp.bfloat16)
     act = jax.nn.silu(gate.astype(jnp.float32)).astype(jnp.bfloat16)
     hidden = (act.astype(jnp.float32) * up.astype(jnp.float32)).astype(jnp.bfloat16)
-    out_ref[...] = _dot_nt(hidden, w_down[...]).astype(jnp.bfloat16)
+    out_ref[...] = _dot(hidden, w_down[...], _NN).astype(jnp.bfloat16)
 
 
 @functools.partial(jax.jit, static_argnames=("block_tokens",))
@@ -67,19 +72,19 @@ def swiglu_mlp(
     Args:
         x: `[T, D]` bf16 input.
         w_gate_up: `[2 * I, D]` bf16 gate rows then up rows.
-        w_down: `[D, I]` bf16 down projection.
+        w_down: `[I, D]` bf16 down projection (`[in, out]`).
         block_tokens: tokens per grid step.
 
     Returns:
         `[T, D]` bf16.
     """
     num_tokens, hidden = x.shape
-    inter = w_down.shape[1]
+    inter = w_gate_up.shape[0] // 2
     weights = (w_gate_up, w_down)
     for a in (x,) + weights:
         assert a.dtype == jnp.bfloat16, f"swiglu_mlp takes bf16, got {a.dtype}"
     assert w_gate_up.shape == (2 * inter, hidden), w_gate_up.shape
-    assert w_down.shape == (hidden, inter), w_down.shape
+    assert w_down.shape == (inter, hidden), w_down.shape
     if inter % _BF16_ROWS:
         raise NotImplementedError(
             f"swiglu_mlp splits the gate and up rows on a {_BF16_ROWS}-row tile; "
