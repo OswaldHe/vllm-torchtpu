@@ -20,11 +20,14 @@ several steps of mixed decode and prefill chunks, so groups complete across
 step boundaries and the tail buffer carries members between steps.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.hy_v4_flash import indexpool
 
@@ -190,6 +193,60 @@ def test_indexpool_matches_reference_over_steps(group_topk):
                 expected = _ref_groups(q[t], hw[t], ref_keys[i], pos, group_topk - 1)
                 assert _groups(words[t]) == expected, (step, i, pos)
         assert (words[total:] == 0).all()
+
+
+def _custom_call_configs(fn, *args):
+    """Each Mosaic custom call's backend config, from `fn` lowered for a v6e
+    (on any backend)."""
+    mesh = AbstractMesh(
+        (), (), (), abstract_device=AbstractDevice("TPU v6 lite", 1, "tpu")
+    )
+    with use_abstract_mesh(mesh):
+        lowered = jax.jit(fn).trace(*args).lower(lowering_platforms=("tpu",))
+    text = lowered.as_text()
+    text = text.replace("\\22", '"')
+    return [line for line in text.splitlines() if "tpu_custom_call" in line]
+
+
+def test_caches_stay_in_hbm():
+    """XLA keeps the caches in HBM (memory space color 0) rather than copying
+    the whole caches into VMEM around the kernels and back."""
+    f32, bf16, i32 = jnp.float32, jnp.bfloat16, jnp.int32
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    tail = spec((PAGES, indexpool.TAIL_ROWS, 128), f32)
+    pool = spec((PAGES, PAGE // RATIO, 128), bf16)
+    meta = (
+        spec((SLOTS,), i32),
+        spec((SLOTS * PAGES_PER_SEQ,), i32),
+        spec((SLOTS + 1,), i32),
+        spec((3,), i32),
+    )
+    update = functools.partial(indexpool.update_pool, theta=THETA, eps=EPS)
+    (config,) = _custom_call_configs(
+        update,
+        tail,
+        pool,
+        spec((64, 128), bf16),
+        *meta,
+        spec((256, 128), f32),
+        spec((RATIO, 128), f32),
+        spec((128,), f32),
+    )
+    for index, operand in enumerate((10, 11)):
+        assert f'{{"color":0,"shape_index":[{index}]}}' in config
+        assert f'{{"operand_index":{operand},"color":0}}' in config
+    select = functools.partial(
+        indexpool.select_groups, theta=THETA, group_topk=8, prefill_rows=16
+    )
+    configs = _custom_call_configs(
+        select, spec((64, HEADS, 128), bf16), spec((64, HEADS), f32), pool, *meta
+    )
+    assert len(configs) == 2
+    for config in configs:
+        assert '{"operand_index":8,"color":0}' in config
 
 
 def test_hadamard_signs_follow_interleaved_rope():
