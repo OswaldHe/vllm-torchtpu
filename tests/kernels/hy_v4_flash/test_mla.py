@@ -18,6 +18,8 @@ over the same FP8 values: `hy4_flash_mla` must match a dense softmax (with
 the sink in the denominator) over the keys each token may see.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -237,3 +239,33 @@ def test_mla_takes_q_pe_in_128_lanes_without_a_pad():
     )
     assert "stablehlo.pad" in call.lower(*args(q_pe)).as_text()
     assert "stablehlo.pad" not in call.lower(*args(padded)).as_text()
+
+
+def test_mla_zeroes_the_rows_past_the_scheduled_tokens():
+    # The output buffer is not zero-filled first: XLA reuses the donated NaN
+    # buffer for it, so rows past the scheduled tokens must be written.
+    batch = _Batch(2)
+    nope, rope = _write(batch)
+    heads = 4
+    rng = batch.rng
+    q_nope = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 512)) * 0.05, jnp.bfloat16
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
+    )
+    sinks = jnp.asarray(rng.standard_normal(heads).astype(np.float32))
+
+    @functools.partial(jax.jit, donate_argnums=0)
+    def call(stale, *a):
+        del stale
+        return mla.hy4_flash_mla(
+            *a, window=512, sm_scale=SCALE, decode_bkv=PAGE, prefill_bkv=PAGE
+        )
+
+    stale = jnp.full((NUM_TOKENS, heads, 512), jnp.nan, jnp.bfloat16)
+    got = call(stale, q_nope, q_pe, nope, rope, *batch.meta, sinks, None)
+
+    got = np.asarray(got, np.float32)
+    assert np.isfinite(got[: batch.total]).all()
+    assert (got[batch.total :] == 0).all()
