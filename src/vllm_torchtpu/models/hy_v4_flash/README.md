@@ -70,7 +70,9 @@ selection (it also reads the
 selected experts' weights), and `kernels/megablox/moe_onehot_permute.py` to
 move the routed rows of prefill-sized steps. The shared expert, like layer 0's
 dense MLP, runs `kernels/swiglu_mlp.py` when its weights load as bf16. With the
-serving command below nothing runs on the SparseCores.
+serving command below nothing runs on the SparseCores. The lm_head's logits
+run `streamed_dense_matmul` (`kernels/dense_matmul.py`), which streams each
+chip's vocabulary shard of the weight through VMEM.
 
 ## Serving
 
