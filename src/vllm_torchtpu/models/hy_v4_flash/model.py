@@ -66,6 +66,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.kernels import dense_matmul as dense_matmul_kernel
+from vllm_torchtpu.kernels import sigmoid_topk_router as router_kernel
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
 from vllm_torchtpu.kernels import vocab_embedding as vocab_embedding_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
@@ -465,6 +466,66 @@ def use_dense_matmul(linear: nn.Module | None, out_dtype: torch.dtype) -> bool:
     return True
 
 
+@functools.cache
+def _router_op(topk: int, renormalize: bool, scale: float):
+    """The sigmoid routing op (`kernels/sigmoid_topk_router.py`)."""
+    key = f"pallas::sigmoid_topk_router_k{topk}_r{int(renormalize)}_s{scale:.6g}"
+    key = key.replace(".", "p").replace("-", "m").replace("+", "")
+
+    def run(logits: jax.Array, bias: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return router_kernel.sigmoid_topk_router(
+            logits, bias, topk=topk, renormalize=renormalize, scale=scale
+        )
+
+    op = pallas.jax_op(key, run)
+
+    def fake(logits, bias):
+        rows = logits.shape[0]
+        return (
+            logits.new_empty((rows, topk)),
+            logits.new_empty((rows, topk), dtype=torch.int32),
+        )
+
+    op.register_fake(fake)
+    return op
+
+
+def _route_with_kernel(
+    experts: nn.Module,
+    op: Any,
+    *,
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`select_experts`' routing for `experts` as one kernel call. The f32
+    weights are cast to the MoE op's dtype where `select_experts` casts them."""
+    assert topk == experts.top_k and renormalize == experts.renormalize
+    bias = cast(torch.Tensor, experts.e_score_correction_bias)
+    return op(gating_output.float(), bias.float())
+
+
+def use_routing_kernel(experts: nn.Module) -> bool:
+    """Routes a MoE layer's experts with the sigmoid routing kernel when the
+    TPU `select_experts` would take its sigmoid, correction-bias path without
+    expert groups. Returns whether it does."""
+    grouped = experts.use_grouped_topk and (experts.num_expert_group or 1) > 1
+    if (
+        experts.custom_routing_function is not None
+        or experts.scoring_func != "sigmoid"
+        or experts.e_score_correction_bias is None
+        or grouped
+        or getattr(experts, "hash_indices_table", None) is not None
+    ):
+        return False
+    op = _router_op(
+        experts.top_k, bool(experts.renormalize), float(experts.routed_scaling_factor)
+    )
+    experts.custom_routing_function = functools.partial(_route_with_kernel, experts, op)
+    return True
+
+
 class FlashMoE(nn.Module):
     """Latent routed experts plus a shared expert, then the sandwich norm."""
 
@@ -507,6 +568,7 @@ class FlashMoE(nn.Module):
         use_dense_matmul(self.moe.gate, torch.float32)
         use_dense_matmul(self.moe.routed_expert_down_proj, torch.bfloat16)
         use_dense_matmul(self.moe.routed_expert_up_proj, torch.bfloat16)
+        use_routing_kernel(self.moe.experts.routed_experts)
         self.combine_output_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     @property
