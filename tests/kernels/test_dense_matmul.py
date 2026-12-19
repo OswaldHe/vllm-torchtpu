@@ -49,6 +49,27 @@ def test_dense_matmul_matches_an_f32_product(num_tokens, n, k, out_dtype):
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "num_tokens",
+    [16, 600],  # decode; a partial last token block
+)
+def test_dense_matmul_adds_the_addend_as_a_bf16_add(num_tokens):
+    # Hy4-Flash's latent up projection plus the shared expert's output.
+    rng = np.random.default_rng(num_tokens)
+    x = jnp.asarray(rng.standard_normal((num_tokens, 1536)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((3072, 1536)) * 1536**-0.5, jnp.bfloat16)
+    addend = jnp.asarray(rng.standard_normal((num_tokens, 3072)), jnp.bfloat16)
+
+    got = dense_matmul.dense_matmul(x, w, addend)
+
+    assert got.shape == (num_tokens, 3072) and got.dtype == jnp.bfloat16
+    product = dense_matmul.dense_matmul(x, w)
+    want = product + addend  # the bf16 add the addend replaces
+    np.testing.assert_array_equal(
+        np.asarray(got, np.float32), np.asarray(want, np.float32)
+    )
+
+
 def test_dense_matmul_rejects_a_weight_too_large_for_vmem():
     x = jnp.zeros((16, 8192), jnp.bfloat16)
     w = jnp.zeros((8192, 8192), jnp.bfloat16)  # 128 MiB

@@ -18,7 +18,9 @@ layout, so XLA can prefetch it while earlier ops run; token blocks reuse it.
 `streamed_dense_matmul` is for a weight too large for VMEM (an lm_head): the
 tokens stay whole in VMEM and the weight streams through in row blocks. The
 product accumulates in f32 and is cast once to the output dtype (f32 for a
-router's logits).
+router's logits). `dense_matmul` can add a bf16 `addend` to its bf16 result,
+as a separate bf16 add would: a latent MoE's up projection adds the shared
+expert's output before their one all-reduce.
 """
 
 from __future__ import annotations
@@ -34,26 +36,36 @@ from jax.experimental.pallas import tpu as pltpu
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 
 
-def _kernel(x_ref, w_ref, out_ref):
+def _kernel(x_ref, w_ref, *refs):
+    *addend_ref, out_ref = refs
     out = lax.dot_general(
         x_ref[...], w_ref[...], _NT, preferred_element_type=jnp.float32
-    )
-    out_ref[...] = out.astype(out_ref.dtype)
+    ).astype(out_ref.dtype)
+    if addend_ref:
+        # Rounded to bf16 first, then added and rounded again: the sum of the
+        # two bf16 values a separate add would make, bit for bit.
+        out = (out.astype(jnp.float32) + addend_ref[0][...].astype(jnp.float32)).astype(
+            out_ref.dtype
+        )
+    out_ref[...] = out
 
 
 @functools.partial(jax.jit, static_argnames=("out_dtype", "block_tokens"))
 def dense_matmul(
     x: jax.Array,
     w: jax.Array,
+    addend: jax.Array | None = None,
     *,
     out_dtype: jnp.dtype = jnp.bfloat16,
     block_tokens: int = 256,
 ) -> jax.Array:
-    """`x @ w.T`.
+    """`x @ w.T`, plus `addend` if given.
 
     Args:
         x: `[T, K]` bf16.
         w: `[N, K]` bf16.
+        addend: `[T, N]` bf16, added to the bf16 product. Needs a bf16
+            `out_dtype`.
         out_dtype: The output dtype.
         block_tokens: tokens per grid step.
 
@@ -64,6 +76,9 @@ def dense_matmul(
     n = w.shape[0]
     assert x.dtype == w.dtype == jnp.bfloat16, (x.dtype, w.dtype)
     assert w.shape == (n, k), (w.shape, k)
+    if addend is not None:
+        assert addend.shape == (num_tokens, n), (addend.shape, num_tokens, n)
+        assert addend.dtype == out_dtype == jnp.bfloat16, (addend.dtype, out_dtype)
     vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     weight_bytes = w.size * w.dtype.itemsize
     if weight_bytes > vmem_capacity // 4:
@@ -72,14 +87,20 @@ def dense_matmul(
             f"exceed a quarter of the chip's {vmem_capacity / 2**20:.0f} MiB"
         )
     block = min(block_tokens, num_tokens)
+    rows = pl.BlockSpec((block, n), lambda i: (i, 0))
+    in_specs = [
+        pl.BlockSpec((block, k), lambda i: (i, 0)),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+    ]
+    operands = [x, w]
+    if addend is not None:
+        in_specs.append(rows)
+        operands.append(addend)
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(num_tokens, block),),
-        in_specs=[
-            pl.BlockSpec((block, k), lambda i: (i, 0)),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-        ],
-        out_specs=pl.BlockSpec((block, n), lambda i: (i, 0)),
+        in_specs=in_specs,
+        out_specs=rows,
         out_shape=jax.ShapeDtypeStruct((num_tokens, n), out_dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -88,7 +109,7 @@ def dense_matmul(
             vmem_limit_bytes=vmem_capacity * 3 // 8,
         ),
         name="dense_matmul",
-    )(x, w)
+    )(*operands)
 
 
 @functools.partial(jax.jit, static_argnames=("out_dtype", "block_tokens", "block_rows"))
