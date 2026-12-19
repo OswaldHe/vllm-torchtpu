@@ -24,6 +24,12 @@ into one buffer of the root module, and each layer then reads its row
 through a property instead of its own parameter. The compiled forward takes
 the stack as one input and slices it inside the graph: on a v6e-8 the
 forward has 939 inputs and its launch takes 0.89 instead of 1.09 ms.
+
+Vectors shorter than 128 values stack as columns, `[k, L]`: the TPU keeps
+an `[L, k]` array column-major, and a Pallas kernel takes only row-major
+operands. `stacked` gives a kernel a tensor's stack and index, so that it
+reads its layer's entry itself rather than XLA copying the entry out of the
+stack before every call.
 """
 
 from __future__ import annotations
@@ -42,17 +48,41 @@ logger = init_logger(__name__)
 # Larger tensors keep their own input: their per-step cost is the same, and a
 # stack would copy them once more at load.
 MAX_NUMEL = 16384
+# Vectors shorter than this stack as columns.
+_COLUMN_LIMIT = 128
 _LAYER = re.compile(r"^(?P<stack>(?:.*\.)?layers)\.(?P<index>\d+)(?P<rest>\..*)?$")
 _ROWS = "_banked_rows"
 _SUBCLASSES: dict[tuple[type, frozenset[str]], type] = {}
 
 
+def _as_columns(tensor: torch.Tensor) -> bool:
+    return tensor.dim() == 1 and tensor.numel() < _COLUMN_LIMIT
+
+
 def _read(name: str):
     def get(module: nn.Module) -> torch.Tensor:
-        root, bank, index = module.__dict__[_ROWS][name]
-        return getattr(root, bank)[index]
+        root, bank, index, columns = module.__dict__[_ROWS][name]
+        stack = getattr(root, bank)
+        # Contiguous, as the tensor was: eager kernels may sum a strided
+        # view in another order.
+        return stack[:, index].contiguous() if columns else stack[index]
 
     return property(get)
+
+
+def stacked(module: nn.Module, name: str) -> tuple[torch.Tensor, int]:
+    """`module.<name>` as an entry of a stack: (stack, index).
+
+    A banked tensor gives its bank: rows `[L, ...]`, or columns `[k, L]` for
+    a vector shorter than 128 values. Any other tensor comes as a stack of
+    one entry in the same form, so a kernel takes both the same way.
+    """
+    entry = module.__dict__.get(_ROWS, {}).get(name)
+    if entry is not None:
+        root, bank, index, _ = entry
+        return getattr(root, bank), index
+    tensor = getattr(module, name)
+    return tensor.unsqueeze(1 if _as_columns(tensor) else 0), 0
 
 
 def _banked_class(cls: type, names: frozenset[str]) -> type:
@@ -103,16 +133,19 @@ def bank_small_tensors(root: nn.Module, max_numel: int = MAX_NUMEL) -> int:
                 )
                 groups[key].append((int(match["index"]), module, name, tensor))
 
-    rows: dict[nn.Module, dict[str, tuple[nn.Module, str, int]]] = {}
+    rows: dict[nn.Module, dict[str, tuple[nn.Module, str, int, bool]]] = {}
     for number, members in enumerate(groups.values()):
         if len(members) < 2:
             continue
         members.sort(key=lambda m: m[0])
         bank = f"_bank_{number}"
-        stacked = torch.stack([tensor.detach() for _, _, _, tensor in members])
-        root.register_buffer(bank, stacked, persistent=False)
-        for row, (_, module, name, _) in enumerate(members):
-            rows.setdefault(module, {})[name] = (root, bank, row)
+        columns = _as_columns(members[0][3])
+        stack = torch.stack(
+            [tensor.detach() for _, _, _, tensor in members], dim=int(columns)
+        )
+        root.register_buffer(bank, stack, persistent=False)
+        for index, (_, module, name, _) in enumerate(members):
+            rows.setdefault(module, {})[name] = (root, bank, index, columns)
     for module, names in rows.items():
         if _ROWS in module.__dict__:
             raise RuntimeError(f"{type(module).__name__} is already banked")
