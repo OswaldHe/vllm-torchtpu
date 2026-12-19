@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The MoE layers' router gate and latent projections on the dense matmul
-kernel: which linears take it, and its output against `F.linear`."""
+kernel: which linears take it, and its output against `F.linear`; and the
+model's own combine of the routed and shared experts."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -67,3 +70,75 @@ def test_dense_matmul_linear_matches_f_linear(tensor_parallel_group, out_dtype):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
     else:
         torch.testing.assert_close(got, want, rtol=2.0**-8, atol=1e-6)
+
+
+def _latent_moe(up_proj):
+    shared = torch.nn.Linear(16, 32, bias=False).bfloat16()
+    return SimpleNamespace(shared_experts=shared, routed_expert_up_proj=up_proj)
+
+
+@pytest.mark.parametrize("dense_matmul", [True, False])
+def test_combine_adds_the_shared_output_and_reduces_once(
+    tensor_parallel_group, monkeypatch, dense_matmul
+):
+    from vllm_torchtpu.models.hy_v4_flash import model
+
+    fused = []
+
+    def add_op(lat, w, addend):  # the kernel's result, on CPU
+        fused.append((lat, w, addend))
+        return torch.nn.functional.linear(lat, w) + addend
+
+    # The method builds the op when `use_dense_matmul` gives it to the linear.
+    monkeypatch.setattr(model, "_dense_matmul_add_op", lambda: add_op)
+    gen = torch.Generator().manual_seed(0)
+    up_proj = _linear(8, 32)
+    up_proj.weight.data = torch.randn(32, 8, generator=gen).bfloat16()
+    assert model.use_dense_matmul(up_proj, torch.bfloat16)
+    if not dense_matmul:
+        up_proj.quant_method = type(
+            "OtherMethod", (model.UnquantizedLinearMethod,), {}
+        )()
+    moe = _latent_moe(up_proj)
+    x = torch.randn(4, 16, generator=gen).bfloat16()
+    latent = torch.randn(4, 8, generator=gen).bfloat16()
+
+    def built_in_forward():
+        pytest.fail("the forward built a Pallas op, which Dynamo cannot trace")
+
+    monkeypatch.setattr(model, "_dense_matmul_add_op", built_in_forward)
+    reduced = []
+    monkeypatch.setattr(
+        model, "tensor_model_parallel_all_reduce", lambda t: reduced.append(t) or 8 * t
+    )
+
+    got = model.combine_latent_moe(moe, x, latent)
+
+    shared = moe.shared_experts(x)
+    want = torch.nn.functional.linear(latent, up_proj.weight) + shared
+    assert len(reduced) == 1
+    torch.testing.assert_close(reduced[0], want, rtol=0, atol=0)
+    torch.testing.assert_close(got, 8 * want, rtol=0, atol=0)
+    # The dense matmul kernel adds the shared output itself.
+    assert len(fused) == int(dense_matmul)
+    if dense_matmul:
+        assert fused[0][1] is up_proj.weight
+        torch.testing.assert_close(fused[0][2], shared, rtol=0, atol=0)
+
+
+@pytest.mark.tpu_test
+def test_up_projection_adds_the_shared_output_as_a_bf16_add(tensor_parallel_group):
+    from vllm_torchtpu.models.hy_v4_flash import model
+
+    gen = torch.Generator().manual_seed(0)
+    up_proj = _linear(1536, 3072)
+    up_proj.weight.data = (torch.randn(3072, 1536, generator=gen) / 40).bfloat16()
+    assert model.use_dense_matmul(up_proj, torch.bfloat16)
+    up_proj = up_proj.to("tpu")
+    latent = torch.randn(48, 1536, generator=gen).bfloat16().to("tpu")
+    shared = torch.randn(48, 3072, generator=gen).bfloat16().to("tpu")
+
+    got = up_proj.quant_method.apply_with_addend(up_proj, latent, shared)
+
+    want = up_proj(latent)[0] + shared
+    torch.testing.assert_close(got.cpu(), want.cpu(), rtol=0, atol=0)

@@ -75,6 +75,11 @@ class LatentMoE(nn.Module):
             ``min_intermediate_per_partition`` per MoE TP shard it is
             zero-padded up to that.
         shared_experts: Added to the routed output by the fused-MoE runner.
+        caller_combines: The fused-MoE runner returns the routed experts'
+            latent output unreduced, and ``forward`` returns it as is: the
+            caller runs ``shared_experts`` and ``routed_expert_up_proj`` and
+            all-reduces their sum, as the runner would. Needs an up
+            projection that commutes with the all-reduce (no latent norm).
         latent_norm_eps: Adds ``routed_expert_norm`` with this epsilon when
             ``latent_size`` is set.
         use_score_correction_bias: Adds the router's
@@ -107,6 +112,7 @@ class LatentMoE(nn.Module):
         situ_linear_beta: float | None = None,
         min_intermediate_per_partition: int = 128,
         swiglu_limit: float | None = None,
+        caller_combines: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -170,6 +176,15 @@ class LatentMoE(nn.Module):
             else None
         )
         self.shared_experts = shared_experts
+        self.caller_combines = caller_combines
+        if caller_combines and not (
+            routed_output_transform is not None
+            and routed_output_transform.reduce_commutative
+        ):
+            raise NotImplementedError(
+                "caller_combines needs a latent MoE whose up projection commutes "
+                "with the all-reduce: replicated, bias-free, without a latent norm"
+            )
 
         padded_intermediate_size = intermediate_size
         if self.use_ep:
@@ -189,7 +204,7 @@ class LatentMoE(nn.Module):
         # within one chip, instead of vLLM's flat all-experts-per-device EP.
         with hierarchical_moe_parallel_config():
             self.experts = FusedMoEFactory(
-                shared_experts=self.shared_experts,
+                shared_experts=None if caller_combines else self.shared_experts,
                 num_experts=num_experts,
                 top_k=top_k,
                 hidden_size=expert_hidden_size,
@@ -211,8 +226,16 @@ class LatentMoE(nn.Module):
                 ),
                 routed_scaling_factor=routed_scaling_factor,
                 routed_input_transform=self.routed_expert_down_proj,
-                routed_output_transform=routed_output_transform,
+                routed_output_transform=(
+                    None if caller_combines else routed_output_transform
+                ),
+                reduce_results=not caller_combines,
                 swiglu_limit=swiglu_limit,
+            )
+        if caller_combines and not self.experts.moe_config.skip_final_all_reduce:
+            raise NotImplementedError(
+                "caller_combines: the runner reduces its output itself with "
+                "all2all kernels, sequence-parallel MoE or zero experts"
             )
         if padded_intermediate_size != intermediate_size:
             routed_experts = self.experts.routed_experts
@@ -271,4 +294,5 @@ class LatentMoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
         output = self.experts(hidden_states=hidden_states, router_logits=router_logits)
-        return output.view(num_tokens, hidden_size)
+        # The latent width under `caller_combines`.
+        return output.view(num_tokens, -1)

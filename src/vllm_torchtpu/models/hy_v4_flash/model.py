@@ -451,6 +451,19 @@ def _dense_matmul_op(out_dtype: torch.dtype):
     return op
 
 
+@functools.cache
+def _dense_matmul_add_op():
+    """A bias-free bf16 linear plus a bf16 addend in one kernel
+    (`kernels/dense_matmul.py`), rounded as a separate bf16 add would."""
+
+    def run(x: jax.Array, w: jax.Array, addend: jax.Array) -> jax.Array:
+        return dense_matmul_kernel.dense_matmul(x, w, addend)
+
+    op = pallas.jax_op("pallas::dense_matmul_add", run)
+    op.register_fake(lambda x, w, addend: torch.empty_like(addend))
+    return op
+
+
 class DenseMatmulLinearMethod(UnquantizedLinearMethod):
     """vLLM's unquantized method with the matmul as one Pallas kernel on the
     `[out, in]` weight. The result is cast once from the f32 accumulator to
@@ -458,7 +471,10 @@ class DenseMatmulLinearMethod(UnquantizedLinearMethod):
 
     def __init__(self, out_dtype: torch.dtype) -> None:
         super().__init__()
+        self.out_dtype = out_dtype
         self._op = _dense_matmul_op(out_dtype)
+        # A bf16 result can take a bf16 addend in the same kernel.
+        self._add_op = _dense_matmul_add_op() if out_dtype == torch.bfloat16 else None
 
     def apply(
         self,
@@ -468,6 +484,13 @@ class DenseMatmulLinearMethod(UnquantizedLinearMethod):
     ) -> torch.Tensor:
         assert bias is None and x.dim() == 2, (bias is None, x.shape)
         return self._op(x, layer.weight)
+
+    def apply_with_addend(
+        self, layer: torch.nn.Module, x: torch.Tensor, addend: torch.Tensor
+    ) -> torch.Tensor:
+        """`apply(layer, x) + addend` in one kernel, rounded as that bf16 add."""
+        assert self._add_op is not None and x.dim() == 2, (self.out_dtype, x.shape)
+        return self._add_op(x, layer.weight, addend)
 
 
 def use_dense_matmul(linear: nn.Module | None, out_dtype: torch.dtype) -> bool:
@@ -679,8 +702,28 @@ def use_fp8_moe_kernel(experts: nn.Module, swiglu_limit: float | None) -> bool:
     return True
 
 
+def combine_latent_moe(
+    moe: LatentMoE, x: torch.Tensor, latent: torch.Tensor
+) -> torch.Tensor:
+    """What vLLM's MoE runner does after the routed experts of a latent MoE
+    built with `caller_combines`: the up projection of their unreduced latent
+    output, plus the shared expert's output, all-reduced once. With the dense
+    matmul kernel the up projection adds the shared output itself."""
+    up_proj = moe.routed_expert_up_proj
+    assert moe.shared_experts is not None and up_proj is not None
+    shared = moe.shared_experts(x)
+    method = up_proj.quant_method
+    if isinstance(method, DenseMatmulLinearMethod) and method.out_dtype == shared.dtype:
+        out = method.apply_with_addend(up_proj, latent, shared)
+    else:
+        out = up_proj(latent)[0] + shared
+    return tensor_model_parallel_all_reduce(out)
+
+
 class FlashMoE(nn.Module):
-    """Latent routed experts plus a shared expert, then the sandwich norm."""
+    """Latent routed experts plus a shared expert, then the sandwich norm.
+    The model combines them itself (`combine_latent_moe`), so the shared
+    expert's output joins the up projection's kernel."""
 
     def __init__(
         self, config: HYV4FlashTextConfig, quant_config, quant_for, prefix: str
@@ -715,6 +758,7 @@ class FlashMoE(nn.Module):
             num_expert_group=1,
             topk_group=1,
             swiglu_limit=float(swiglu_limit) if swiglu_limit else None,
+            caller_combines=shared is not None,
         )
         # The routed experts' dense linears; the fused-MoE runner calls the
         # latent projections as modules, so they keep their objects.
@@ -734,6 +778,8 @@ class FlashMoE(nn.Module):
 
     def forward(self, x: torch.Tensor, normalize: bool = True) -> torch.Tensor:
         out = self.moe(x)
+        if self.moe.caller_combines:
+            out = combine_latent_moe(self.moe, x, out)
         return self.combine_output_norm(out) if normalize else out
 
 
