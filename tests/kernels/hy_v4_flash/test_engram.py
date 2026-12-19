@@ -1,0 +1,126 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash Engram kernels against the model's per-op PyTorch math."""
+
+import jax
+import jax.numpy as jnp
+import ml_dtypes
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.hy_v4_flash import engram
+
+HC, DIM, HEADS, HEAD_DIM, TOKENS = 4, 256, 2, 96, 40
+EPS = float(np.finfo(np.float32).eps)
+NORM_EPS = 1e-6
+
+
+def _interpret():
+    """The Pallas interpreter off a TPU (called in tests, not at import)."""
+    return jax.default_backend() != "tpu"
+
+
+def _bf16(x):
+    return np.asarray(x, np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
+
+
+def _rms(x, eps=EPS):
+    x = np.asarray(x, np.float64)
+    return x / np.sqrt((x**2).mean(-1, keepdims=True) + eps)
+
+
+def _reference_project(rows, lookup_norm, weight, bias):
+    rows = rows.reshape(TOKENS, HEADS, HEAD_DIM)
+    rows = _bf16(_rms(rows) * lookup_norm).reshape(TOKENS, -1)
+    return _bf16(rows.astype(np.float64) @ weight.T + bias)
+
+
+def _reference_update(
+    hidden, out, post, out_norm, proj, live, key_w, query_w, scale_w, gamma
+):
+    """`HCLayer.add`, then `FlashEngram.forward` after its all-reduce."""
+    streams = hidden.reshape(TOKENS, HC, DIM)
+    out = _bf16(_rms(out, NORM_EPS) * out_norm)
+    streams = _bf16(post[:, :, None] * out[:, None, :] + streams)
+    proj = proj.reshape(TOKENS, HC + 1, DIM)
+    key = _bf16(_rms(proj[:, :HC]) * key_w)
+    query = _bf16(_rms(streams) * query_w)
+    dot = _bf16(_bf16(key * query).sum(-1))
+    dot = _bf16(dot * DIM**-0.5)
+    magnitude = _bf16(np.sqrt(np.maximum(np.abs(dot), 1e-6)))
+    gate = _bf16(1.0 / (1.0 + np.exp(-np.sign(dot) * magnitude)))
+    signal = gamma * _rms(proj[:, HC])
+    update = _bf16((gate[..., None] + scale_w) * signal[:, None, :])
+    return _bf16(streams + update * live[:, :, None]).reshape(TOKENS, -1)
+
+
+def test_engram_project_matches_reference():
+    rng = np.random.default_rng(0)
+    rows = _bf16(rng.standard_normal((TOKENS, HEADS * HEAD_DIM)))
+    lookup_norm = _bf16(rng.uniform(0.5, 1.5, (HEADS, HEAD_DIM)))
+    weight = _bf16(rng.standard_normal(((HC + 1) * DIM, HEADS * HEAD_DIM)) * 0.1)
+    bias = _bf16(rng.standard_normal((HC + 1) * DIM) * 0.1)
+
+    got = engram.engram_project(
+        *(jnp.asarray(a, jnp.bfloat16) for a in (rows, lookup_norm, weight, bias)),
+        eps=EPS,
+        block_tokens=16,
+        interpret=_interpret(),
+    )
+    want = _reference_project(rows, lookup_norm, weight, bias)
+    # The matmul sums in another order: one bf16 step apart at most.
+    np.testing.assert_allclose(
+        np.asarray(got, np.float32), want, rtol=1 / 128, atol=1e-2
+    )
+
+
+@pytest.mark.parametrize("live_all", [True, False], ids=["live", "partly_live"])
+def test_engram_update_matches_reference(live_all):
+    rng = np.random.default_rng(1)
+    hidden = _bf16(rng.standard_normal((TOKENS, HC * DIM)))
+    out = _bf16(rng.standard_normal((TOKENS, DIM)) * 3)
+    post = rng.uniform(0.0, 2.0, (TOKENS, HC)).astype(np.float32)
+    out_norm = _bf16(rng.uniform(0.5, 1.5, DIM))
+    proj = _bf16(rng.standard_normal((TOKENS, (HC + 1) * DIM)))
+    live = np.ones((TOKENS, 1), np.float32)
+    if not live_all:
+        live[::3] = 0.0
+    key_w, query_w = (_bf16(rng.uniform(0.5, 1.5, (HC, DIM))) for _ in range(2))
+    scale_w = _bf16(rng.standard_normal((HC, DIM)) * 0.1)
+    gamma = _bf16(rng.uniform(0.5, 1.5, DIM))
+
+    bf16 = jnp.bfloat16
+    got = engram.engram_update(
+        jnp.asarray(hidden, bf16),
+        jnp.asarray(out, bf16),
+        jnp.asarray(post),
+        jnp.asarray(out_norm, bf16),
+        jnp.asarray(proj, bf16),
+        jnp.asarray(live, bf16),
+        *(jnp.asarray(a, bf16) for a in (key_w, query_w, scale_w, gamma)),
+        eps=EPS,
+        out_norm_eps=NORM_EPS,
+        block_tokens=16,
+        interpret=_interpret(),
+    )
+    want = _reference_update(
+        hidden, out, post, out_norm, proj, live, key_w, query_w, scale_w, gamma
+    )
+    got = np.asarray(got, np.float32)
+    # Sums rounded the other way move a gate by a bf16 step.
+    np.testing.assert_allclose(got, want, rtol=2 / 128, atol=2e-2)
+    if not live_all:
+        # Tokens without buckets only get the previous block's output.
+        dead = want.reshape(TOKENS, HC, DIM)[::3]
+        np.testing.assert_array_equal(got.reshape(TOKENS, HC, DIM)[::3], dead)
