@@ -40,6 +40,7 @@ from collections.abc import Iterable
 from typing import Any, cast
 
 import jax
+import jax.numpy as jnp
 import torch
 from torch import nn
 from torch.tpu import pallas
@@ -48,6 +49,10 @@ from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -59,6 +64,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.kernels import dense_matmul as dense_matmul_kernel
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
@@ -377,6 +383,58 @@ class DenseFeedForward(nn.Module):
         return self.post_fc2_norm(out) if normalize else out
 
 
+@functools.cache
+def _dense_matmul_op(out_dtype: torch.dtype):
+    """A bias-free bf16 linear's op (`kernels/dense_matmul.py`), with an
+    `out_dtype` result."""
+    jax_dtype = {torch.bfloat16: jnp.bfloat16, torch.float32: jnp.float32}[out_dtype]
+
+    def run(x: jax.Array, w: jax.Array) -> jax.Array:
+        return dense_matmul_kernel.dense_matmul(x, w, out_dtype=jax_dtype)
+
+    name = str(out_dtype).removeprefix("torch.")
+    op = pallas.jax_op(f"pallas::dense_matmul_{name}", run)
+    op.register_fake(
+        lambda x, w: x.new_empty((x.shape[0], w.shape[0]), dtype=out_dtype)
+    )
+    return op
+
+
+class DenseMatmulLinearMethod(UnquantizedLinearMethod):
+    """vLLM's unquantized method with the matmul as one Pallas kernel on the
+    `[out, in]` weight. The result is cast once from the f32 accumulator to
+    `out_dtype`: f32 router logits are not a bf16 product cast up."""
+
+    def __init__(self, out_dtype: torch.dtype) -> None:
+        super().__init__()
+        self._op = _dense_matmul_op(out_dtype)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert bias is None and x.dim() == 2, (bias is None, x.shape)
+        return self._op(x, layer.weight)
+
+
+def use_dense_matmul(linear: nn.Module | None, out_dtype: torch.dtype) -> bool:
+    """Runs a bias-free bf16 `ReplicatedLinear` that has vLLM's plain
+    unquantized method (the router gate, the latent projections) with the
+    dense matmul kernel. Returns whether it does."""
+    if not (
+        isinstance(linear, ReplicatedLinear)
+        and type(linear.quant_method) is UnquantizedLinearMethod
+        and linear.bias is None
+        and linear.weight.dtype == torch.bfloat16
+    ):
+        return False
+    # pyrefly: ignore[bad-assignment]
+    linear.quant_method = DenseMatmulLinearMethod(out_dtype)
+    return True
+
+
 class FlashMoE(nn.Module):
     """Latent routed experts plus a shared expert, then the sandwich norm."""
 
@@ -414,6 +472,11 @@ class FlashMoE(nn.Module):
             topk_group=1,
             swiglu_limit=float(swiglu_limit) if swiglu_limit else None,
         )
+        # The routed experts' dense linears; the fused-MoE runner calls the
+        # latent projections as modules, so they keep their objects.
+        use_dense_matmul(self.moe.gate, torch.float32)
+        use_dense_matmul(self.moe.routed_expert_down_proj, torch.bfloat16)
+        use_dense_matmul(self.moe.routed_expert_up_proj, torch.bfloat16)
         self.combine_output_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     @property

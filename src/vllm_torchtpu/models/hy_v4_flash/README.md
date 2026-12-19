@@ -62,7 +62,9 @@ two-shot all-reduce (reduce-scatter and all-gather by remote DMA) that
 `all_reduce.py` runs for small tensors.
 
 The MoE layers use shared Pallas kernels: `gmm_v2` for the FP8 routed
-experts, `kernels/router_topk.py` for the top-16 selection (it also reads the
+experts, `kernels/dense_matmul.py` for the router's f32 logits and the bf16
+latent down and up projections, `kernels/router_topk.py` for the top-16
+selection (it also reads the
 selected experts' weights), and `kernels/megablox/moe_onehot_permute.py` to
 move the routed rows of prefill-sized steps. The shared expert, like layer 0's
 dense MLP, runs `kernels/swiglu_mlp.py` when its weights load as bf16. With the
