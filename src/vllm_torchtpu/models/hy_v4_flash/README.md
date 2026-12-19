@@ -31,8 +31,8 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
 - `model.py`: iHC residual streams (4), dense layer 0, latent MoE layers
   (512 experts, top-16, clamped SwiGLU, shared expert), weight loading. Each
   layer hands its MLP output and post gates to the next layer's iHC mix.
-- `all_reduce.py`: the model's TP all-reduce: decode-sized bf16 tensors run
-  the Pallas kernel, larger ones vLLM's.
+- `all_reduce.py`: the model's TP all-reduce: every bf16 all-reduce runs a
+  Pallas kernel picked by size (two-shot, one-shot or ring).
 - `hooks.py`: runner hooks (`ModelHooks`): Engram host inputs, IndexPool
   cache allocation, and the parameter banks.
 - `param_bank.py`: after loading, stacks each small per-layer tensor (norm
@@ -59,9 +59,11 @@ attention layer's projections, norms, RoPE and key absorption up to the MLA
 kernel's inputs, `kernels/mla/gated_output.py` runs its W_UV up-projection,
 sigmoid gate and o_proj up to the all-reduce (both when the dense weights load
 as bf16), `kernels/mla/tensorcore_kv_write.py` writes each step's latent
-keys into the FP8 KV cache, and `kernels/collectives/all_reduce.py` is the
-two-shot all-reduce (reduce-scatter and all-gather by remote DMA) that
-`all_reduce.py` runs for small tensors.
+keys into the FP8 KV cache, and `kernels/collectives/all_reduce.py` holds the
+all-reduces (reduce-scatter and all-gather by remote DMA) that
+`all_reduce.py` runs: the two-shot up to 768 KiB, the one-shot for the
+MoE's decode-sized latent output, and above 768 KiB a bidirectional ring
+along the chips' links.
 
 The MoE layers use shared Pallas kernels: `kernels/dense_matmul.py` for the
 router's f32 logits and the bf16 latent down and up projections,

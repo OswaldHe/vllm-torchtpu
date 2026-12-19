@@ -13,10 +13,19 @@
 # limitations under the License.
 """Hy4-Flash's TP all-reduce (`distributed/tpu_communicator.ModelAllReduce`).
 
-Small bf16 all-reduces (decode) run the two-shot Pallas kernel
-(`kernels/collectives/all_reduce.py`): on a v6e-8 it takes 10.1 instead of
-13.1 us for `[16, 3072]` and 11.4 instead of 14.0 us for `[32, 3072]`, and
-ties at 64 rows. Larger ones keep vLLM's all-reduce.
+Every bf16 all-reduce of the model runs a Pallas kernel from
+`kernels/collectives/all_reduce.py`, picked by size. On a v6e-8, us per
+call (XLA's all-reduce in parentheses):
+
+- up to 768 KiB, the two-shot: `[16, 3072]` 9.6 (13.2), `[64, 1536]` 10.5
+  (14.1), `[128, 3072]` 22.5 (16.6, and the ring 25.8);
+- above, the bidirectional ring along the chips' links: `[256, 3072]` 26.5
+  (28.2), `[1024, 3072]` 67.2 (69.4), `[1024, 1536]` 39.0 (35.0);
+- the MoE's `[16, 1536]`, which no two-shot grid splits, the one-shot: 8.9
+  (7.1 to 8.5).
+
+Shapes no kernel can split, and tensors over 16 MiB (whose ring buffers
+would not fit in VMEM), keep vLLM's all-reduce.
 """
 
 from __future__ import annotations
@@ -37,23 +46,74 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Above this many rows the kernel is no faster than XLA's all-reduce.
-MAX_ROWS = 32
-# The kernel's barrier semaphore id; no other kernel in the Hy4-Flash
+# The largest tensor the two-shot reduces; the ring takes larger ones.
+TWO_SHOT_MAX_BYTES = 768 * 1024
+# The largest tensor the one-shot reduces: it sends the whole tensor to
+# every device.
+ONE_SHOT_MAX_BYTES = 64 * 1024
+# The largest tensor the ring reduces: it holds the input and two buffers
+# of 7/8 of it each in VMEM.
+RING_MAX_BYTES = 16 * 1024 * 1024
+# Barrier semaphore ids: one step can run all three kernels (the attention
+# and MoE outputs differ in width), and no other kernel in the Hy4-Flash
 # program uses a barrier.
-_COLLECTIVE_ID = 0
-# bf16 rows of one (16, 128) tile.
-_ROW_TILE = 16
-_LANES = 128
+_COLLECTIVE_IDS = {"two-shot": 0, "ring": 1, "one-shot": 2}
+
+
+def ring_order(coords: Sequence[Sequence[int] | None]) -> tuple[int, ...]:
+    """Mesh indices in an order where each device and the next (the last
+    and the first included) are neighbours on the chips' 2-D grid, given
+    each mesh index's chip coordinates (None if unknown); mesh order if the
+    chips do not form a full grid with an even side of at least 2 by 2."""
+    n = len(coords)
+    identity = tuple(range(n))
+    if any(c is None or len(c) < 2 or any(c[2:]) for c in coords):
+        return identity
+    where = {(c[0], c[1]): k for k, c in enumerate(coords) if c is not None}
+    xs = sorted({x for x, _ in where})
+    ys = sorted({y for _, y in where})
+    if len(where) != n or len(xs) * len(ys) != n:
+        return identity
+    if xs != list(range(xs[0], xs[0] + len(xs))) or ys != list(
+        range(ys[0], ys[0] + len(ys))
+    ):
+        return identity
+    swap = len(ys) % 2 == 1
+    if swap:
+        xs, ys = ys, xs
+    if len(ys) % 2 or len(xs) < 2:
+        return identity
+    # Snake through columns 1.. row by row (an even number of rows ends
+    # next to column 0), then back up column 0.
+    cells = []
+    for row, y in enumerate(ys):
+        cells += [(x, y) for x in (xs[1:] if row % 2 == 0 else xs[:0:-1])]
+    cells += [(xs[0], y) for y in reversed(ys)]
+    return tuple(where[(y, x) if swap else (x, y)] for x, y in cells)
+
+
+def kernel_for(rows: int, cols: int, num_devices: int) -> str | None:
+    """The kernel that reduces a bf16 `[rows, cols]` tensor, or None for
+    vLLM's all-reduce."""
+    size = rows * cols * 2
+    two_shot = all_reduce_kernel.two_shot_split(rows, cols, num_devices)
+    if size <= TWO_SHOT_MAX_BYTES and two_shot is not None:
+        return "two-shot"
+    if size <= ONE_SHOT_MAX_BYTES:
+        return "one-shot"
+    if size <= RING_MAX_BYTES and all_reduce_kernel.ring_layout(
+        rows, cols, num_devices
+    ):
+        return "ring"
+    return None
 
 
 class PallasAllReduce:
-    """The two-shot Pallas all-reduce for the whole-world TP group."""
+    """The Pallas all-reduces for the whole-world TP group."""
 
-    def __init__(self, max_rows: int = MAX_ROWS) -> None:
-        self.max_rows = max_rows
+    def __init__(self) -> None:
         self.size = 0
-        self._op: Any = None
+        self._ops: dict[str, Any] = {}
 
     def setup(
         self, model: torch.nn.Module, vllm_config: Any, device: torch.device
@@ -72,42 +132,51 @@ class PallasAllReduce:
         if mesh.size != group.world_size:
             return None
         self.size = group.world_size
-        self._op = _build_op(mesh)
+        ring = ring_order([_chip_coords().get(int(d.id)) for d in mesh.devices.flat])
+        self._ops = {kind: _build_op(mesh, kind, ring) for kind in _COLLECTIVE_IDS}
         logger.info_once(
-            "Hy4-Flash: TP all-reduces of up to %d bf16 rows run the Pallas "
-            "two-shot kernel",
-            self.max_rows,
+            "Hy4-Flash: TP all-reduces run the Pallas two-shot (up to %d KiB), "
+            "one-shot or ring kernel; ring order %s",
+            TWO_SHOT_MAX_BYTES // 1024,
+            ring,
         )
         return tuple(group.ranks)
 
     def all_reduce(self, ranks: Sequence[int], x: torch.Tensor) -> torch.Tensor | None:
-        if x.dtype != torch.bfloat16 or x.dim() != 2 or self._op is None:
+        if x.dtype != torch.bfloat16 or x.dim() != 2 or not self._ops:
             return None
-        rows, cols = x.shape
         # A branch on the token count: each side gets its own trace
         # (`compilation/shape_variants.py`).
-        # The MoE's latent `[T, 1536]` reduce keeps XLA's: the kernel is not
-        # faster there.
-        if not (
-            cols % (self.size * _LANES) == 0
-            and shape_variants.can_branch_on_token_count()
-            and rows <= self.max_rows
-            and rows % _ROW_TILE == 0
-        ):
+        if not shape_variants.can_branch_on_token_count():
             return None
-        return self._op(x)
+        rows, cols = x.shape
+        kind = kernel_for(rows, cols, self.size)
+        return None if kind is None else self._ops[kind](x)
 
 
-def _build_op(mesh) -> Any:
+def _chip_coords() -> dict[int, Sequence[int] | None]:
+    """Each TPU device's chip coordinates by global device id, from the PJRT
+    attributes Torchtpu gathers from every rank (the mesh's devices are
+    abstract and have none)."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    return {int(d.id): d.coords for d in tpu_distributed.global_device_attributes()}
+
+
+def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
     (axis,) = mesh.axis_names
     spec = P(axis)
-    kernel = functools.partial(
-        all_reduce_kernel.all_reduce_shard,
-        axis_name=axis,
-        num_devices=mesh.size,
-        oneshot=False,
-        collective_id=_COLLECTIVE_ID,
+    common = dict(
+        axis_name=axis, num_devices=mesh.size, collective_id=_COLLECTIVE_IDS[kind]
     )
+    if kind == "ring":
+        kernel = functools.partial(
+            all_reduce_kernel.all_reduce_ring_shard, ring=ring, **common
+        )
+    else:
+        kernel = functools.partial(
+            all_reduce_kernel.all_reduce_shard, oneshot=kind == "one-shot", **common
+        )
 
     def run(x: jax.Array) -> jax.Array:
         x = jax.device_put(x, NamedSharding(mesh, spec))
@@ -116,7 +185,7 @@ def _build_op(mesh) -> Any:
         )(x)
 
     op = pallas.jax_op(
-        f"pallas::hy_v4_flash_all_reduce_{mesh.size}",
+        f"pallas::hy_v4_flash_all_reduce_{kind.replace('-', '_')}_{mesh.size}",
         run,
         mesh=mesh,
         input_partition_specs=(spec,),
