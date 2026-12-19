@@ -14,9 +14,10 @@
 """Hy4-Flash attention: gated MLA with learnable sinks on TPU.
 
 Every layer is MLA (latent 512 + RoPE 64) on TensorCore kernels:
-`kernels/mla/tensorcore_kv_write.py` quantizes this step's latents into the
-paged caches, and `hy4_flash_mla` (`kernels/hy_v4_flash/mla.py`) streams the
-cache pages with a mask. A
+`kernels/mla/prologue.py` turns the hidden states into the absorbed queries
+and this step's latents, `kernels/mla/tensorcore_kv_write.py` quantizes the
+latents into the paged caches, and `hy4_flash_mla`
+(`kernels/hy_v4_flash/mla.py`) streams the cache pages with a mask. A
 sliding-window layer attends to its last `sliding_window` positions; a DSA
 layer to the groups its IndexPool (`kernels/hy_v4_flash/indexpool.py`)
 selects, passed as group bits.
@@ -52,10 +53,15 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_torchtpu.kernels.hy_v4_flash import indexpool
 from vllm_torchtpu.kernels.hy_v4_flash import mla as flash_mla
+from vllm_torchtpu.kernels.mla import prologue as mla_prologue
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUMLAAttention,
+)
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.quantization.configs import (
+    should_quantize_on_load,
 )
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -81,6 +87,56 @@ def rope_interleaved(
     even, odd = x[..., 0::2], x[..., 1::2]
     out = torch.stack((even * cos - odd * sin, odd * cos + even * sin), dim=-1)
     return out.flatten(-2)
+
+
+def _mla_prologue_op(eps: float):
+    """The fused MLA prologue op (`kernels/mla/prologue.py`) for norms with
+    epsilon `eps`."""
+    key = f"pallas::mla_prologue_e{eps:.3g}".replace(".", "p").replace("-", "m")
+    if key in _OPS:
+        return _OPS[key]
+
+    def run(
+        x: jax.Array,
+        positions: jax.Array,
+        inv_freq: jax.Array,
+        q_norm: jax.Array,
+        kv_norm: jax.Array,
+        w_kv_a: jax.Array,
+        w_q_a: jax.Array,
+        w_q_b: jax.Array,
+        w_uk_t: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        return mla_prologue.mla_prologue(
+            x,
+            positions,
+            inv_freq,
+            q_norm,
+            kv_norm,
+            w_kv_a,
+            w_q_a,
+            w_q_b,
+            w_uk_t,
+            eps=eps,
+        )
+
+    op = pallas.jax_op(key, run)
+
+    def fake(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_uk_t):
+        tokens = x.shape[0]
+        heads, _, latent = w_uk_t.shape
+        rope = w_kv_a.shape[0] - latent
+        return (
+            x.new_empty(tokens, w_q_a.shape[0]),
+            x.new_empty(tokens, heads, latent),
+            x.new_empty(tokens, heads, rope),
+            x.new_empty(tokens, latent),
+            x.new_empty(tokens, rope),
+        )
+
+    op.register_fake(fake)
+    _OPS[key] = op
+    return op
 
 
 def _flash_mla_op(layer: HyFlashMLA, window: int | None):
@@ -588,6 +644,17 @@ class HyFlashAttention(nn.Module):
             use_sparse=True,
         )
         self.mla_attn.window = self.window if self.is_window else None
+        # One Pallas kernel runs the projections up to the MLA kernel's inputs
+        # when they are bf16 (chips without an FP8 MXU); it reads the weights
+        # in vLLM's [out, in] layout.
+        dense = ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj")
+        self.fused_prologue = all(
+            quant_for(f"{prefix_attn}.{name}") is None for name in dense
+        ) and not should_quantize_on_load(self.mla_attn.prefix)
+        if self.fused_prologue:
+            for name in dense:
+                setattr(getattr(self, name), KEEP_VLLM_LAYOUT_ATTR, True)
+            self._prologue_op = _mla_prologue_op(eps)
 
     @property
     def output_norm(self) -> RMSNorm:
@@ -619,7 +686,20 @@ class HyFlashAttention(nn.Module):
         normalize: bool = True,
     ) -> torch.Tensor:
         """The block output, after `post_proj_norm` unless not `normalize`."""
-        q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue(positions, hidden_states)
+        if self.fused_prologue:
+            q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue_op(
+                hidden_states,
+                positions,
+                self.inv_freq,
+                self.q_a_layernorm.weight,
+                self.kv_a_layernorm.weight,
+                self.kv_a_proj_with_mqa.weight,
+                self.q_a_proj.weight,
+                self.q_b_proj.weight,
+                self.mla_attn.W_UK_T,
+            )
+        else:
+            q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue(positions, hidden_states)
         words = None
         if self.compressed_indexer is not None:
             attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
