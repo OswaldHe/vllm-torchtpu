@@ -32,14 +32,18 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
-
 FP8_MAX = 448.0
 GROUP = 4
 CHUNK_TILES = 8
 _FRONT = 8
 # Segment metadata rows (SMEM).
 _PAGE, _SLOT, _COUNT, _TOKEN, _TILE = range(5)
+
+
+def _vmem_limit() -> int:
+    """Half the chip's VMEM: the step's quantized latents and rope tiles stay
+    in VMEM, beyond the compiler's default scoped limit."""
+    return pltpu.get_tpu_info().vmem_capacity_bytes // 2
 
 
 def _quantize(x: jax.Array, k_scale: float) -> jax.Array:
@@ -253,9 +257,9 @@ def write_kv(
         input_output_aliases={6: 0, 7: 1},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=scoped_vmem_limit(),
+            vmem_limit_bytes=_vmem_limit(),
         ),
-        name="hy4_flash_write_kv",
+        name="mla_tensorcore_kv_write",
     )(
         seq_lens,
         block_tables,

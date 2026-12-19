@@ -11,12 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU tests of the Hy4-Flash cache writer and masked MLA kernel.
+"""TPU tests of the Hy4-Flash masked MLA kernel.
 
-The reference is float32 numpy over the same FP8 values: `write_kv` must
-leave the caches byte-identical to a direct quantize-and-store, and
-`hy4_flash_mla` must match a dense softmax (with the sink in the
-denominator) over the keys each token may see.
+The TensorCore cache writer fills the caches; the reference is float32 numpy
+over the same FP8 values: `hy4_flash_mla` must match a dense softmax (with
+the sink in the denominator) over the keys each token may see.
 """
 
 import jax
@@ -24,7 +23,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.hy_v4_flash import kv_write, mla
+from vllm_torchtpu.kernels.hy_v4_flash import mla
+from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 
 pytestmark = pytest.mark.tpu_test
 
@@ -108,9 +108,8 @@ class _Batch:
 def _write(batch):
     kv_c = jnp.asarray(batch.kv_c, jnp.bfloat16)
     k_pe = jnp.asarray(batch.k_pe, jnp.bfloat16)
-    nope, rope = jax.jit(kv_write.write_kv, donate_argnums=(0, 1))(
-        *batch.caches(), kv_c, k_pe, *batch.meta
-    )
+    write = jax.jit(tensorcore_kv_write.write_kv, donate_argnums=(0, 1))
+    nope, rope = write(*batch.caches(), kv_c, k_pe, *batch.meta)
     # The expected caches: this step's (bf16-rounded) latents stored.
     kv_c, k_pe = np.asarray(kv_c, np.float32), np.asarray(k_pe, np.float32)
     for i, (kv, q) in enumerate(REQUESTS):
@@ -118,22 +117,6 @@ def _write(batch):
             t = batch.starts[i] + j
             batch._store(i, pos, kv_c[t], k_pe[t])
     return nope, rope
-
-
-def test_write_kv_matches_direct_store():
-    batch = _Batch(0)
-    untouched = np.setdiff1d(np.arange(PAGES), batch.tables[: len(REQUESTS)])
-    nope, rope = _write(batch)
-    nope = np.asarray(nope).reshape(PAGES, PAGE, 512)
-    rope = np.asarray(rope).reshape(PAGES, PAGE, 128)
-    # Every cached position; slots past a request's length may change (the
-    # kernel rewrites whole four-token rope tiles).
-    for i, (kv, _) in enumerate(REQUESTS):
-        pages, slots = batch.slot(i, np.arange(kv))
-        np.testing.assert_array_equal(nope[pages, slots], batch.nope[pages, slots])
-        np.testing.assert_array_equal(rope[pages, slots], batch.rope[pages, slots])
-    np.testing.assert_array_equal(nope[untouched], batch.nope[untouched])
-    np.testing.assert_array_equal(rope[untouched], batch.rope[untouched])
 
 
 def _reference(batch, q_nope, q_pe, sinks, visible, k_scale=1.0):

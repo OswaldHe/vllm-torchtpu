@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash Pallas all-reduce on 8 interpreted CPU devices.
+"""The Pallas all-reduce on 8 interpreted CPU devices.
 
 The check runs in a subprocess: the CPU device count is fixed when JAX
 starts, and the rest of the session expects one CPU device.
@@ -30,7 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
 
-from vllm_torchtpu.kernels.hy_v4_flash import all_reduce
+from vllm_torchtpu.kernels.collectives import all_reduce
 
 n, rows = 8, 16
 mesh = Mesh(np.array(jax.devices()[:n]), ("x",))
@@ -44,6 +44,7 @@ for oneshot, cols in ((True, 2048), (False, 2048)):
         axis_name="x",
         num_devices=n,
         oneshot=oneshot,
+        collective_id=0,
         interpret=True,
     )
     run = jax.jit(

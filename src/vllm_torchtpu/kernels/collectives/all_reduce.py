@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TP all-reduce of a small `[T, D]` bf16 tensor in one Pallas kernel.
+"""All-reduce of a small `[T, D]` tensor over one mesh axis in one Pallas
+kernel.
 
 Decode all-reduces are latency bound. Inside `shard_map` over a one-axis mesh
 of `n` devices, the kernel first waits until every device has entered it (so
@@ -37,14 +38,17 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
-
-# The barrier semaphore id of this kernel; no other kernel in the Hy4-Flash
-# program uses a barrier.
-COLLECTIVE_ID = 0
 _LANES = 128
 _HBM = pl.BlockSpec(memory_space=pltpu.HBM)
 _MESH = pl.DeviceIdType.MESH
+
+
+def _vmem_limit(interpret: bool) -> int | None:
+    """Half the chip's VMEM, for the receive buffers; None (the compiler's
+    default) under the interpreter, which has no chip to ask."""
+    if interpret:
+        return None
+    return pltpu.get_tpu_info().vmem_capacity_bytes // 2
 
 
 def _wait(ref, sem) -> None:
@@ -118,12 +122,15 @@ def all_reduce_shard(
     num_devices: int,
     *,
     oneshot: bool,
+    collective_id: int,
     interpret: bool = False,
 ) -> jax.Array:
     """Inside `shard_map`: `x` `[T, D]` summed over the `num_devices` of the
     mesh axis `axis_name`.
 
     Two-shot needs `D` to be a multiple of `num_devices * 128`.
+    `collective_id` picks the barrier semaphore: kernels that can run in one
+    program need distinct ids.
     """
     rows, cols = x.shape
     n = num_devices
@@ -147,9 +154,9 @@ def all_reduce_shard(
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
+            collective_id=collective_id,
+            vmem_limit_bytes=_vmem_limit(interpret),
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
-        name=f"hy4_flash_all_reduce_{'one' if oneshot else 'two'}shot",
+        name=f"all_reduce_{'one' if oneshot else 'two'}shot",
     )(x)

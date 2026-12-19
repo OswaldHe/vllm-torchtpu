@@ -78,8 +78,9 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
 
 
 def _check_cache_layout() -> None:
-    """The Hy4-Flash kernels (`kernels/hy_v4_flash`) read and write the
-    sparse-MLA caches in the TensorCore layout only."""
+    """The Hy4-Flash attention kernels (`kernels/hy_v4_flash/mla.py`,
+    `kernels/mla/tensorcore_kv_write.py`) read and write the sparse-MLA
+    caches in the TensorCore layout only."""
     from vllm_torchtpu import envs
 
     layouts = (envs.TPU_SPARSE_MLA_NOPE_LAYOUT, envs.TPU_SPARSE_MLA_ROPE_LAYOUT)

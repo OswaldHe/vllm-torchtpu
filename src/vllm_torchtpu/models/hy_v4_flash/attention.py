@@ -13,9 +13,10 @@
 # limitations under the License.
 """Hy4-Flash attention: gated MLA with learnable sinks on TPU.
 
-Every layer is MLA (latent 512 + RoPE 64) on the TensorCore kernels in
-`kernels/hy_v4_flash`: `write_kv` quantizes this step's latents into the
-paged caches, and `hy4_flash_mla` streams the cache pages with a mask. A
+Every layer is MLA (latent 512 + RoPE 64) on TensorCore kernels:
+`kernels/mla/tensorcore_kv_write.py` quantizes this step's latents into the
+paged caches, and `hy4_flash_mla` (`kernels/hy_v4_flash/mla.py`) streams the
+cache pages with a mask. A
 sliding-window layer attends to its last `sliding_window` positions; a DSA
 layer to the groups its IndexPool (`kernels/hy_v4_flash/indexpool.py`)
 selects, passed as group bits.
@@ -49,8 +50,9 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_torchtpu.kernels.hy_v4_flash import indexpool, kv_write
+from vllm_torchtpu.kernels.hy_v4_flash import indexpool
 from vllm_torchtpu.kernels.hy_v4_flash import mla as flash_mla
+from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUMLAAttention,
@@ -97,7 +99,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
 
     def run(nope, rope, ql_nope, q_pe, kv_c, k_pe, *meta_sinks_words):
         seq_lens, tables, qsl, dist, sinks, *words = meta_sinks_words
-        nope, rope = kv_write.write_kv(
+        nope, rope = tensorcore_kv_write.write_kv(
             nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
         )
         out = flash_mla.hy4_flash_mla(

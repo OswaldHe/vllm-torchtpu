@@ -14,7 +14,7 @@
 """Hy4-Flash's TP all-reduce (`distributed/tpu_communicator.ModelAllReduce`).
 
 Small bf16 all-reduces (decode) run the two-shot Pallas kernel
-(`kernels/hy_v4_flash/all_reduce.py`): on a v6e-8 it takes 10.1 instead of
+(`kernels/collectives/all_reduce.py`): on a v6e-8 it takes 10.1 instead of
 13.1 us for `[16, 3072]` and 11.4 instead of 14.0 us for `[32, 3072]`, and
 ties at 64 rows. Larger ones keep vLLM's all-reduce.
 """
@@ -32,13 +32,16 @@ from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
 
 from vllm_torchtpu.compilation import shape_variants
-from vllm_torchtpu.kernels.hy_v4_flash import all_reduce as all_reduce_kernel
+from vllm_torchtpu.kernels.collectives import all_reduce as all_reduce_kernel
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 # Above this many rows the kernel is no faster than XLA's all-reduce.
 MAX_ROWS = 32
+# The kernel's barrier semaphore id; no other kernel in the Hy4-Flash
+# program uses a barrier.
+_COLLECTIVE_ID = 0
 # bf16 rows of one (16, 128) tile.
 _ROW_TILE = 16
 _LANES = 128
@@ -103,6 +106,7 @@ def _build_op(mesh) -> Any:
         axis_name=axis,
         num_devices=mesh.size,
         oneshot=False,
+        collective_id=_COLLECTIVE_ID,
     )
 
     def run(x: jax.Array) -> jax.Array:

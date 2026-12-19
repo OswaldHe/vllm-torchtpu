@@ -39,9 +39,8 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   weights, gates, sinks, routing biases) into one buffer per name, so the
   compiled forward takes 939 instead of 1,587 inputs.
 
-The Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
+The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 
-- `kv_write.py`: writes each step's latent keys into the FP8 KV cache.
 - `mla.py`: attention over the paged FP8 cache with sinks, window and DSA
   masks: one call for decode-only requests, one for the rest. FP8 keys are
   converted to bf16 with integer ops in VMEM.
@@ -49,8 +48,11 @@ The Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 - `hc.py`: the iHC mix: the previous block's output added to the streams,
   the pre/post gates, the weighted reduction and the block's RMSNorm in one
   pass.
-- `all_reduce.py`: a two-shot all-reduce (reduce-scatter and all-gather by
-  remote DMA) for small tensors.
+It also uses two shared Pallas kernels: `kernels/mla/tensorcore_kv_write.py`
+writes each step's latent keys into the FP8 KV cache, and
+`kernels/collectives/all_reduce.py` is the two-shot all-reduce
+(reduce-scatter and all-gather by remote DMA) that `all_reduce.py` runs for
+small tensors.
 
 The MoE layers use shared Pallas kernels: `gmm_v2` for the FP8 routed
 experts, `kernels/router_topk.py` for the top-16 selection (it also reads the
