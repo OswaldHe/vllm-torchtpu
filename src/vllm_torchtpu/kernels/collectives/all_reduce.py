@@ -28,6 +28,19 @@ their buffers exist), then either
 
 Every device sums the `n` contributions in f32 in device order, so all get
 the same result.
+
+Larger all-reduces are bandwidth bound, and the two-shot's sends to every
+device cross several links each. `all_reduce_ring_shard` instead passes the
+tensor around a ring of the devices given in link order (each hop one link),
+half of it each way. The tensor is cut into `2n` blocks, one per ring
+position and direction: in the reduce-scatter each block's running sum moves
+one hop and gains that device's part per step, so after `n - 1` steps every
+device holds two reduced blocks, which the all-gather then forwards around
+the ring into every device's output. Each block moves in up to 8 pieces, each
+forwarded as soon as it arrives and is summed, so the hops overlap. The
+running sums travel as the input dtype (bf16), rounded at each hop as XLA's
+ring all-reduce rounds them; the all-gather copies one device's result to
+all, so all get the same result.
 """
 
 from __future__ import annotations
@@ -40,9 +53,14 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import util
+
 _LANES = 128
 # bf16 rows of one (16, 128) tile: a two-shot block starts on one.
 _ROW_TILE = 16
+# Pieces per ring block. 8 needs 2 * 2 * 7 * 8 receive semaphores at 8
+# devices, which with the rest fits the chip's 512.
+_MAX_RING_PIECES = 8
 _HBM = pl.BlockSpec(memory_space=pltpu.HBM)
 _MESH = pl.DeviceIdType.MESH
 
@@ -193,4 +211,188 @@ def all_reduce_shard(
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name=f"all_reduce_{'one' if oneshot else 'two'}shot",
+    )(x)
+
+
+def _lookup(index: jax.Array, table: tuple[int, ...]) -> jax.Array:
+    """`table[index]` for a static table and a traced scalar index."""
+    out = jnp.int32(table[0])
+    for k in range(1, len(table)):
+        out = jnp.where(index == k, jnp.int32(table[k]), out)
+    return out
+
+
+def ring_layout(rows: int, cols: int, n: int) -> tuple[int, ...] | None:
+    """(row blocks, column blocks, piece rows, piece columns, pieces) of a
+    `[rows, cols]` tensor cut into `2n` tile-aligned ring blocks (as many
+    column blocks as fit) of up to 8 pieces each; None if no grid fits."""
+    col_splits = 2 * n
+    while col_splits >= 1:
+        row_splits = 2 * n // col_splits
+        if cols % (col_splits * _LANES) == 0 and rows % (row_splits * _ROW_TILE) == 0:
+            break
+        col_splits //= 2
+    else:
+        return None
+    height, width = rows // row_splits, cols // col_splits
+    pieces = _MAX_RING_PIECES
+    while pieces > 1:
+        if height % (pieces * _ROW_TILE) == 0:
+            return row_splits, col_splits, height // pieces, width, pieces
+        if width % (pieces * _LANES) == 0:
+            return row_splits, col_splits, height, width // pieces, pieces
+        pieces //= 2
+    return row_splits, col_splits, height, width, 1
+
+
+def _ring_kernel(
+    x_ref,
+    o_hbm,
+    recv,
+    acc,
+    recv_sems,
+    send_sems,
+    local_sems,
+    *,
+    axis_name,
+    n,
+    ring,
+    layout,
+):
+    row_splits, col_splits, piece_h, piece_w, pieces = layout
+    block_h = x_ref.shape[0] // row_splits
+    block_w = x_ref.shape[1] // col_splits
+    me = lax.axis_index(axis_name)
+    position = {device: k for k, device in enumerate(ring)}
+    pos = _lookup(me, tuple(position[device] for device in range(n)))
+    right = _lookup(pos, tuple(ring[(k + 1) % n] for k in range(n)))
+    left = _lookup(pos, tuple(ring[(k - 1) % n] for k in range(n)))
+    peers = (right, left)
+    # Only the neighbours write into this device's buffers.
+    util.local_barrier(left, right, double_barrier=True)
+
+    def piece(ref, d, c, k):
+        """Piece `k` of the block of ring direction `d` and chunk `c`."""
+        b = d * n + c
+        row = (b // col_splits) * block_h
+        col = lax.rem(b, col_splits) * block_w
+        if piece_h != block_h:
+            row = row + k * piece_h
+        else:
+            col = col + k * piece_w
+        return ref.at[
+            pl.ds(pl.multiple_of(row, _ROW_TILE), piece_h),
+            pl.ds(pl.multiple_of(col, _LANES), piece_w),
+        ]
+
+    # Direction 0 sends right and reduces chunk pos + 1, direction 1 sends
+    # left and reduces chunk pos - 1. At reduce-scatter step s a device sends
+    # its running sum of chunk rs(d, s) and receives the one of rs(d, s + 1);
+    # at all-gather step s it sends chunk ag(d, s) and receives ag(d, s + 1).
+    def rs(d, s):
+        return lax.rem(pos + (-s if d == 0 else s) % n, n)
+
+    def ag(d, s):
+        return lax.rem(pos + (1 - s if d == 0 else s - 1) % n, n)
+
+    def remote(src, dst, d, phase, s, k):
+        return pltpu.make_async_remote_copy(
+            src_ref=src,
+            dst_ref=dst,
+            send_sem=send_sems.at[phase, d],
+            recv_sem=recv_sems.at[phase, d, s, k],
+            device_id=(peers[d],),
+            device_id_type=_MESH,
+        )
+
+    def ag_send(d, s, k):
+        out = piece(o_hbm, d, ag(d, s), k)
+        remote(acc.at[d, n - 2, k] if s == 0 else out, out, d, 1, s, k).start()
+
+    def reduced(d, k):
+        """This device's reduced piece into its own output."""
+        return pltpu.make_async_copy(
+            acc.at[d, n - 2, k], piece(o_hbm, d, ag(d, 0), k), local_sems.at[d]
+        )
+
+    for d in (0, 1):
+        for k in range(pieces):
+            remote(piece(x_ref, d, rs(d, 0), k), recv.at[d, 0, k], d, 0, 0, k).start()
+    for s in range(n - 1):
+        for k in range(pieces):
+            for d in (0, 1):
+                remote(recv.at[d, s, k], recv.at[d, s, k], d, 0, s, k).wait_recv()
+                mine = piece(x_ref, d, rs(d, s + 1), k)[...].astype(jnp.float32)
+                total = recv[d, s, k].astype(jnp.float32) + mine
+                acc[d, s, k] = total.astype(acc.dtype)
+                if s < n - 2:
+                    remote(
+                        acc.at[d, s, k], recv.at[d, s + 1, k], d, 0, s + 1, k
+                    ).start()
+                else:
+                    reduced(d, k).start()
+                    ag_send(d, 0, k)
+    for s in range(n - 1):
+        for k in range(pieces):
+            for d in (0, 1):
+                out = piece(o_hbm, d, ag(d, s + 1), k)
+                remote(out, out, d, 1, s, k).wait_recv()
+                if s < n - 2:
+                    ag_send(d, s + 1, k)
+    for d in (0, 1):
+        for k in range(pieces):
+            reduced(d, k).wait()
+            for s in range(n - 1):
+                remote(recv.at[d, s, k], recv.at[d, s, k], d, 0, s, k).wait_send()
+                out = piece(o_hbm, d, ag(d, s), k)
+                remote(out, out, d, 1, s, k).wait_send()
+
+
+def all_reduce_ring_shard(
+    x: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    ring: tuple[int, ...],
+    collective_id: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: `x` `[T, D]` summed over the `num_devices` of the
+    mesh axis `axis_name` by a bidirectional ring all-reduce.
+
+    `ring` lists the mesh indices in ring order, best with each neighbour one
+    link away. Needs a `ring_layout` of `x`. `collective_id` picks the
+    barrier semaphore: kernels that can run in one program need distinct ids.
+    """
+    n = num_devices
+    assert sorted(ring) == list(range(n)), ring
+    rows, cols = x.shape
+    layout = ring_layout(rows, cols, n)
+    if layout is None:
+        raise ValueError(f"ring all-reduce cannot split {x.shape} {2 * n} ways")
+    _, _, piece_h, piece_w, pieces = layout
+    return pl.pallas_call(
+        functools.partial(
+            _ring_kernel, axis_name=axis_name, n=n, ring=tuple(ring), layout=layout
+        ),
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            out_specs=_HBM,
+            scratch_shapes=[
+                pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
+                pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
+                pltpu.SemaphoreType.DMA((2, 2, n - 1, pieces)),
+                pltpu.SemaphoreType.DMA((2, 2)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=_vmem_limit(interpret),
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="all_reduce_ring",
     )(x)

@@ -74,6 +74,41 @@ for oneshot, rows, cols in cases:
     got = np.asarray(run(x).astype(jnp.float32)).reshape(n, rows, cols)
     for device in range(n):
         np.testing.assert_array_equal(got[device], want)
+
+# The ring in the link order of a 2 x 4 grid of devices (not mesh order).
+# Its layouts: [32, 2048] in 16 column blocks of 2 row pieces, [32, 8192] in
+# 16 column blocks of 4 column pieces, [64, 1536] in 4 x 4 blocks and
+# [256, 384] in 16 row blocks, unsplit.
+ring = (0, 2, 4, 6, 7, 5, 3, 1)
+ring_cases = ((32, 2048), (32, 8192), (64, 1536), (256, 384))
+assert [all_reduce.ring_layout(r, c, n) for r, c in ring_cases] == [
+    (1, 16, 16, 128, 2),
+    (1, 16, 32, 128, 4),
+    (4, 4, 16, 384, 1),
+    (16, 1, 16, 384, 1),
+]
+for rows, cols in ring_cases:
+    x = jax.random.normal(jax.random.key(rows), (n * rows, cols), jnp.float32)
+    x = x.astype(jnp.bfloat16)
+    want = np.asarray(x.astype(jnp.float32).reshape(n, rows, cols).sum(0))
+    kernel = functools.partial(
+        all_reduce.all_reduce_ring_shard,
+        axis_name="x",
+        num_devices=n,
+        ring=ring,
+        collective_id=0,
+        interpret=True,
+    )
+    run = jax.jit(
+        jax.shard_map(
+            kernel, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
+        )
+    )
+    got = np.asarray(run(x).astype(jnp.float32)).reshape(n, rows, cols)
+    for device in range(n):
+        np.testing.assert_array_equal(got[device], got[0])
+    # Rounded to bf16 at each of the 7 hops, as XLA's ring all-reduce is.
+    np.testing.assert_allclose(got[0], want, rtol=0, atol=0.02 * np.abs(want).max())
 """
 
 
