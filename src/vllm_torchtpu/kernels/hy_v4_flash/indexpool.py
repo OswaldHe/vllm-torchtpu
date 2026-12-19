@@ -13,8 +13,8 @@
 # limitations under the License.
 """Hy4-Flash IndexPool on the TensorCore: pooled-key cache and group selection.
 
-Semantics follow `models/hy_v4_flash/indexer.py` (upstream vLLM's gated
-IndexPool). Two kernels run per DSA layer and step:
+Semantics follow upstream vLLM's gated IndexPool. Two kernels run per DSA
+layer and step:
 
 1. `_pool_kernel` pools every group of 4 tokens that this step completes
    (gated softmax over the members, RMSNorm, RoPE, Hadamard, power-of-two FP8)
