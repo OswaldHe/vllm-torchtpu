@@ -408,9 +408,12 @@ def update_pool(
                 pltpu.SemaphoreType.DMA((4,)),
             ],
         ),
+        # The caches stay in HBM: XLA would otherwise copy the whole caches
+        # into VMEM around the call (they fit), and back, for the few pages
+        # the kernel writes.
         out_shape=[
-            jax.ShapeDtypeStruct(tail_cache.shape, tail_cache.dtype),
-            jax.ShapeDtypeStruct(pool_cache.shape, pool_cache.dtype),
+            pltpu.HBM(tail_cache.shape, tail_cache.dtype),
+            pltpu.HBM(pool_cache.shape, pool_cache.dtype),
         ],
         input_output_aliases={10: 0, 11: 1},
         compiler_params=pltpu.CompilerParams(
@@ -850,7 +853,8 @@ def select_groups(
     common = (
         jnp.asarray(rope_inv_freq(theta)),
         jnp.asarray(hadamard_signs(), jnp.bfloat16),
-        pool_cache,
+        # In HBM, as in `update_pool`: the kernel reads the selected pages.
+        pltpu.with_memory_space_constraint(pool_cache, pltpu.HBM),
     )
     for decode, rows, segment, grid, max_items in (
         (
