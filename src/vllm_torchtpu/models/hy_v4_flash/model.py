@@ -537,11 +537,6 @@ def use_routing_kernel(experts: nn.Module) -> bool:
     return True
 
 
-# Up to this many tokens the dense-expert kernel is faster than the grouped
-# matmuls at Hy4-Flash's shapes on a v6e (they cross between 256 and 384).
-DENSE_MOE_MAX_TOKENS = 256
-
-
 @functools.cache
 def _dense_moe_op(swiglu_limit: float | None):
     """The dense-expert MoE op (`kernels/moe_dense_expert_w8.py`)."""
@@ -580,11 +575,11 @@ def _dense_moe_op(swiglu_limit: float | None):
     return op
 
 
-class DenseDecodeMoE:
-    """The routed experts' `apply_monolithic`: a decode-sized step routes
-    with the layer's routing (the sigmoid routing kernel) and runs the
-    dense-expert MoE kernel; any other step, or a layer that another TPU MoE
-    path armed, runs the TPU FP8 method's."""
+class Fp8MoEKernelApply:
+    """The routed experts' `apply_monolithic`: a step of up to
+    `MAX_TOKENS` tokens routes with the layer's routing (the sigmoid routing
+    kernel) and runs the FP8 MoE kernel; a larger step, or a layer that
+    another TPU MoE path armed, runs the TPU FP8 method's."""
 
     def __init__(self, method: VllmFp8MoEMethodTPU, swiglu_limit: float | None):
         self._method = method
@@ -601,7 +596,7 @@ class DenseDecodeMoE:
         # (`compilation/shape_variants.py`).
         if not (
             x.dim() == 2
-            and rows <= DENSE_MOE_MAX_TOKENS
+            and rows <= dense_moe_kernel.MAX_TOKENS
             and rows % 8 == 0
             and shape_variants.can_branch_on_token_count()
         ):
@@ -659,17 +654,18 @@ class DenseDecodeMoE:
         )
 
 
-def use_dense_decode_moe(experts: nn.Module, swiglu_limit: float | None) -> bool:
-    """Gives FP8 routed experts on the TPU FP8 MoE method the dense-expert
-    kernel for decode-sized steps. Returns whether it does."""
+def use_fp8_moe_kernel(experts: nn.Module, swiglu_limit: float | None) -> bool:
+    """Gives FP8 routed experts on the TPU FP8 MoE method the FP8 MoE kernel
+    (`kernels/moe_dense_expert_w8.py`) for steps it takes. Returns whether it
+    does."""
     method = experts.quant_method
     if not isinstance(method, VllmFp8MoEMethodTPU):
         return False
     # pyrefly: ignore[bad-assignment]
-    method.apply_monolithic = DenseDecodeMoE(method, swiglu_limit)
+    method.apply_monolithic = Fp8MoEKernelApply(method, swiglu_limit)
     logger.info_once(
-        "Hy4-Flash: MoE steps of up to %d tokens run the dense-expert kernel",
-        DENSE_MOE_MAX_TOKENS,
+        "Hy4-Flash: MoE steps of up to %d tokens run the FP8 MoE kernel",
+        dense_moe_kernel.MAX_TOKENS,
     )
     return True
 
@@ -717,7 +713,7 @@ class FlashMoE(nn.Module):
         use_dense_matmul(self.moe.routed_expert_down_proj, torch.bfloat16)
         use_dense_matmul(self.moe.routed_expert_up_proj, torch.bfloat16)
         use_routing_kernel(self.moe.experts.routed_experts)
-        use_dense_decode_moe(
+        use_fp8_moe_kernel(
             self.moe.experts.routed_experts,
             float(swiglu_limit) if swiglu_limit else None,
         )
