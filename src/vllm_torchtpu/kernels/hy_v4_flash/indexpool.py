@@ -53,6 +53,7 @@ _TWO_PI_HI = np.float32(6.28125)
 _TWO_PI_LO = np.float32(2 * np.pi - 6.28125)
 _INV_TWO_PI = np.float32(1 / (2 * np.pi))
 _HIGHEST = lax.Precision.HIGHEST
+_PREFILL_SCORES_BYTES = 16 * 1024 * 1024
 # Per-request metadata rows (SMEM).
 _Q_START, _P0, _KV, _TAIL_OLD, _TAIL_NEW = range(5)
 # Per-tile metadata rows (SMEM).
@@ -444,16 +445,19 @@ def _sortable(x: jax.Array) -> jax.Array:
     return jnp.where(bits < 0, bits ^ jnp.int32(0x7FFFFFFF), bits)
 
 
-def _select_words(scores, upper, num_chunks, budget, width):
+def _select_words(scores, upper, num_chunks, budget, width, select):
     """Pack each row's selection as group bits.
 
     Args:
         scores: `[R, G]` f32 VMEM ref; entries of groups `>= upper` are
-            ignored.
+            ignored. Overwritten with the rows' sort keys.
         upper: `[R, 1]` int32 visible group count (the token's own group).
         num_chunks: Dynamic number of 128-group chunks to scan.
         budget: Groups kept besides the own group.
         width: Output words per row.
+        select: Scalar bool, whether some row sees more than `budget` groups.
+            Without one, every visible group is kept and the selection passes
+            are skipped.
 
     Returns:
         `[R, width]` int32.
@@ -461,34 +465,58 @@ def _select_words(scores, upper, num_chunks, budget, width):
     rows = scores.shape[0]
     lane = lax.broadcasted_iota(jnp.int32, (rows, 128), 1)
 
-    def chunk(c):
-        return _sortable(scores[:, pl.ds(c * 128, 128)]), c * 128 + lane < upper
+    def cols(c):
+        return pl.ds(pl.multiple_of(c * 128, 128), 128)
+
+    def keys(c):
+        return pltpu.bitcast(scores[:, cols(c)], jnp.int32)
 
     def count(pred):
         def body(c, acc):
-            key, visible = chunk(c)
-            return acc + jnp.where(visible & pred(key, c * 128 + lane), 1, 0)
+            return acc + jnp.where(pred(keys(c), c * 128 + lane), 1, 0)
 
         acc = lax.fori_loop(0, num_chunks, body, jnp.zeros((rows, 128), jnp.int32))
         return jnp.sum(acc, axis=1, keepdims=True)
 
-    # Radix select of the budget-th largest key (unsigned order, MSB first).
-    def bit_step(b, found):
-        candidate = found | (jnp.int32(1) << (31 - b))
-        signed = candidate ^ _INT_MIN
-        ok = count(lambda key, g: key >= signed) >= budget
-        return jnp.where(ok, candidate, found)
+    def radix():
+        # The sort keys, once for the 49 passes below. Groups a row cannot see
+        # get the minimum key, which no finite score maps to: the thresholds
+        # below all lie above it, so the passes need no visibility mask. (Its
+        # rows have more than `budget` visible keys above it, so the k-th
+        # largest is above it too.)
+        def to_keys(c, carry):
+            key = jnp.where(
+                c * 128 + lane < upper, _sortable(scores[:, cols(c)]), _INT_MIN
+            )
+            scores[:, cols(c)] = pltpu.bitcast(key, jnp.float32)
+            return carry
 
-    kth = lax.fori_loop(0, 32, bit_step, jnp.zeros((rows, 1), jnp.int32)) ^ _INT_MIN
-    room = budget - count(lambda key, g: key > kth)
+        lax.fori_loop(0, num_chunks, to_keys, None)
 
-    # Ties at the budget-th key: keep the lowest indices.
-    def index_step(b, found):
-        candidate = found | (jnp.int32(1) << (15 - b))
-        n = count(lambda key, g: (key == kth) & (g < candidate))
-        return jnp.where(n < room, candidate, found)
+        # Radix select of the budget-th largest key (unsigned order, MSB
+        # first).
+        def bit_step(b, found):
+            candidate = found | (jnp.int32(1) << (31 - b))
+            signed = candidate ^ _INT_MIN
+            ok = count(lambda key, g: key >= signed) >= budget
+            return jnp.where(ok, candidate, found)
 
-    cut = lax.fori_loop(0, 16, index_step, jnp.zeros((rows, 1), jnp.int32))
+        kth = lax.fori_loop(0, 32, bit_step, jnp.zeros((rows, 1), jnp.int32)) ^ _INT_MIN
+        room = budget - count(lambda key, g: key > kth)
+
+        # Ties at the budget-th key: keep the lowest indices.
+        def index_step(b, found):
+            candidate = found | (jnp.int32(1) << (15 - b))
+            n = count(lambda key, g: (key == kth) & (g < candidate))
+            return jnp.where(n < room, candidate, found)
+
+        cut = lax.fori_loop(0, 16, index_step, jnp.zeros((rows, 1), jnp.int32))
+        return kth, cut
+
+    def keep_all():
+        return jnp.zeros((rows, 1), jnp.int32), jnp.zeros((rows, 1), jnp.int32)
+
+    kth, cut = lax.cond(select, radix, keep_all)
     over = upper > budget
 
     r_row = lax.broadcasted_iota(jnp.int32, (128, 4 * width), 0)
@@ -496,8 +524,9 @@ def _select_words(scores, upper, num_chunks, budget, width):
     bit_value = (jnp.int32(1) << (r_row % 8)).astype(jnp.float32)
 
     def pack(c, acc):
-        key, visible = chunk(c)
+        key = keys(c)
         group = c * 128 + lane
+        visible = group < upper
         chosen = (key > kth) | ((key == kth) & (group <= cut))
         chosen = ((chosen | jnp.logical_not(over)) & visible) | (group == upper)
         target = width * ((r_row % 32) // 8) + 4 * c + r_row // 32
@@ -625,7 +654,12 @@ def _select_kernel(
 
     def finish(t0, n, upper, upper_max):
         words = _select_words(
-            scores, upper, upper_max // 128 + 1, budget, out_buf.shape[2]
+            scores,
+            upper,
+            upper_max // 128 + 1,
+            budget,
+            out_buf.shape[2],
+            upper_max > budget,
         )
         out_buf[...] = words.reshape(words.shape[0], 1, out_buf.shape[2])
         cp = pltpu.make_async_copy(
@@ -760,7 +794,7 @@ def select_groups(
     *,
     theta: float,
     group_topk: int,
-    prefill_rows: int = 64,
+    prefill_rows: int | None = None,
     num_bufs: int = 4,
     interpret: bool = False,
 ) -> jax.Array:
@@ -776,6 +810,8 @@ def select_groups(
         theta: RoPE base.
         group_topk: Upstream `compressed_indexer_group_topk`; the best
             `group_topk - 1` groups are kept plus the own group.
+        prefill_rows: Tokens per prefill block, a multiple of 8. By default
+            128, or 64 for very long contexts.
     """
     tokens, heads, _ = query.shape
     num_slots = seq_lens.shape[0]
@@ -791,6 +827,12 @@ def select_groups(
     width = mask_words(num_groups)
     budget = min(group_topk - 1, num_groups)
     columns = -(-num_groups // 128) * 128 + 128
+    if prefill_rows is None:
+        # Prefill blocks of 128 tokens spread the selection passes' loop
+        # overhead over twice the rows of 64: 357 instead of 447 us for 1024
+        # tokens at 8k context on a v6e (256 gain nothing more). Very long
+        # contexts keep 64 rows, so the scores scratch stays small in VMEM.
+        prefill_rows = 128 if 128 * columns * 4 <= _PREFILL_SCORES_BYTES else 64
     # Rows past the last token are read by the last block of a request.
     decode_rows = -(-min(num_slots, tokens) // DECODE_ROWS) * DECODE_ROWS
     if prefill_rows % DECODE_ROWS:
