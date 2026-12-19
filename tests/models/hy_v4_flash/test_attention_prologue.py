@@ -70,6 +70,11 @@ def test_fused_prologue_op_matches_the_unfused_math():
         _rms_norm(kv[:, :LATENT], kv_norm),
         rope_interleaved(kv[:, LATENT:], positions, inv_freq).bfloat16(),
     )
+    # q_pe comes in the MLA kernel's 128 lanes, zeros past the RoPE dims.
+    got = list(got)
+    assert got[2].shape == (tokens, HEADS, 128), got[2].shape
+    assert (got[2][..., ROPE:].cpu() == 0).all()
+    got[2] = got[2][..., :ROPE]
     names = ("q_c", "ql_nope", "q_pe", "kv_c", "k_pe")
     for name, a, b in zip(names, got, want, strict=True):
         a, b = a.cpu().float(), b.float()

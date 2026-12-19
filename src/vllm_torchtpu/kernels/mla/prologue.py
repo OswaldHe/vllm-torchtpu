@@ -27,6 +27,8 @@ The weights are whole VMEM operands in vLLM's `[out, in]` layout, so XLA
 can prefetch them while earlier ops (the TP all-reduce) run; later token
 blocks reuse them. Heads are written two at a time: a pair of bf16 rows
 shares one 32-bit sublane, so the kernel packs a pair and stores whole words.
+`q_pe` can come out zero-padded to an attention kernel's lane width (it
+costs no HBM traffic: a 64-lane bf16 row takes a 128-lane tile anyway).
 """
 
 from __future__ import annotations
@@ -71,7 +73,7 @@ def _kernel(
     w_uk_t,  # [H, N, L]
     q_c_ref,  # [bt, QL]
     ql_nope_ref,  # [bt, H, L]
-    q_pe_ref,  # [bt, H, R]
+    q_pe_ref,  # [bt, H, R or q_pe_lanes]
     kv_c_ref,  # [bt, L]
     k_pe_ref,  # [bt, R]
     *,
@@ -120,10 +122,15 @@ def _kernel(
         ql_nope_words[:, pair, :] = _pack_pair(
             *(a.astype(jnp.bfloat16) for a in absorbed)
         )
+        pad = q_pe_words.shape[-1] - rope_dim
+        if pad:
+            # Whole words, zeros included: no lane keeps what VMEM held.
+            zeros = jnp.zeros((q.shape[0], pad), jnp.bfloat16)
+            rotated = [jnp.concatenate([r, zeros], axis=1) for r in rotated]
         q_pe_words[:, pair, :] = _pack_pair(*rotated)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_tokens"))
+@functools.partial(jax.jit, static_argnames=("eps", "block_tokens", "q_pe_lanes"))
 def mla_prologue(
     x: jax.Array,
     positions: jax.Array,
@@ -137,6 +144,7 @@ def mla_prologue(
     *,
     eps: float,
     block_tokens: int = 512,
+    q_pe_lanes: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run the MLA prologue on this chip's heads.
 
@@ -152,10 +160,11 @@ def mla_prologue(
         w_uk_t: `[H, N, L]` bf16 absorbed key up-projection.
         eps: RMSNorm epsilon of both norms.
         block_tokens: tokens per grid step.
+        q_pe_lanes: `q_pe`'s last dimension, zeros past `R`; `R` if None.
 
     Returns:
-        `q_c [T, QL]`, `ql_nope [T, H, L]`, `q_pe [T, H, R]`, `kv_c [T, L]`,
-        `k_pe [T, R]`, all bf16.
+        `q_c [T, QL]`, `ql_nope [T, H, L]`, `q_pe [T, H, q_pe_lanes]`,
+        `kv_c [T, L]`, `k_pe [T, R]`, all bf16.
     """
     num_tokens, hidden = x.shape
     heads, nope, latent = w_uk_t.shape
@@ -168,6 +177,8 @@ def mla_prologue(
     assert rope_dim % 2 == 0 and inv_freq.shape == (rope_dim // 2,)
     assert w_q_a.shape == (q_lora, hidden) and w_kv_a.shape[1] == hidden
     assert w_q_b.shape == (heads * (nope + rope_dim), q_lora), w_q_b.shape
+    q_pe_lanes = rope_dim if q_pe_lanes is None else q_pe_lanes
+    assert q_pe_lanes >= rope_dim, (q_pe_lanes, rope_dim)
     vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     weight_bytes = sum(w.size * w.dtype.itemsize for w in weights)
     if weight_bytes > vmem_capacity // 4:
@@ -190,14 +201,14 @@ def mla_prologue(
         out_specs=[
             rows(q_lora),
             heads_rows(latent),
-            heads_rows(rope_dim),
+            heads_rows(q_pe_lanes),
             rows(latent),
             rows(rope_dim),
         ],
         out_shape=[
             jax.ShapeDtypeStruct((num_tokens, q_lora), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_tokens, heads, latent), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, heads, rope_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_tokens, heads, q_pe_lanes), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_tokens, latent), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_tokens, rope_dim), jnp.bfloat16),
         ],

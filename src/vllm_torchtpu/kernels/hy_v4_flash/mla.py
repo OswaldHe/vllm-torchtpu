@@ -872,7 +872,8 @@ def hy4_flash_mla(
 
     Args:
         q_nope: `[T, H, 512]` bf16 absorbed queries.
-        q_pe: `[T, H, 64]` bf16 RoPE queries.
+        q_pe: `[T, H, 64]` bf16 RoPE queries, or `[T, H, 128]` with zeros past
+            lane 64 (then not padded here).
         cache_nope: `u8[pages, page_size, 4, 128]`, this step's keys written.
         cache_rope: `u8[pages, page_size // 4, 4, 128]`.
         seq_lens: `[S]` KV lengths including this step's tokens.
@@ -898,7 +899,9 @@ def hy4_flash_mla(
     """
     if (window is None) == (mask_words is None):
         raise ValueError("give exactly one of window and mask_words")
-    q_pe = jnp.pad(q_pe, ((0, 0), (0, 0), (0, ROPE_LANES - q_pe.shape[-1])))
+    if q_pe.shape[-1] != ROPE_LANES:
+        assert q_pe.shape[-1] == ROPE, q_pe.shape
+        q_pe = jnp.pad(q_pe, ((0, 0), (0, 0), (0, ROPE_LANES - ROPE)))
     words = mask_words if mask_words is not None else jnp.zeros((1, 1, 128), jnp.int32)
     out = jnp.zeros(q_nope.shape, jnp.bfloat16)
     decode_end = distribution[0]
