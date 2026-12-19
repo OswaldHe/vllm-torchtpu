@@ -855,6 +855,10 @@ class TPUModelRunner(GPUModelRunner):
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
+    # Input-batch row of the current chunk's first request, set in
+    # `_prepare_inputs`, for model hooks that read the chunk's host inputs
+    # (`ModelHooks.try_forward`); None before the first chunk.
+    chunk_start_index: int | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
@@ -3797,8 +3801,6 @@ class TPUModelRunner(GPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
-        # Input-batch row of this chunk's first request, for model hooks that
-        # read the chunk's host inputs (`ModelHooks.try_forward`).
         self.chunk_start_index = start_index
 
         # Get the number of scheduled tokens for each request.

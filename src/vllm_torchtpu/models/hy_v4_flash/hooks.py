@@ -166,7 +166,7 @@ class HYV4FlashHooks(ModelHooks):
         inputs of the chunk that `_prepare_inputs` just built."""
         live = np.zeros(num_tokens, dtype=bool)
         batch = runner.input_batch
-        start = getattr(runner, "chunk_start_index", None)
+        start = runner.chunk_start_index
         if start is None or batch.num_reqs == 0:
             return None, live
         max_reqs = min(batch.num_reqs - start, runner.query_start_loc_np.shape[0] - 1)

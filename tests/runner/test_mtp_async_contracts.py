@@ -319,8 +319,8 @@ def test_bootstrap_commits_once_after_upstream_update(device, monkeypatch, k):
     )
     assert decode.scheduled_cached_reqs.num_output_tokens == [1]
     runner._update_states(decode)
-    # A pre-forward hook (Hy4-Flash's Engram hash) reads the sampled token
-    # early; the commit below must not change.
+    # A hook that hashes host token ids before the forward reads the sampled
+    # token early; the commit below must not change.
     runner.write_prev_async_token_ids()
     early = runner.input_batch.token_ids_cpu[0, :11].tolist()
     assert early == list(range(10)) + [100]
