@@ -20,9 +20,11 @@ their buffers exist), then either
 
 - one-shot: copies its whole tensor into every other device's receive
   buffer and sums the `n` tensors; or
-- two-shot: splits the columns into `n` slices, sends slice `p` to device
-  `p` (reduce-scatter), sums the slice it owns and copies the sum into every
-  device's output (all-gather), sending `(n - 1) / n` of the tensor twice.
+- two-shot: splits the tensor into `n` tile-aligned blocks (column slices
+  where the width allows, else a grid of row and column blocks), sends block
+  `p` to device `p` (reduce-scatter), sums the block it owns and copies the
+  sum into every device's output (all-gather), sending `(n - 1) / n` of the
+  tensor twice.
 
 Every device sums the `n` contributions in f32 in device order, so all get
 the same result.
@@ -39,6 +41,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _LANES = 128
+# bf16 rows of one (16, 128) tile: a two-shot block starts on one.
+_ROW_TILE = 16
 _HBM = pl.BlockSpec(memory_space=pltpu.HBM)
 _MESH = pl.DeviceIdType.MESH
 
@@ -56,19 +60,47 @@ def _wait(ref, sem) -> None:
     pltpu.make_async_copy(ref, ref, sem).wait()
 
 
+def two_shot_split(rows: int, cols: int, n: int) -> tuple[int, int] | None:
+    """The (row blocks, column blocks) grid of `n` tile-aligned two-shot
+    blocks of a `[rows, cols]` tensor, with as many column blocks as fit;
+    None if no grid does."""
+    col_splits = n
+    while col_splits >= 1:
+        row_splits = n // col_splits
+        if cols % (col_splits * _LANES) == 0 and rows % (row_splits * _ROW_TILE) == 0:
+            return row_splits, col_splits
+        col_splits //= 2
+    return None
+
+
 def _kernel(
-    x_hbm, o_hbm, buf, acc_out, local_sem, send_sem, recv_sem, *, axis_name, n, oneshot
+    x_hbm,
+    o_hbm,
+    buf,
+    acc_out,
+    local_sem,
+    send_sem,
+    recv_sem,
+    *,
+    axis_name,
+    n,
+    oneshot,
+    split,
 ):
     # The device index from Mosaic: an XLA `partition-id` outside the kernel
     # is not partitionable, and an index operand would be a per-rank input.
     me = lax.axis_index(axis_name)
     rows, cols = x_hbm.shape
-    width = cols if oneshot else cols // n
+    row_splits, col_splits = split
+    height, width = rows // row_splits, cols // col_splits
 
-    def cols_of(p):
+    def part(ref, p):
+        """Device `p`'s block of `ref` (all of it in one-shot)."""
         if oneshot:
-            return slice(None)
-        return pl.ds(pl.multiple_of(p * width, _LANES), width)
+            return ref
+        first_row = pl.multiple_of((p // col_splits) * height, _ROW_TILE)
+        first_col = pl.multiple_of(lax.rem(p, col_splits) * width, _LANES)
+        return ref.at[pl.ds(first_row, height), pl.ds(first_col, width)]
 
     def send(src, dst, phase, peer):
         pltpu.make_async_remote_copy(
@@ -81,7 +113,7 @@ def _kernel(
         ).start()
 
     # Own contribution, while the barrier waits.
-    own = pltpu.make_async_copy(x_hbm.at[:, cols_of(me)], buf.at[me], local_sem)
+    own = pltpu.make_async_copy(part(x_hbm, me), buf.at[me], local_sem)
     own.start()
     barrier = pltpu.get_barrier_semaphore()
     for k in range(1, n):
@@ -93,7 +125,7 @@ def _kernel(
     # Device p's contribution (its slice `me` in two-shot) lands in buf[p].
     for k in range(1, n):
         peer = lax.rem(me + k, n)
-        send(x_hbm.at[:, cols_of(peer)], buf.at[me], 0, peer)
+        send(part(x_hbm, peer), buf.at[me], 0, peer)
     own.wait()
     for _ in range(n - 1):
         _wait(buf.at[0], recv_sem.at[0])
@@ -103,11 +135,11 @@ def _kernel(
         total += buf[p].astype(jnp.float32)
     acc_out[...] = total.astype(acc_out.dtype)
 
-    out = pltpu.make_async_copy(acc_out, o_hbm.at[:, cols_of(me)], local_sem)
+    out = pltpu.make_async_copy(acc_out, part(o_hbm, me), local_sem)
     out.start()
     if not oneshot:
         for k in range(1, n):
-            send(acc_out, o_hbm.at[:, cols_of(me)], 1, lax.rem(me + k, n))
+            send(acc_out, part(o_hbm, me), 1, lax.rem(me + k, n))
         for _ in range(n - 1):
             _wait(acc_out, recv_sem.at[1])
             _wait(acc_out, send_sem.at[1])
@@ -128,17 +160,19 @@ def all_reduce_shard(
     """Inside `shard_map`: `x` `[T, D]` summed over the `num_devices` of the
     mesh axis `axis_name`.
 
-    Two-shot needs `D` to be a multiple of `num_devices * 128`.
-    `collective_id` picks the barrier semaphore: kernels that can run in one
-    program need distinct ids.
+    Two-shot needs a `two_shot_split` of `x`. `collective_id` picks the
+    barrier semaphore: kernels that can run in one program need distinct ids.
     """
     rows, cols = x.shape
     n = num_devices
-    if not oneshot and cols % (n * _LANES):
-        raise ValueError(f"two-shot all-reduce needs D % {n * _LANES} == 0")
-    width = cols if oneshot else cols // n
+    split = (1, 1) if oneshot else two_shot_split(rows, cols, n)
+    if split is None:
+        raise ValueError(f"two-shot all-reduce cannot split {x.shape} {n} ways")
+    height, width = rows // split[0], cols // split[1]
     return pl.pallas_call(
-        functools.partial(_kernel, axis_name=axis_name, n=n, oneshot=oneshot),
+        functools.partial(
+            _kernel, axis_name=axis_name, n=n, oneshot=oneshot, split=split
+        ),
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
@@ -146,8 +180,8 @@ def all_reduce_shard(
             in_specs=[_HBM],
             out_specs=_HBM,
             scratch_shapes=[
-                pltpu.VMEM((n, rows, width), x.dtype),
-                pltpu.VMEM((rows, width), x.dtype),
+                pltpu.VMEM((n, height, width), x.dtype),
+                pltpu.VMEM((height, width), x.dtype),
                 pltpu.SemaphoreType.DMA(()),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
