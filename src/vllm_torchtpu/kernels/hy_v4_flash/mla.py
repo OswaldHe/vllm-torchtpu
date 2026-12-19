@@ -123,6 +123,20 @@ def _cdiv(a, b):
     return (a + b - 1) // b
 
 
+def _sink_pattern(sinks_ref, heads, rows):
+    """`[rows, 128]` f32 with row `r` holding sink `r % heads` (SMEM
+    scalars): `heads` divides 8 or 8 divides it, so `max(8, heads)` rows
+    repeat whole vregs."""
+    period = max(8, heads)
+    head = lax.broadcasted_iota(jnp.int32, (period, 128), 0) % heads
+    pattern = jnp.zeros((period, 128), jnp.float32)
+    for h in range(heads):
+        pattern = jnp.where(head == h, sinks_ref[h], pattern)
+    return jnp.broadcast_to(pattern[None], (rows // period, period, 128)).reshape(
+        rows, 128
+    )
+
+
 def _kernel(
     # Scalar prefetch.
     seq_lens_ref,  # [S]
@@ -135,8 +149,8 @@ def _kernel(
     nope_hbm,  # [P, ps, 4, 128] u8
     rope_hbm,  # [P, ps // 4, 4, 128] u8
     words_hbm,  # [T, 1, W] i32 (DSA) or [1, 1, 128] (unused)
-    sink_ref,  # [bq * H, 128] f32 (VMEM)
-    out_init_hbm,  # [T, H, 512] bf16, aliased to the output
+    sinks_ref,  # SMEM [H] f32
+    out_in_hbm,  # [T, H, 512] bf16 with the decode rows, aliased to the output
     # Output.
     out_hbm,
     # Scratch.
@@ -151,6 +165,7 @@ def _kernel(
     m_ref,  # [bq * H, 128] f32
     l_ref,  # [bq * H, 128] f32
     acc_ref,  # [bq * H, 512] f32
+    sink_ref,  # [bq * H, 128] f32: row r holds sink r % H
     *,
     bq: int,
     bkv: int,
@@ -159,7 +174,9 @@ def _kernel(
     k_scale: float,
     use_words: bool,
 ):
-    del out_init_hbm
+    """The requests `first..end` of `segment_ref`, then zeros in the rows past
+    the scheduled tokens."""
+    del out_in_hbm
     num_pages, page_size = nope_hbm.shape[:2]
     num_seqs = seq_lens_ref.shape[0]
     pages_per_seq = block_tables_ref.shape[0] // num_seqs
@@ -265,6 +282,7 @@ def _kernel(
             state[_O_NQ] = 0
             state[_O_NQ + 1] = 0
             start_block(seq, 0, 0, 0)
+            sink_ref[...] = _sink_pattern(sinks_ref, heads, rows)
 
         def q_block(b, carry):
             q0, nq, p0, _, j_lo, j_hi = info(seq, b)
@@ -384,6 +402,26 @@ def _kernel(
     # One grid step: an empty call (no prefill requests) costs no grid steps.
     lax.fori_loop(first, end, request, None)
 
+    # The rows past the scheduled tokens, which neither call wrote.
+    num_tokens = out_hbm.shape[0]
+    pad_start = cu_q_ref[end]
+
+    @pl.when(pad_start < num_tokens)
+    def _():
+        o_buf[0] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
+
+        def zero(i, carry):
+            r0 = pad_start + i * bq
+            nr = jnp.minimum(bq, num_tokens - r0)
+            cp = copy(
+                o_buf.at[0, pl.ds(0, nr)], out_hbm.at[pl.ds(r0, nr)], sems.at[5, 0]
+            )
+            cp.start()
+            cp.wait()
+            return carry
+
+        lax.fori_loop(0, _cdiv(num_tokens - pad_start, bq), zero, None)
+
 
 def _decode_kernel(
     # Scalar prefetch.
@@ -397,10 +435,9 @@ def _decode_kernel(
     nope_hbm,  # [P, ps, 4, 128] u8
     rope_hbm,  # [P, ps // 4, 4, 128] u8
     words_hbm,  # [T, 1, W] i32 (DSA) or [1, 1, 128] (unused)
-    sink_ref,  # [H, 128] f32 (VMEM)
-    out_init_hbm,  # [T, H, 512] bf16, aliased to the output
+    sinks_ref,  # SMEM [H] f32
     # Output.
-    out_hbm,
+    out_hbm,  # [T, H, 512] bf16: only the decode rows are written
     # Scratch.
     qn_all,  # [D, H, 512] bf16: the first D query rows
     qp_all,  # [D, H, 128] bf16
@@ -428,7 +465,6 @@ def _decode_kernel(
     item). Items run in pairs, each with its own softmax merged into its
     request afterwards, so the two dependency chains overlap; `NB - 2` items
     are in flight."""
-    del out_init_hbm
     num_pages, page_size = nope_hbm.shape[:2]
     num_seqs = seq_lens_ref.shape[0]
     pages_per_seq = block_tables_ref.shape[0] // num_seqs
@@ -491,6 +527,7 @@ def _decode_kernel(
             q_cps.append(copy(words_hbm.at[pl.ds(0, q_rows)], w_all, io_sems.at[2]))
         for cp in q_cps:
             cp.start()
+        sink = _sink_pattern(sinks_ref, heads, max(8, heads))[:heads, :1]
 
         def add_request(s, n):
             pos = seq_lens_ref[s] - 1
@@ -601,11 +638,7 @@ def _decode_kernel(
             def _():
                 m_fin = m_ref[:, :1]
                 scale = k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
-                out = (
-                    acc_ref[...]
-                    * scale
-                    / (l_ref[:, :1] + jnp.exp(sink_ref[:, :1] - m_fin))
-                )
+                out = acc_ref[...] * scale / (l_ref[:, :1] + jnp.exp(sink - m_fin))
                 done = state[0]
                 o_slot = lax.rem(done, 2)
 
@@ -662,7 +695,6 @@ def _decode_call(
     cache_rope,
     words,
     sinks,
-    out,
     seq_lens,
     block_tables,
     cu_q,
@@ -699,10 +731,9 @@ def _decode_call(
     if heads % 2 or num_bufs < 4 or num_bufs % 2:
         raise ValueError("need an even head count and an even num_bufs >= 4")
     q_rows = min(num_seqs, num_tokens)
-    sink_rows = jnp.broadcast_to(sinks.astype(jnp.float32)[:, None], (heads, 128))
     width = words.shape[-1]
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     kernel = functools.partial(
         _decode_kernel,
         bkv=bkv,
@@ -718,7 +749,7 @@ def _decode_call(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(1,),
-            in_specs=[hbm, hbm, hbm, hbm, hbm, vmem, hbm],
+            in_specs=[hbm, hbm, hbm, hbm, hbm, smem],
             out_specs=hbm,
             scratch_shapes=[
                 pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
@@ -736,8 +767,7 @@ def _decode_call(
                 pltpu.VMEM((heads, LATENT), jnp.float32),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
-        input_output_aliases={10: 0},
+        out_shape=jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,
@@ -753,8 +783,7 @@ def _decode_call(
         cache_nope,
         cache_rope,
         words,
-        sink_rows,
-        out,
+        sinks.astype(jnp.float32),
     )
 
 
@@ -784,16 +813,13 @@ def _call(
         raise ValueError(
             f"bkv {bkv} must divide the page ({page_size}) and be a multiple of 128"
         )
-    if heads % 2:
-        raise ValueError("the head count must be even")
+    if heads % 2 or (8 % heads and heads % 8):
+        raise ValueError("the head count must be even and divide 8 or be a multiple")
     use_words = window is None
     rows = bq * heads
-    sink_rows = jnp.broadcast_to(
-        jnp.tile(sinks.astype(jnp.float32), bq)[:, None], (rows, 128)
-    )
     width = words.shape[-1]
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     kernel = functools.partial(
         _kernel,
         bq=bq,
@@ -809,7 +835,7 @@ def _call(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(1,),
-            in_specs=[hbm, hbm, hbm, hbm, hbm, vmem, hbm],
+            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, hbm],
             out_specs=hbm,
             scratch_shapes=[
                 pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
@@ -823,6 +849,7 @@ def _call(
                 pltpu.VMEM((rows, 128), jnp.float32),
                 pltpu.VMEM((rows, 128), jnp.float32),
                 pltpu.VMEM((rows, LATENT), jnp.float32),
+                pltpu.VMEM((rows, 128), jnp.float32),
             ],
         ),
         out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
@@ -842,7 +869,7 @@ def _call(
         cache_nope,
         cache_rope,
         words,
-        sink_rows,
+        sinks.astype(jnp.float32),
         out,
     )
 
@@ -903,7 +930,6 @@ def hy4_flash_mla(
         assert q_pe.shape[-1] == ROPE, q_pe.shape
         q_pe = jnp.pad(q_pe, ((0, 0), (0, 0), (0, ROPE_LANES - ROPE)))
     words = mask_words if mask_words is not None else jnp.zeros((1, 1, 128), jnp.int32)
-    out = jnp.zeros(q_nope.shape, jnp.bfloat16)
     decode_end = distribution[0]
     common = dict(
         window=window,
@@ -915,7 +941,6 @@ def hy4_flash_mla(
     meta = (seq_lens, block_tables, query_start_loc)
     out = _decode_call(
         *args,
-        out,
         *meta,
         jnp.stack([jnp.int32(0), decode_end]).astype(jnp.int32),
         bkv=min(decode_bkv, cache_nope.shape[1]),
