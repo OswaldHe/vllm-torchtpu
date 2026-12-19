@@ -21,6 +21,7 @@ step boundaries and the tail buffer carries members between steps.
 """
 
 import functools
+import re
 
 import jax
 import jax.numpy as jnp
@@ -114,6 +115,17 @@ def _groups(words):
     return np.flatnonzero(bits).tolist()
 
 
+# The layer's pooling weights in stacks of other layers' copies: its key norm
+# in the partial last tile of 8 f32 rows.
+STACK, VALUE_AT, GATE_AT, APE_AT, NORM_AT = 11, 3, 1, 2, 9
+
+
+def _in_stack(entry, index, rng):
+    stack = rng.normal(size=(STACK, *entry.shape)).astype(np.float32)
+    stack[index] = entry
+    return jnp.asarray(stack)
+
+
 @pytest.mark.parametrize("group_topk", [6, 64])
 def test_indexpool_matches_reference_over_steps(group_topk):
     # Compiled on a TPU, emulated elsewhere.
@@ -124,6 +136,13 @@ def test_indexpool_matches_reference_over_steps(group_topk):
     norm = rng.normal(size=128).astype(np.float32)
     keys = [_bf16(rng.normal(size=(plan[-1][1], 128))) for plan in PLANS]
     ref_keys = [_ref_keys(k, w, ape, norm) for k in keys]
+    stacks = (
+        _in_stack(w[:128], VALUE_AT, rng),
+        _in_stack(w[128:], GATE_AT, rng),
+        _in_stack(ape, APE_AT, rng),
+        _in_stack(norm, NORM_AT, rng),
+        jnp.asarray([VALUE_AT, GATE_AT, APE_AT, NORM_AT], jnp.int32),
+    )
     pages = rng.permutation(PAGES)[: len(PLANS) * PAGES_PER_SEQ]
     tables = pages.reshape(len(PLANS), PAGES_PER_SEQ)
     tail = jnp.zeros((PAGES, indexpool.TAIL_ROWS, 128), jnp.float32)
@@ -161,9 +180,7 @@ def test_indexpool_matches_reference_over_steps(group_topk):
             pool,
             jnp.asarray(token_keys, jnp.bfloat16),
             *meta,
-            jnp.asarray(w),
-            jnp.asarray(ape),
-            jnp.asarray(norm),
+            *stacks,
             theta=THETA,
             eps=EPS,
             interpret=interpret,
@@ -231,13 +248,20 @@ def test_caches_stay_in_hbm():
         pool,
         spec((64, 128), bf16),
         *meta,
-        spec((256, 128), f32),
-        spec((RATIO, 128), f32),
-        spec((128,), f32),
+        spec((STACK, 128, 128), f32),
+        spec((STACK, 128, 128), f32),
+        spec((STACK, RATIO, 128), f32),
+        spec((STACK, 128), f32),
+        spec((4,), i32),
     )
-    for index, operand in enumerate((10, 11)):
+    for index, operand in enumerate((12, 13)):
         assert f'{{"color":0,"shape_index":[{index}]}}' in config
         assert f'{{"operand_index":{operand},"color":0}}' in config
+    # The pooling weights' stacks and the indices reach the call as they are:
+    # no XLA op slices the layer's entries out of them.
+    (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", config)
+    for arg in range(7, 12):
+        assert f"%arg{arg}" in operands.split(", "), (arg, operands)
     select = functools.partial(
         indexpool.select_groups, theta=THETA, group_topk=8, prefill_rows=16
     )

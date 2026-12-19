@@ -541,9 +541,11 @@ class HyFlashIndexer(nn.Module):
             distribution: jax.Array,
             tail_cache: jax.Array,
             pool_cache: jax.Array,
-            key_projection: jax.Array,
+            key_value: jax.Array,
+            key_gate: jax.Array,
             ape: jax.Array,
             key_norm: jax.Array,
+            indices: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             meta = (seq_lens, block_tables, query_start_loc, distribution)
             tail_cache, pool_cache = indexpool.update_pool(
@@ -551,9 +553,11 @@ class HyFlashIndexer(nn.Module):
                 pool_cache,
                 token_keys,
                 *meta,
-                key_projection,
+                key_value,
+                key_gate,
                 ape,
                 key_norm,
+                indices,
                 theta=theta,
                 eps=eps,
             )
@@ -621,8 +625,13 @@ class HyFlashIndexer(nn.Module):
             head_weights = self.head_weight_projection(hidden_states)[0]
             keys = self.token_key_norm(self.token_key_projection(hidden_states)[0])
         query = query.view(num_tokens, self.num_heads, -1)
-        key_projection = torch.cat(
-            (self.key_value_projection.weight, self.key_gate_projection.weight), 0
+        # The layers' stacks of pooling weights (`param_bank.stacked_entries`).
+        stacks, indices = stacked_entries(
+            query.device,
+            (self.key_value_projection, "weight"),
+            (self.key_gate_projection, "weight"),
+            (self, "intra_group_ape"),
+            (self.key_norm, "weight"),
         )
         words, tail, pool = self._indexpool_op(
             query,
@@ -634,9 +643,8 @@ class HyFlashIndexer(nn.Module):
             attn_metadata.request_distribution,
             self.tail_cache,
             self.pool_cache,
-            key_projection,
-            self.intra_group_ape,
-            self.key_norm.weight,
+            *stacks,
+            indices,
         )
         self.tail_cache.copy_(tail)
         self.pool_cache.copy_(pool)

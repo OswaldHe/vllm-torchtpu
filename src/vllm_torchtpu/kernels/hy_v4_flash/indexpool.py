@@ -26,6 +26,9 @@ layer and step:
    select on the scores (ties to the lower index, as `lax.top_k`), adds the
    token's own group, and packs the selection as one bit per group
    (`[T, 1, W]` int32, bit `b` of word `w` is group `32 * w + b`).
+
+The pooling weights come as stacks of every DSA layer's copies, with the
+layer's indices (`kernels/layer_stacks.py`).
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
 
 DIM = 128
 ROPE_START = 64
@@ -135,10 +139,12 @@ def _pool_kernel(
     tables_ref,  # [S * pages_per_seq]
     cu_ref,  # [S + 1]
     num_seqs_ref,  # [1]
+    idx_ref,  # [4]: the layer's value, gate, ape and norm entries
     keys_ref,  # [T, 128] bf16 (VMEM)
-    proj_ref,  # [256, 128] f32: value rows, then gate rows
-    ape_ref,  # [64, 128] f32: row i is ape[i % 4]
-    norm_ref,  # [1, 128] f32
+    value_w_ref,  # [128, 128] f32: the layer's value projection
+    gate_w_ref,  # [128, 128] f32: the layer's gate projection
+    ape_ref,  # [4, 128] f32: the layer's intra-group position bias
+    norm_ref,  # rows of the [layers, 128] f32 stack of key norms
     inv_ref,  # [1, 128] f32
     signs_ref,  # [128, 128] bf16
     tail_in,  # aliased
@@ -267,6 +273,11 @@ def _pool_kernel(
     # 3. Pool each tile's completed groups.
     rows = lax.broadcasted_iota(jnp.int32, (TILE_TOKENS, DIM), 0)
     group_row = lax.broadcasted_iota(jnp.int32, (TILE_GROUPS, DIM), 0)
+    # Row i of a tile takes member i % 4's position bias.
+    ape_rows = jnp.zeros((TILE_TOKENS, DIM), jnp.float32)
+    for m in range(GROUP):
+        ape_rows = jnp.where(rows % GROUP == m, ape_ref[m : m + 1, :], ape_rows)
+    key_norm = pick_row(norm_ref[...], idx_ref[3])
 
     def tail_rows(r, n):
         """`[n, 128]` rows, row `i` holding member `i % 4` of the old tail."""
@@ -284,15 +295,18 @@ def _pool_kernel(
         start = first * GROUP
         window = stage[pl.ds(_PAD + q_start - p0 + start, TILE_TOKENS), :]
         members = jnp.where(start + rows < p0, tail_rows(r, TILE_TOKENS), window)
-        projected = lax.dot_general(
-            members,
-            proj_ref[...],
-            (((1,), (1,)), ((), ())),
-            precision=_HIGHEST,
-            preferred_element_type=jnp.float32,
-        )
-        value_buf[...] = projected[:, :DIM]
-        gate_buf[...] = projected[:, DIM:] + ape_ref[...]
+
+        def project(w_ref):
+            return lax.dot_general(
+                members,
+                w_ref[...],
+                (((1,), (1,)), ((), ())),
+                precision=_HIGHEST,
+                preferred_element_type=jnp.float32,
+            )
+
+        value_buf[...] = project(value_w_ref)
+        gate_buf[...] = project(gate_w_ref) + ape_rows
         gates = [gate_buf[pl.ds(m, TILE_GROUPS, stride=GROUP), :] for m in range(4)]
         values = [value_buf[pl.ds(m, TILE_GROUPS, stride=GROUP), :] for m in range(4)]
         top = jnp.maximum(
@@ -304,7 +318,7 @@ def _pool_kernel(
         for m in range(1, GROUP):
             pooled = pooled + (weights[m] / total) * values[m]
         mean_sq = jnp.mean(pooled * pooled, axis=1, keepdims=True)
-        pooled = pooled * lax.rsqrt(mean_sq + eps) * norm_ref[...]
+        pooled = pooled * lax.rsqrt(mean_sq + eps) * key_norm
         pooled = pooled.astype(jnp.bfloat16).astype(jnp.float32)
         group = first + group_row[:, :1]
         q, scale = _rope_hadamard_quant(
@@ -356,9 +370,11 @@ def update_pool(
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     distribution: jax.Array,
-    key_projection: jax.Array,
+    key_value: jax.Array,
+    key_gate: jax.Array,
     ape: jax.Array,
     key_norm: jax.Array,
+    indices: jax.Array,
     *,
     theta: float,
     eps: float,
@@ -374,9 +390,14 @@ def update_pool(
         token_keys: `[T, 128]` bf16 normalized token keys.
         seq_lens, block_tables, query_start_loc, distribution: the MLA
             layers' attention metadata.
-        key_projection: `[256, 128]` f32 (value rows, then gate rows).
-        ape: `[4, 128]` f32 intra-group position bias.
-        key_norm: `[128]` f32 pooled-key RMSNorm weight.
+        key_value, key_gate: `[L, 128, 128]` f32 stacks of the layers' value
+            and gate projections.
+        ape: `[L, 4, 128]` f32 stack of the layers' intra-group position
+            biases.
+        key_norm: `[L, 128]` f32 stack of the layers' pooled-key RMSNorm
+            weights.
+        indices: `[4]` int32: this layer's entry in `key_value`, `key_gate`,
+            `ape` and `key_norm`.
         theta: RoPE base.
         eps: RMSNorm epsilon.
     """
@@ -386,15 +407,35 @@ def update_pool(
     if page_size % TILE_TOKENS:
         raise ValueError(f"page size {page_size} must be a multiple of {TILE_TOKENS}")
     max_tiles = tokens // TILE_TOKENS + 2 * num_slots
+    for stack, entry in ((key_value, (DIM, DIM)), (key_gate, (DIM, DIM))):
+        assert stack.shape[1:] == entry, stack.shape
+    assert ape.shape[1:] == (GROUP, DIM) and key_norm.shape[1] == DIM
+    assert indices.shape == (4,) and indices.dtype == jnp.int32, indices
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    ape_rows = jnp.tile(ape.astype(jnp.float32), (TILE_TOKENS // GROUP, 1))
+
+    def entry(stack, slot):
+        """The layer's `[a, b]` entry of an `[L, a, b]` stack."""
+        return pl.BlockSpec(
+            (None, *stack.shape[1:]), lambda i, *refs: (refs[4][slot], 0, 0)
+        )
+
     return pl.pallas_call(
         functools.partial(_pool_kernel, eps=eps),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
+            num_scalar_prefetch=5,
             grid=(1,),
-            in_specs=[vmem] * 6 + [hbm, hbm],
+            in_specs=[
+                vmem,
+                entry(key_value, 0),
+                entry(key_gate, 1),
+                entry(ape, 2),
+                row_spec(key_norm, lambda i, *refs: refs[4][3]),
+                vmem,
+                vmem,
+                hbm,
+                hbm,
+            ],
             out_specs=[hbm, hbm],
             scratch_shapes=[
                 pltpu.VMEM((tokens + 2 * _PAD, DIM), jnp.float32),
@@ -415,7 +456,7 @@ def update_pool(
             pltpu.HBM(tail_cache.shape, tail_cache.dtype),
             pltpu.HBM(pool_cache.shape, pool_cache.dtype),
         ],
-        input_output_aliases={10: 0, 11: 1},
+        input_output_aliases={12: 0, 13: 1},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
@@ -427,10 +468,12 @@ def update_pool(
         block_tables,
         query_start_loc,
         distribution[2:3],
+        indices,
         token_keys,
-        key_projection.astype(jnp.float32),
-        ape_rows,
-        key_norm.astype(jnp.float32).reshape(1, DIM),
+        key_value.astype(jnp.float32),
+        key_gate.astype(jnp.float32),
+        ape.astype(jnp.float32),
+        key_norm.astype(jnp.float32),
         jnp.asarray(rope_inv_freq(theta)),
         jnp.asarray(hadamard_signs(), jnp.bfloat16),
         tail_cache,
