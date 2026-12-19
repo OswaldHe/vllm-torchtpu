@@ -20,7 +20,9 @@ attention and MLP block it
    that block's post gates: `h_i = bf16(post_i * out + h_i)` (optional),
    after that block's output RMSNorm (optional, numerics as in step 3);
 2. computes the iHC gates from the RMS-normalized streams:
-   `mixes = (flat(h) @ hc_fn.T) * rsqrt(mean(flat(h)^2) + hc_rms_eps)`,
+   `mixes = (flat(h) @ hc_fn.T) * rsqrt(mean(flat(h)^2) + hc_rms_eps)`, the
+   f32 products made exactly by one bf16 matmul against `hc_fn` split into
+   three bf16 parts (the streams are bf16),
    `pre = sigmoid(mixes[:hc] * scale_0 + base[:hc]) + hc_eps`,
    `post = magnitude * sigmoid(mixes[hc:] * scale_1 + base[hc:]) + hc_eps`;
 3. reduces the streams, `y = bf16(sum_i pre_i * h_i)`, and applies the
@@ -46,13 +48,21 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
 
 DEFAULT_BLOCK_TOKENS = 64
-_HIGHEST = lax.Precision.HIGHEST
 
 
 def _rms_norm(x, weight, eps):
     """RMSNorm of f32 `x` in f32, one cast at the end (the TPU RMSNorm)."""
     var = jnp.mean(x * x, axis=1, keepdims=True)
     return x * lax.rsqrt(var + eps) * weight.astype(jnp.float32)
+
+
+def _bf16_parts(x):
+    """f32 `x` `[r, k]` as three bf16 parts stacked on rows, `[3r, k]`, whose
+    sum is `x`: each part holds the next 8 bits of the significand."""
+    hi = x.astype(jnp.bfloat16).astype(jnp.float32)
+    mid = (x - hi).astype(jnp.bfloat16).astype(jnp.float32)
+    lo = x - hi - mid
+    return jnp.concatenate([hi, mid, lo], axis=0).astype(jnp.bfloat16)
 
 
 def _mix(
@@ -71,17 +81,22 @@ def _mix(
 ):
     """Gates from f32 `streams` (each `[bt, d]`); writes `x` and `post`."""
     dim = streams[0].shape[1]
+    n = fn_ref.shape[0]
     sumsq = jnp.zeros((streams[0].shape[0], 1), jnp.float32)
-    mixes = jnp.zeros((streams[0].shape[0], fn_ref.shape[0]), jnp.float32)
+    # The streams hold bf16 values, so one bf16 pass against the three parts
+    # of `hc_fn` makes the f32 products exactly; an f32 x f32 matmul takes
+    # six passes for 8 output columns.
+    fn_parts = _bf16_parts(fn_ref[...])
+    by_part = jnp.zeros((streams[0].shape[0], 3 * n), jnp.float32)
     for i, h in enumerate(streams):
         sumsq += jnp.sum(h * h, axis=1, keepdims=True)
-        mixes += lax.dot_general(
-            h,
-            fn_ref[:, pl.ds(i * dim, dim)],
+        by_part += lax.dot_general(
+            h.astype(jnp.bfloat16),
+            fn_parts[:, i * dim : (i + 1) * dim],
             (((1,), (1,)), ((), ())),
-            precision=_HIGHEST,
             preferred_element_type=jnp.float32,
         )
+    mixes = by_part[:, :n] + by_part[:, n : 2 * n] + by_part[:, 2 * n :]
     hc = len(streams)
     rstd = lax.rsqrt(sumsq / (hc * dim) + hc_rms_eps)
     gates = jax.nn.sigmoid(mixes * rstd * scale_ref[...] + base_ref[...])
