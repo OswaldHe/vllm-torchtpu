@@ -670,12 +670,13 @@ def moe_gmm(
                     reduce_group_size=topk,
                 ).astype(x.dtype)
     if use_ep:
-        # `argsort_revert_indices` is the inverse of the sort, so scattering
-        # through it is the gather by the (unmaterialised) forward one.
-        topk_weights_sorted = (
-            jnp.zeros_like(topk_weights_flat)
-            .at[argsort_revert_indices]
-            .set(topk_weights_flat)
+        # `argsort_revert_indices` is a permutation (each route's sorted
+        # position), so sorting by it puts the weights in sorted order: the
+        # gather by the unmaterialised forward permutation. XLA's TensorCore
+        # scatter through it costs 120 us at 16384 routes on a v6e, this sort
+        # 8.5 us.
+        _, topk_weights_sorted = jax.lax.sort(
+            (argsort_revert_indices, topk_weights_flat), num_keys=1, is_stable=False
         )
         valid_count = group_sizes.sum(dtype=jnp.int32)[None]
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
