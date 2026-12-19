@@ -214,9 +214,17 @@ class HyFlashMLA(VllmTPUMLAAttention):
         # `pallas.jax_op`).
         object.__setattr__(self, "_flash_op", _flash_mla_op(self, self.window))
 
+    def absorb(self, q_nope: torch.Tensor) -> torch.Tensor:
+        """`[T, heads, kv_lora_rank]` queries from `[T, heads, qk_nope_head_dim]`."""
+        input_dtype = q_nope.dtype
+        ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T.to(input_dtype))
+        if hasattr(self, "W_UK_T_scale"):
+            ql_nope = ql_nope * self.W_UK_T_scale
+        return ql_nope.transpose(0, 1).to(input_dtype)
+
     def forward_with_sinks(
         self,
-        q_nope: torch.Tensor,
+        ql_nope: torch.Tensor,
         q_pe: torch.Tensor,
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
@@ -226,7 +234,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
         """`[T, heads * v_head_dim]` attention output.
 
         Args:
-            q_nope: `[T, heads, qk_nope_head_dim]`.
+            ql_nope: `[T, heads, kv_lora_rank]` absorbed queries.
             q_pe: `[T, heads, qk_rope_head_dim]` (RoPE applied).
             kv_c_normed: `[T, kv_lora_rank]`.
             k_pe: `[T, qk_rope_head_dim]` (RoPE applied).
@@ -235,24 +243,20 @@ class HyFlashMLA(VllmTPUMLAAttention):
             sinks: `[heads]` f32 sink logits.
         """
         attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
-        num_tokens = q_nope.shape[0]
+        num_tokens = ql_nope.shape[0]
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
             # Memory probe before the cache is bound.
-            template = q_nope.flatten(1)[:, :1].expand(
+            template = ql_nope.flatten(1)[:, :1].expand(
                 -1, self.num_heads * self.v_head_dim
             )
             return torch.ones_like(template)
-        input_dtype = q_nope.dtype
-        ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T.to(input_dtype))
-        if hasattr(self, "W_UK_T_scale"):
-            ql_nope = ql_nope * self.W_UK_T_scale
-        ql_nope = ql_nope.transpose(0, 1).to(input_dtype).contiguous()
+        input_dtype = ql_nope.dtype
         op = self.__dict__["_flash_op"]
         nope_cache, rope_cache = kv_cache
         args = [
             nope_cache,
             rope_cache,
-            ql_nope,
+            ql_nope.contiguous(),
             q_pe.contiguous(),
             kv_c_normed.contiguous(),
             k_pe.contiguous(),
@@ -589,13 +593,11 @@ class HyFlashAttention(nn.Module):
     def output_norm(self) -> RMSNorm:
         return self.post_proj_norm
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        normalize: bool = True,
-    ) -> torch.Tensor:
-        """The block output, after `post_proj_norm` unless not `normalize`."""
+    def _prologue(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        """The MLA kernel's inputs (`q_c` too, for the indexer) from the layer's
+        linears and norms."""
         num_tokens = hidden_states.shape[0]
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
@@ -604,16 +606,26 @@ class HyFlashAttention(nn.Module):
             kv[:, self.kv_lora_rank :], positions, self.inv_freq
         ).to(hidden_states.dtype)
         q = self.q_b_proj(q_c)[0].view(num_tokens, self.num_local_heads, -1)
-        q_nope = q[..., : self.nope]
+        ql_nope = self.mla_attn.absorb(q[..., : self.nope])
         q_pe = rope_interleaved(q[..., self.nope :], positions, self.inv_freq).to(
             hidden_states.dtype
         )
+        return q_c, ql_nope, q_pe, kv_c, k_pe
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        """The block output, after `post_proj_norm` unless not `normalize`."""
+        q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue(positions, hidden_states)
         words = None
         if self.compressed_indexer is not None:
             attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
             words = self.compressed_indexer(hidden_states, q_c, attn_metadata)
         out = self.mla_attn.forward_with_sinks(
-            q_nope, q_pe, kv_c, k_pe, words, self.learnable_sink_param
+            ql_nope, q_pe, kv_c, k_pe, words, self.learnable_sink_param
         )
         gate = self.linear_gate(hidden_states)[0]
         out = (out.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))).to(
