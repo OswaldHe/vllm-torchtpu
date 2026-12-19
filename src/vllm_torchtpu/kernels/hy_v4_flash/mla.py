@@ -123,15 +123,15 @@ def _cdiv(a, b):
     return (a + b - 1) // b
 
 
-def _sink_pattern(sinks_ref, heads, rows):
-    """`[rows, 128]` f32 with row `r` holding sink `r % heads` (SMEM
-    scalars): `heads` divides 8 or 8 divides it, so `max(8, heads)` rows
-    repeat whole vregs."""
+def _sink_pattern(sinks_ref, col, heads, rows):
+    """`[rows, 128]` f32 with row `r` holding sink `r % heads`, from column
+    `col` of the SMEM stack of the layers' sinks: `heads` divides 8 or 8
+    divides it, so `max(8, heads)` rows repeat whole vregs."""
     period = max(8, heads)
     head = lax.broadcasted_iota(jnp.int32, (period, 128), 0) % heads
     pattern = jnp.zeros((period, 128), jnp.float32)
     for h in range(heads):
-        pattern = jnp.where(head == h, sinks_ref[h], pattern)
+        pattern = jnp.where(head == h, sinks_ref[h, col], pattern)
     return jnp.broadcast_to(pattern[None], (rows // period, period, 128)).reshape(
         rows, 128
     )
@@ -149,7 +149,8 @@ def _kernel(
     nope_hbm,  # [P, ps, 4, 128] u8
     rope_hbm,  # [P, ps // 4, 4, 128] u8
     words_hbm,  # [T, 1, W] i32 (DSA) or [1, 1, 128] (unused)
-    sinks_ref,  # SMEM [H] f32
+    sinks_ref,  # SMEM [H, layers] f32
+    sink_col_ref,  # SMEM [1] i32: this layer's column of the sinks
     out_in_hbm,  # [T, H, 512] bf16 with the decode rows, aliased to the output
     # Output.
     out_hbm,
@@ -282,7 +283,7 @@ def _kernel(
             state[_O_NQ] = 0
             state[_O_NQ + 1] = 0
             start_block(seq, 0, 0, 0)
-            sink_ref[...] = _sink_pattern(sinks_ref, heads, rows)
+            sink_ref[...] = _sink_pattern(sinks_ref, sink_col_ref[0], heads, rows)
 
         def q_block(b, carry):
             q0, nq, p0, _, j_lo, j_hi = info(seq, b)
@@ -435,7 +436,8 @@ def _decode_kernel(
     nope_hbm,  # [P, ps, 4, 128] u8
     rope_hbm,  # [P, ps // 4, 4, 128] u8
     words_hbm,  # [T, 1, W] i32 (DSA) or [1, 1, 128] (unused)
-    sinks_ref,  # SMEM [H] f32
+    sinks_ref,  # SMEM [H, layers] f32
+    sink_col_ref,  # SMEM [1] i32: this layer's column of the sinks
     # Output.
     out_hbm,  # [T, H, 512] bf16: only the decode rows are written
     # Scratch.
@@ -527,7 +529,8 @@ def _decode_kernel(
             q_cps.append(copy(words_hbm.at[pl.ds(0, q_rows)], w_all, io_sems.at[2]))
         for cp in q_cps:
             cp.start()
-        sink = _sink_pattern(sinks_ref, heads, max(8, heads))[:heads, :1]
+        sink = _sink_pattern(sinks_ref, sink_col_ref[0], heads, max(8, heads))
+        sink = sink[:heads, :1]
 
         def add_request(s, n):
             pos = seq_lens_ref[s] - 1
@@ -695,6 +698,7 @@ def _decode_call(
     cache_rope,
     words,
     sinks,
+    sink_col,
     seq_lens,
     block_tables,
     cu_q,
@@ -749,7 +753,7 @@ def _decode_call(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(1,),
-            in_specs=[hbm, hbm, hbm, hbm, hbm, smem],
+            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem],
             out_specs=hbm,
             scratch_shapes=[
                 pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
@@ -784,6 +788,7 @@ def _decode_call(
         cache_rope,
         words,
         sinks.astype(jnp.float32),
+        sink_col,
     )
 
 
@@ -794,6 +799,7 @@ def _call(
     cache_rope,
     words,
     sinks,
+    sink_col,
     out,
     seq_lens,
     block_tables,
@@ -835,7 +841,7 @@ def _call(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(1,),
-            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, hbm],
+            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem, hbm],
             out_specs=hbm,
             scratch_shapes=[
                 pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
@@ -853,7 +859,7 @@ def _call(
             ],
         ),
         out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
-        input_output_aliases={10: 0},
+        input_output_aliases={11: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,
@@ -870,6 +876,7 @@ def _call(
         cache_rope,
         words,
         sinks.astype(jnp.float32),
+        sink_col,
         out,
     )
 
@@ -884,6 +891,7 @@ def hy4_flash_mla(
     query_start_loc: jax.Array,
     distribution: jax.Array,
     sinks: jax.Array,
+    sink_col: jax.Array,
     mask_words: jax.Array | None,
     *,
     window: int | None,
@@ -908,7 +916,8 @@ def hy4_flash_mla(
         query_start_loc: `[S + 1]`.
         distribution: `[3]` (decode end, prefill end, request count); requests
             before the decode end have one query each.
-        sinks: `[H]` f32 sink logits.
+        sinks: `[H, L]` f32 stack of the layers' sink logits (columns).
+        sink_col: `[1]` int32: this layer's column of `sinks`.
         mask_words: `[T, 1, W]` int32 group bits (DSA), or None with `window`.
         window: Sliding window, or None for DSA.
         sm_scale: Softmax scale.
@@ -937,7 +946,9 @@ def hy4_flash_mla(
         k_scale=k_scale,
         vmem_limit_bytes=scoped_vmem_limit(0.75),
     )
-    args = (q_nope, q_pe, cache_nope, cache_rope, words, sinks)
+    assert sinks.shape[0] == q_nope.shape[1], (sinks.shape, q_nope.shape)
+    assert sink_col.shape == (1,) and sink_col.dtype == jnp.int32, sink_col
+    args = (q_nope, q_pe, cache_nope, cache_rope, words, sinks, sink_col)
     meta = (seq_lens, block_tables, query_start_loc)
     out = _decode_call(
         *args,

@@ -237,7 +237,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     sm_scale = layer.scale
 
     def run(nope, rope, ql_nope, q_pe, kv_c, k_pe, *meta_sinks_words):
-        seq_lens, tables, qsl, dist, sinks, *words = meta_sinks_words
+        seq_lens, tables, qsl, dist, sinks, sink_col, *words = meta_sinks_words
         nope, rope = tensorcore_kv_write.write_kv(
             nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
         )
@@ -251,6 +251,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             qsl,
             dist,
             sinks,
+            sink_col,
             words[0] if words else None,
             window=window,
             sm_scale=sm_scale,
@@ -284,6 +285,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             qsl: jax.Array,
             dist: jax.Array,
             sinks: jax.Array,
+            sink_col: jax.Array,
             words: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             return sharded(
@@ -298,6 +300,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
                 qsl,
                 dist,
                 sinks,
+                sink_col,
                 words,
             )
 
@@ -315,6 +318,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             qsl: jax.Array,
             dist: jax.Array,
             sinks: jax.Array,
+            sink_col: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             return sharded(
                 nope,
@@ -328,6 +332,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
                 qsl,
                 dist,
                 sinks,
+                sink_col,
             )
 
     op = pallas.jax_op(
@@ -369,6 +374,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
         k_pe: torch.Tensor,
         mask_words: torch.Tensor | None,
         sinks: torch.Tensor,
+        sink_col: torch.Tensor,
     ) -> torch.Tensor:
         """`[T, heads, kv_lora_rank]` latent attention output.
 
@@ -379,7 +385,9 @@ class HyFlashMLA(VllmTPUMLAAttention):
             k_pe: `[T, qk_rope_head_dim]` (RoPE applied).
             mask_words: `[T, 1, W]` int32 group bits (DSA layers), or None
                 (sliding-window layers).
-            sinks: `[heads]` f32 sink logits.
+            sinks: `[heads, L]` f32 stack of the layers' sink logits
+                (`param_bank.stacked`).
+            sink_col: `[1]` int32: this layer's column of `sinks`.
         """
         attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
@@ -399,6 +407,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
             sinks,
+            sink_col,
         ]
         if mask_words is not None:
             args.append(mask_words)
@@ -823,8 +832,11 @@ class HyFlashAttention(nn.Module):
         if self.compressed_indexer is not None:
             attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
             words = self.compressed_indexer(hidden_states, q_c, attn_metadata)
+        (sinks,), sink_col = stacked_entries(
+            hidden_states.device, (self, "learnable_sink_param")
+        )
         out = self.mla_attn.forward_with_sinks(
-            ql_nope, q_pe, kv_c, k_pe, words, self.learnable_sink_param
+            ql_nope, q_pe, kv_c, k_pe, words, sinks, sink_col
         )
         if self.fused_output:
             out = self._output_op(

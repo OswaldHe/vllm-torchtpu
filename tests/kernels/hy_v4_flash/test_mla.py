@@ -121,6 +121,14 @@ def _write(batch):
     return nope, rope
 
 
+def _sink_stack(sinks, rng, col=3, layers=5):
+    """`sinks` `[H]` as column `col` of a stack of `layers` layers' sinks,
+    and its column index."""
+    stack = rng.standard_normal((len(sinks), layers)).astype(np.float32)
+    stack[:, col] = sinks
+    return jnp.asarray(stack), jnp.asarray([col], jnp.int32)
+
+
 def _reference(batch, q_nope, q_pe, sinks, visible, k_scale=1.0):
     out = np.zeros(q_nope.shape, np.float32)
     for i, (kv, q) in enumerate(REQUESTS):
@@ -191,7 +199,7 @@ def test_mla_matches_reference(dsa, config):
             prefill_bkv=PAGE,
             **config,
         )
-    )(q_nope, q_pe, nope, rope, *batch.meta, jnp.asarray(sinks), words)
+    )(q_nope, q_pe, nope, rope, *batch.meta, *_sink_stack(sinks, rng), words)
     got = np.asarray(got, np.float32)
     want = _reference(
         batch,
@@ -221,7 +229,7 @@ def test_mla_takes_q_pe_in_128_lanes_without_a_pad():
     q_pe = jnp.asarray(
         rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
     )
-    sinks = jnp.asarray(rng.standard_normal(heads).astype(np.float32))
+    sinks = _sink_stack(rng.standard_normal(heads).astype(np.float32), rng)
     call = jax.jit(
         lambda *a: mla.hy4_flash_mla(
             *a, window=512, sm_scale=SCALE, decode_bkv=PAGE, prefill_bkv=PAGE
@@ -229,7 +237,7 @@ def test_mla_takes_q_pe_in_128_lanes_without_a_pad():
     )
 
     def args(q):
-        return (q_nope, q, nope, rope, *batch.meta, sinks, None)
+        return (q_nope, q, nope, rope, *batch.meta, *sinks, None)
 
     padded = jnp.pad(q_pe, ((0, 0), (0, 0), (0, 64)))
     got = call(*args(padded))
@@ -254,7 +262,7 @@ def test_mla_zeroes_the_rows_past_the_scheduled_tokens():
     q_pe = jnp.asarray(
         rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
     )
-    sinks = jnp.asarray(rng.standard_normal(heads).astype(np.float32))
+    sinks = _sink_stack(rng.standard_normal(heads).astype(np.float32), rng)
 
     @functools.partial(jax.jit, donate_argnums=0)
     def call(stale, *a):
@@ -264,7 +272,7 @@ def test_mla_zeroes_the_rows_past_the_scheduled_tokens():
         )
 
     stale = jnp.full((NUM_TOKENS, heads, 512), jnp.nan, jnp.bfloat16)
-    got = call(stale, q_nope, q_pe, nope, rope, *batch.meta, sinks, None)
+    got = call(stale, q_nope, q_pe, nope, rope, *batch.meta, *sinks, None)
 
     got = np.asarray(got, np.float32)
     assert np.isfinite(got[: batch.total]).all()
