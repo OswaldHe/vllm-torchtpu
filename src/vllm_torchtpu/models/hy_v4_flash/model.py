@@ -97,7 +97,7 @@ from vllm_torchtpu.models.hy_v4_flash.attention import (
 )
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
-from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked
+from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 
 logger = init_logger(__name__)
 
@@ -180,20 +180,11 @@ def _skipped_modules(vllm_config: VllmConfig) -> frozenset[str]:
 _HC_OPS: dict[str, Any] = {}
 
 
-def _stacks(
-    device: torch.device, *entries: tuple[nn.Module, str]
-) -> tuple[list[torch.Tensor], torch.Tensor]:
-    """The stacks holding each `(module, name)` tensor (`param_bank.stacked`)
-    and an int32 tensor of their indices, a constant of the compiled graph."""
-    stacks, indices = zip(*(stacked(module, name) for module, name in entries))
-    return list(stacks), torch.tensor(indices, dtype=torch.int32, device=device)
-
-
 def _hc_op(config: HYV4FlashTextConfig, add: bool):
     """The fused iHC op (`kernels/hy_v4_flash/hc.py`), with or without adding
     the previous block's RMS-normalized output to the streams first. It takes
     the stacks of the layers' scales, biases and norm weights and the layer's
-    indices in them (`_stacks`)."""
+    indices in them (`param_bank.stacked_entries`)."""
     key = f"pallas::hy_v4_flash_hc_{'add_mix' if add else 'mix'}"
     op = _HC_OPS.get(key)
     if op is not None:
@@ -335,11 +326,11 @@ class HCLayer(nn.Module):
         pre = self.hc_pre
         entries = [(pre, "hc_scale"), (pre, "hc_base"), (norm, "weight")]
         if pending is None:
-            stacks, indices = _stacks(hidden.device, *entries)
+            stacks, indices = stacked_entries(hidden.device, *entries)
             x, post = self._mix_op(hidden, pre.hc_fn, *stacks, indices)
             return hidden, x, post
         out, post, out_norm = pending
-        stacks, indices = _stacks(hidden.device, *entries, (out_norm, "weight"))
+        stacks, indices = stacked_entries(hidden.device, *entries, (out_norm, "weight"))
         *stacks, out_weight = stacks
         return self._add_op(hidden, out, post, out_weight, pre.hc_fn, *stacks, indices)
 
@@ -980,7 +971,7 @@ class HYV4FlashModel(nn.Module):
         head = self.hc_head
         # The last block's output added to the streams, `HCHead` and the final
         # norm in one iHC kernel call; its streams and post gates go unused.
-        stacks, indices = _stacks(
+        stacks, indices = stacked_entries(
             hidden.device,
             (head, "hc_head_scale"),
             (head, "hc_head_base"),

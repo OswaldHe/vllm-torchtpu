@@ -69,6 +69,7 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
     should_quantize_on_load,
 )
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
@@ -140,7 +141,9 @@ def _indexer_projections_op(eps: float):
 def _mla_prologue_op(eps: float):
     """The fused MLA prologue op (`kernels/mla/prologue.py`) for norms with
     epsilon `eps`. It writes `q_pe` in the MLA kernel's 128 lanes, zeros past
-    the RoPE dims, so the MLA call pads nothing."""
+    the RoPE dims, so the MLA call pads nothing. It takes the stacks of the
+    layers' RoPE frequencies and norm weights and the layer's indices in
+    them (`param_bank.stacked_entries`)."""
     key = f"pallas::mla_prologue_e{eps:.3g}".replace(".", "p").replace("-", "m")
     if key in _OPS:
         return _OPS[key]
@@ -155,6 +158,7 @@ def _mla_prologue_op(eps: float):
         w_q_a: jax.Array,
         w_q_b: jax.Array,
         w_uk_t: jax.Array,
+        indices: jax.Array,
     ) -> tuple[jax.Array, ...]:
         return mla_prologue.mla_prologue(
             x,
@@ -166,13 +170,16 @@ def _mla_prologue_op(eps: float):
             w_q_a,
             w_q_b,
             w_uk_t,
+            indices,
             eps=eps,
             q_pe_lanes=flash_mla.ROPE_LANES,
         )
 
     op = pallas.jax_op(key, run)
 
-    def fake(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_uk_t):
+    def fake(
+        x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_uk_t, indices
+    ):
         tokens = x.shape[0]
         heads, _, latent = w_uk_t.shape
         rope = w_kv_a.shape[0] - latent
@@ -794,16 +801,21 @@ class HyFlashAttention(nn.Module):
     ) -> torch.Tensor:
         """The block output, after `post_proj_norm` unless not `normalize`."""
         if self.fused_prologue:
+            stacks, indices = stacked_entries(
+                hidden_states.device,
+                (self, "inv_freq"),
+                (self.q_a_layernorm, "weight"),
+                (self.kv_a_layernorm, "weight"),
+            )
             q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue_op(
                 hidden_states,
                 positions,
-                self.inv_freq,
-                self.q_a_layernorm.weight,
-                self.kv_a_layernorm.weight,
+                *stacks,
                 self.kv_a_proj_with_mqa.weight,
                 self.q_a_proj.weight,
                 self.q_b_proj.weight,
                 self.mla_attn.W_UK_T,
+                indices,
             )
         else:
             q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue(positions, hidden_states)

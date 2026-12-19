@@ -29,6 +29,9 @@ blocks reuse them. Heads are written two at a time: a pair of bf16 rows
 shares one 32-bit sublane, so the kernel packs a pair and stores whole words.
 `q_pe` can come out zero-padded to an attention kernel's lane width (it
 costs no HBM traffic: a 64-lane bf16 row takes a 128-lane tile anyway).
+
+The RoPE frequencies and the norm weights come as stacks of every layer's
+copies, with the layer's indices (`kernels/layer_stacks.py`).
 """
 
 from __future__ import annotations
@@ -40,6 +43,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 
@@ -62,11 +67,12 @@ def _pack_pair(lo: jax.Array, hi: jax.Array) -> jax.Array:
 
 
 def _kernel(
+    idx_ref,  # SMEM [3] i32: inv_freq column, q_norm row, kv_norm row
     pos_ref,  # [bt, 1] i32
     x_ref,  # [bt, D] bf16
-    inv_freq_ref,  # SMEM [R / 2] f32
-    q_norm_ref,  # [1, QL]
-    kv_norm_ref,  # [1, L]
+    inv_freq_ref,  # SMEM [R / 2, layers] f32
+    q_norm_ref,  # rows of the [layers, QL] stack
+    kv_norm_ref,  # rows of the [layers', L] stack
     w_kv_a,  # [L + R, D]
     w_q_a,  # [QL, D]
     w_q_b,  # [H * (N + R), QL]
@@ -86,8 +92,9 @@ def _kernel(
     # Lane j rotates with inv_freq[j // 2].
     pair_of_lane = lax.broadcasted_iota(jnp.int32, (1, rope_dim), 1) // 2
     inv_freq = jnp.zeros((1, rope_dim), jnp.float32)
+    col = idx_ref[0]
     for i in range(rope_dim // 2):
-        inv_freq = jnp.where(pair_of_lane == i, inv_freq_ref[i], inv_freq)
+        inv_freq = jnp.where(pair_of_lane == i, inv_freq_ref[i, col], inv_freq)
     freqs = pos_ref[...].astype(jnp.float32) * inv_freq
     cos = jnp.cos(freqs).astype(jnp.bfloat16).astype(jnp.float32)
     sin = jnp.sin(freqs).astype(jnp.bfloat16).astype(jnp.float32)
@@ -104,9 +111,11 @@ def _kernel(
 
     x = x_ref[...]
     kv = _dot_nt(x, w_kv_a[...]).astype(jnp.bfloat16)
-    kv_c_ref[...] = _rms_norm(kv[:, :latent], kv_norm_ref[...], eps)
+    kv_norm = pick_row(kv_norm_ref[...], idx_ref[2])
+    kv_c_ref[...] = _rms_norm(kv[:, :latent], kv_norm, eps)
     k_pe_ref[...] = rope(kv[:, latent:])
-    q_c = _rms_norm(_dot_nt(x, w_q_a[...]).astype(jnp.bfloat16), q_norm_ref[...], eps)
+    q_norm = pick_row(q_norm_ref[...], idx_ref[1])
+    q_c = _rms_norm(_dot_nt(x, w_q_a[...]).astype(jnp.bfloat16), q_norm, eps)
     q_c_ref[...] = q_c
     q = _dot_nt(q_c, w_q_b[...]).astype(jnp.bfloat16)
     ql_nope_words = ql_nope_ref.bitcast(jnp.uint32)  # [bt, H / 2, L]
@@ -141,6 +150,7 @@ def mla_prologue(
     w_q_a: jax.Array,
     w_q_b: jax.Array,
     w_uk_t: jax.Array,
+    indices: jax.Array,
     *,
     eps: float,
     block_tokens: int = 512,
@@ -151,13 +161,16 @@ def mla_prologue(
     Args:
         x: `[T, D]` bf16 hidden states.
         positions: `[T]` int32.
-        inv_freq: `[R / 2]` f32 RoPE inverse frequencies.
-        q_norm_weight: `[QL]` q_a_layernorm weight.
-        kv_norm_weight: `[L]` kv_a_layernorm weight.
+        inv_freq: `[R / 2, layers]` f32 stack of the layers' RoPE inverse
+            frequencies.
+        q_norm_weight: `[layers, QL]` stack of q_a_layernorm weights.
+        kv_norm_weight: `[layers', L]` stack of kv_a_layernorm weights.
         w_kv_a: `[L + R, D]` bf16 kv_a_proj_with_mqa weight.
         w_q_a: `[QL, D]` bf16 q_a_proj weight.
         w_q_b: `[H * (N + R), QL]` bf16 q_b_proj weight (this chip's heads).
         w_uk_t: `[H, N, L]` bf16 absorbed key up-projection.
+        indices: `[3]` int32: this layer's column of `inv_freq` and its rows
+            of `q_norm_weight` and `kv_norm_weight`.
         eps: RMSNorm epsilon of both norms.
         block_tokens: tokens per grid step.
         q_pe_lanes: `q_pe`'s last dimension, zeros past `R`; `R` if None.
@@ -174,7 +187,10 @@ def mla_prologue(
     for w in (x,) + weights:
         assert w.dtype == jnp.bfloat16, f"mla_prologue takes bf16, got {w.dtype}"
     assert heads % 2 == 0, f"mla_prologue writes heads in pairs, got {heads}"
-    assert rope_dim % 2 == 0 and inv_freq.shape == (rope_dim // 2,)
+    assert rope_dim % 2 == 0 and inv_freq.shape[0] == rope_dim // 2, inv_freq.shape
+    assert q_norm_weight.shape[1] == q_lora, q_norm_weight.shape
+    assert kv_norm_weight.shape[1] == latent, kv_norm_weight.shape
+    assert indices.shape == (3,) and indices.dtype == jnp.int32, indices
     assert w_q_a.shape == (q_lora, hidden) and w_kv_a.shape[1] == hidden
     assert w_q_b.shape == (heads * (nope + rope_dim), q_lora), w_q_b.shape
     q_pe_lanes = rope_dim if q_pe_lanes is None else q_pe_lanes
@@ -188,23 +204,30 @@ def mla_prologue(
             f"{vmem_capacity / 2**20:.0f} MiB; shard the heads over more chips"
         )
     block = min(block_tokens, num_tokens)
-    rows = lambda width: pl.BlockSpec((block, width), lambda i: (i, 0))  # noqa: E731
+    rows = lambda width: pl.BlockSpec((block, width), lambda i, idx: (i, 0))  # noqa: E731
     heads_rows = lambda width: pl.BlockSpec(  # noqa: E731
-        (block, heads, width), lambda i: (i, 0, 0)
+        (block, heads, width), lambda i, idx: (i, 0, 0)
     )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    norm_specs = [
+        row_spec(q_norm_weight, lambda i, idx: idx[1]),
+        row_spec(kv_norm_weight, lambda i, idx: idx[2]),
+    ]
     return pl.pallas_call(
         functools.partial(_kernel, eps=eps),
-        grid=(pl.cdiv(num_tokens, block),),
-        in_specs=[rows(1), rows(hidden), smem, vmem, vmem] + [vmem] * len(weights),
-        out_specs=[
-            rows(q_lora),
-            heads_rows(latent),
-            heads_rows(q_pe_lanes),
-            rows(latent),
-            rows(rope_dim),
-        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(pl.cdiv(num_tokens, block),),
+            in_specs=[rows(1), rows(hidden), smem, *norm_specs] + [vmem] * len(weights),
+            out_specs=[
+                rows(q_lora),
+                heads_rows(latent),
+                heads_rows(q_pe_lanes),
+                rows(latent),
+                rows(rope_dim),
+            ],
+        ),
         out_shape=[
             jax.ShapeDtypeStruct((num_tokens, q_lora), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_tokens, heads, latent), jnp.bfloat16),
@@ -218,10 +241,11 @@ def mla_prologue(
         ),
         name="mla_prologue",
     )(
+        indices,
         positions.reshape(num_tokens, 1).astype(jnp.int32),
         x,
         inv_freq.astype(jnp.float32),
-        q_norm_weight.reshape(1, q_lora),
-        kv_norm_weight.reshape(1, latent),
+        q_norm_weight,
+        kv_norm_weight,
         *weights,
     )

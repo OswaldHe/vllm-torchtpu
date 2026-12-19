@@ -55,7 +55,10 @@ def test_fused_prologue_op_matches_the_unfused_math():
     w_q_a = randn(Q_LORA, HIDDEN, scale=HIDDEN**-0.5)
     w_q_b = randn(HEADS * (NOPE + ROPE), Q_LORA, scale=Q_LORA**-0.5)
     w_uk_t = randn(HEADS, NOPE, LATENT, scale=NOPE**-0.5)
-    args = (x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_uk_t)
+    # Stacks of one layer's entries (`param_bank.stacked`), and its indices.
+    stacks = (inv_freq[:, None], q_norm[None], kv_norm[None])
+    indices = torch.zeros(3, dtype=torch.int32)
+    args = (x, positions, *stacks, w_kv_a, w_q_a, w_q_b, w_uk_t, indices)
 
     got = _mla_prologue_op(EPS)(*(a.to("tpu") for a in args))
 

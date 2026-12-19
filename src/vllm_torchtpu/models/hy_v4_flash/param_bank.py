@@ -85,6 +85,15 @@ def stacked(module: nn.Module, name: str) -> tuple[torch.Tensor, int]:
     return tensor.unsqueeze(1 if _as_columns(tensor) else 0), 0
 
 
+def stacked_entries(
+    device: torch.device, *entries: tuple[nn.Module, str]
+) -> tuple[list[torch.Tensor], torch.Tensor]:
+    """The stacks holding each `(module, name)` tensor (`stacked`) and an
+    int32 tensor of their indices, a constant of the compiled graph."""
+    stacks, indices = zip(*(stacked(module, name) for module, name in entries))
+    return list(stacks), torch.tensor(indices, dtype=torch.int32, device=device)
+
+
 def _banked_class(cls: type, names: frozenset[str]) -> type:
     """A subclass of `cls` (same name) on which `names` are properties.
 

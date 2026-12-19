@@ -18,6 +18,8 @@ layouts. Only the matmuls' accumulation order differs, so each output may
 differ from it by the bf16 rounding of a projection.
 """
 
+import re
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -29,6 +31,40 @@ pytestmark = pytest.mark.tpu_test
 
 HIDDEN, Q_LORA, LATENT, NOPE, ROPE = 3072, 1024, 512, 192, 64
 EPS = 1e-6
+# The layer's entries in stacks of 21 layers' copies: its q_norm weight in
+# the last, partial tile of 16 bf16 rows.
+LAYERS, FREQ_AT, Q_NORM_AT, KV_NORM_AT = 21, 5, 18, 3
+
+
+def _inputs(num_tokens, heads):
+    """The prologue's inputs with the layer's RoPE frequencies and norm
+    weights inside stacks, and the same inputs with those entries alone."""
+    rng = np.random.default_rng(num_tokens + heads)
+
+    def weight(*shape):
+        return jnp.asarray(rng.standard_normal(shape) * shape[-1] ** -0.5, jnp.bfloat16)
+
+    common = (
+        jnp.asarray(rng.standard_normal((num_tokens, HIDDEN)), jnp.bfloat16),
+        jnp.asarray(rng.integers(0, 1 << 17, num_tokens), jnp.int32),
+    )
+    freqs = 1e4 ** (-np.arange(0, ROPE, 2) / ROPE)
+    # The other layers' frequencies, of other bases.
+    freqs = freqs[:, None] ** rng.uniform(0.5, 1.5, (1, LAYERS))
+    freqs[:, FREQ_AT] = 1e4 ** (-np.arange(0, ROPE, 2) / ROPE)
+    freqs = jnp.asarray(freqs, jnp.float32)
+    q_norm = jnp.asarray(rng.uniform(0.5, 1.5, (LAYERS, Q_LORA)), jnp.bfloat16)
+    kv_norm = jnp.asarray(rng.uniform(0.5, 1.5, (LAYERS, LATENT)), jnp.bfloat16)
+    weights = (
+        weight(LATENT + ROPE, HIDDEN),
+        weight(Q_LORA, HIDDEN),
+        weight(heads * (NOPE + ROPE), Q_LORA),
+        weight(heads, NOPE, LATENT),
+    )
+    indices = jnp.asarray([FREQ_AT, Q_NORM_AT, KV_NORM_AT], jnp.int32)
+    stacked = (*common, freqs, q_norm, kv_norm, *weights, indices)
+    entries = (freqs[:, FREQ_AT], q_norm[Q_NORM_AT], kv_norm[KV_NORM_AT])
+    return stacked, (*common, *entries, *weights)
 
 
 def _rms_norm(x, weight):
@@ -78,24 +114,9 @@ def _reference(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_
     ],
 )
 def test_mla_prologue_matches_unfused_math(num_tokens, heads):
-    rng = np.random.default_rng(num_tokens + heads)
-
-    def weight(*shape):
-        return jnp.asarray(rng.standard_normal(shape) * shape[-1] ** -0.5, jnp.bfloat16)
-
-    args = (
-        jnp.asarray(rng.standard_normal((num_tokens, HIDDEN)), jnp.bfloat16),
-        jnp.asarray(rng.integers(0, 1 << 17, num_tokens), jnp.int32),
-        jnp.asarray(1e4 ** (-np.arange(0, ROPE, 2) / ROPE), jnp.float32),
-        jnp.asarray(rng.uniform(0.5, 1.5, Q_LORA), jnp.bfloat16),
-        jnp.asarray(rng.uniform(0.5, 1.5, LATENT), jnp.bfloat16),
-        weight(LATENT + ROPE, HIDDEN),
-        weight(Q_LORA, HIDDEN),
-        weight(heads * (NOPE + ROPE), Q_LORA),
-        weight(heads, NOPE, LATENT),
-    )
+    args, entries = _inputs(num_tokens, heads)
     got = prologue.mla_prologue(*args, eps=EPS)
-    want = _reference(*args)
+    want = _reference(*entries)
     names = ("q_c", "ql_nope", "q_pe", "kv_c", "k_pe")
     for name, a, b in zip(names, got, want, strict=True):
         assert a.shape == b.shape, (name, a.shape, b.shape)
@@ -109,22 +130,7 @@ def test_mla_prologue_matches_unfused_math(num_tokens, heads):
 
 @pytest.mark.parametrize("num_tokens, heads", [(16, 8), (600, 4)])
 def test_mla_prologue_pads_q_pe_with_zeros(num_tokens, heads):
-    rng = np.random.default_rng(num_tokens + heads)
-
-    def weight(*shape):
-        return jnp.asarray(rng.standard_normal(shape) * shape[-1] ** -0.5, jnp.bfloat16)
-
-    args = (
-        jnp.asarray(rng.standard_normal((num_tokens, HIDDEN)), jnp.bfloat16),
-        jnp.asarray(rng.integers(0, 1 << 17, num_tokens), jnp.int32),
-        jnp.asarray(1e4 ** (-np.arange(0, ROPE, 2) / ROPE), jnp.float32),
-        jnp.asarray(rng.uniform(0.5, 1.5, Q_LORA), jnp.bfloat16),
-        jnp.asarray(rng.uniform(0.5, 1.5, LATENT), jnp.bfloat16),
-        weight(LATENT + ROPE, HIDDEN),
-        weight(Q_LORA, HIDDEN),
-        weight(heads * (NOPE + ROPE), Q_LORA),
-        weight(heads, NOPE, LATENT),
-    )
+    args, _ = _inputs(num_tokens, heads)
     plain = prologue.mla_prologue(*args, eps=EPS)
     padded = prologue.mla_prologue(*args, eps=EPS, q_pe_lanes=128)
 
@@ -136,3 +142,14 @@ def test_mla_prologue_pads_q_pe_with_zeros(num_tokens, heads):
         np.testing.assert_array_equal(
             np.asarray(a, np.float32), np.asarray(b, np.float32)
         )
+
+
+def test_mla_prologue_takes_the_stacks_as_they_are():
+    """The stacks of RoPE frequencies and norm weights, and the indices,
+    reach the Mosaic call as they are: no XLA op slices the layer's entries
+    out of them around every call."""
+    args, _ = _inputs(16, 4)
+    text = prologue.mla_prologue.lower(*args, eps=EPS).as_text()
+    (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", text)
+    for arg in (2, 3, 4, 9):
+        assert f"%arg{arg}" in operands.split(", "), (arg, operands)
