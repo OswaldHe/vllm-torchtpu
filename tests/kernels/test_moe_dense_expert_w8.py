@@ -77,10 +77,23 @@ def _inputs(tokens, rank, ranks, seed=0):
     return x, jnp.asarray(ids), jnp.asarray(weights), start, w1, w2, s1, s2
 
 
-@pytest.mark.parametrize("tokens,live_tokens", [(16, 1), (16, 16), (64, 40)])
+# 136 and 600 rows are more than one gather tile, and with the CPU shapes'
+# 8 experts more than one tile of one expert's routes; 600 rows are more than
+# one block of the rank prefix counts.
+@pytest.mark.parametrize(
+    "tokens,live_tokens,gather",
+    [
+        (16, 1, False),
+        (16, 16, False),
+        (64, 40, False),
+        (16, 1, True),
+        (136, 136, True),
+        (600, 580, True),
+    ],
+)
 # 0.5 clamps a good share of the gates and ups at these scales.
 @pytest.mark.parametrize("limit", [None, 0.5])
-def test_matches_reference(tokens, live_tokens, limit):
+def test_matches_reference(tokens, live_tokens, gather, limit):
     ranks = 1 if _interpret() else 8
     x, ids, weights, start, w1, w2, s1, s2 = _inputs(
         tokens, rank=3 % ranks, ranks=ranks
@@ -99,6 +112,7 @@ def test_matches_reference(tokens, live_tokens, limit):
         s1,
         s2,
         swiglu_limit=limit,
+        gather=gather,
         interpret=_interpret(),
     )
     want = _reference(x, ids, weights, live, start, w1, w2, s1, s2, limit)
@@ -120,13 +134,55 @@ def test_weight_buffer_counts_agree(slots):
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-def test_no_local_routes_gives_zeros():
+def test_gathered_matches_dense_exactly():
+    # The one-hot matmuls move rows exactly, and each row's expert output
+    # does not depend on the other rows.
+    ranks = 1 if _interpret() else 8
+    x, ids, weights, start, w1, w2, s1, s2 = _inputs(136, rank=1, ranks=ranks)
+    live = jnp.ones((136,), jnp.int32)
+    args = (x, ids, weights, live, start, w1, w2, s1, s2)
+    dense = dense_expert_moe_w8(*args, gather=False, interpret=_interpret())
+    gathered = dense_expert_moe_w8(*args, gather=True, interpret=_interpret())
+    np.testing.assert_array_equal(np.asarray(gathered), np.asarray(dense))
+
+
+def test_gathered_fills_whole_tiles():
+    # Every local expert gets exactly one tile of routes, so a route counted
+    # one row late would fall off the last tile.
+    from vllm_torchtpu.kernels.moe_dense_expert_w8 import GATHER_ROWS
+
+    ranks = 1 if _interpret() else 8
+    hidden, inter, experts, topk = _shapes()
+    groups = experts // topk
+    tokens = GATHER_ROWS * groups
+    x, _, weights, start, w1, w2, s1, s2 = _inputs(tokens, rank=1 % ranks, ranks=ranks)
+    t = jnp.arange(tokens)[:, None]
+    ids = (start + (t % groups) * topk + jnp.arange(topk)[None, :]).astype(jnp.int32)
+    live = jnp.ones((tokens,), jnp.int32)
+    args = (x, ids, weights, live, start, w1, w2, s1, s2)
+    dense = dense_expert_moe_w8(*args, gather=False, interpret=_interpret())
+    gathered = dense_expert_moe_w8(*args, gather=True, interpret=_interpret())
+    np.testing.assert_array_equal(np.asarray(gathered), np.asarray(dense))
+
+
+@pytest.mark.parametrize("gather", [False, True])
+def test_no_local_routes_gives_zeros(gather):
     ranks = 1 if _interpret() else 8
     x, ids, weights, _, w1, w2, s1, s2 = _inputs(16, rank=0, ranks=ranks, seed=2)
     experts = w2.shape[0]
     start = jnp.asarray([experts * ranks], jnp.int32)  # no id falls here
     live = jnp.ones((16,), jnp.int32)
     got = dense_expert_moe_w8(
-        x, ids, weights, live, start, w1, w2, s1, s2, interpret=_interpret()
+        x,
+        ids,
+        weights,
+        live,
+        start,
+        w1,
+        w2,
+        s1,
+        s2,
+        gather=gather,
+        interpret=_interpret(),
     )
     np.testing.assert_array_equal(np.asarray(got.astype(jnp.float32)), 0)
