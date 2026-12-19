@@ -522,18 +522,21 @@ def use_dense_matmul(linear: nn.Module | None, out_dtype: torch.dtype) -> bool:
 
 @functools.cache
 def _router_op(topk: int, renormalize: bool, scale: float):
-    """The sigmoid routing op (`kernels/sigmoid_topk_router.py`)."""
+    """The sigmoid routing op (`kernels/sigmoid_topk_router.py`); it takes the
+    stack of the layers' correction biases and the layer's index in it."""
     key = f"pallas::sigmoid_topk_router_k{topk}_r{int(renormalize)}_s{scale:.6g}"
     key = key.replace(".", "p").replace("-", "m").replace("+", "")
 
-    def run(logits: jax.Array, bias: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def run(
+        logits: jax.Array, bias: jax.Array, index: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         return router_kernel.sigmoid_topk_router(
-            logits, bias, topk=topk, renormalize=renormalize, scale=scale
+            logits, bias, index, topk=topk, renormalize=renormalize, scale=scale
         )
 
     op = pallas.jax_op(key, run)
 
-    def fake(logits, bias):
+    def fake(logits, bias, index):
         rows = logits.shape[0]
         return (
             logits.new_empty((rows, topk)),
@@ -554,10 +557,13 @@ def _route_with_kernel(
     renormalize: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`select_experts`' routing for `experts` as one kernel call. The f32
-    weights are cast to the MoE op's dtype where `select_experts` casts them."""
+    weights are cast to the MoE op's dtype where `select_experts` casts them.
+    The correction bias goes as its stack (`param_bank.stacked_entries`)."""
     assert topk == experts.top_k and renormalize == experts.renormalize
-    bias = cast(torch.Tensor, experts.e_score_correction_bias)
-    return op(gating_output.float(), bias.float())
+    (bias,), index = stacked_entries(
+        gating_output.device, (experts, "e_score_correction_bias")
+    )
+    return op(gating_output.float(), bias.float(), index)
 
 
 def use_routing_kernel(experts: nn.Module) -> bool:

@@ -23,6 +23,8 @@ import torch
 from vllm_torchtpu.kernels.sigmoid_topk_router import sigmoid_topk_router
 
 EXPERTS, TOPK, SCALE = 512, 16, 2.5
+# The layer's bias in a stack of 21 layers' biases, in its partial last tile.
+LAYERS, AT = 21, 18
 
 
 def _interpret():
@@ -41,9 +43,14 @@ def _reference(logits, bias):
 
 
 def _route(logits, bias):
+    """Route with `bias` as row `AT` of a stack of other layers' biases."""
+    stack = np.random.default_rng(1).standard_normal((LAYERS, EXPERTS))
+    stack = stack.astype(np.float32)
+    stack[AT] = bias
     weights, ids = sigmoid_topk_router(
         jnp.asarray(logits),
-        jnp.asarray(bias),
+        jnp.asarray(stack),
+        jnp.asarray([AT], jnp.int32),
         topk=TOPK,
         renormalize=True,
         scale=SCALE,

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Hy4-Flash's expert routing on the sigmoid routing kernel: which layers
-take it, and its experts and weights against the TPU `select_experts`."""
+take it, the bias stack it passes, and its experts and weights against the
+TPU `select_experts`."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
 EXPERTS, TOPK = 512, 16
 
@@ -86,3 +88,37 @@ def test_routing_kernel_matches_select_experts():
 
     torch.testing.assert_close(ids.cpu(), want_ids.cpu(), rtol=0, atol=0)
     torch.testing.assert_close(weights.cpu(), want_weights.cpu(), rtol=1e-6, atol=0)
+
+
+def test_routing_passes_the_banked_bias_stack_and_the_layers_row():
+    from vllm_torchtpu.models.hy_v4_flash.model import _route_with_kernel
+    from vllm_torchtpu.models.hy_v4_flash.param_bank import bank_small_tensors
+
+    class Experts(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e_score_correction_bias = nn.Parameter(
+                torch.randn(EXPERTS), requires_grad=False
+            )
+            self.top_k, self.renormalize = TOPK, True
+
+    root = nn.Module()
+    root.layers = nn.ModuleList(nn.Module() for _ in range(3))
+    for layer in root.layers:
+        layer.experts = Experts()
+    want = root.layers[1].experts.e_score_correction_bias.clone()
+    bank_small_tensors(root)
+
+    calls = []
+    _route_with_kernel(
+        root.layers[1].experts,
+        lambda *args: calls.append(args),
+        hidden_states=torch.zeros(4, 8),
+        gating_output=torch.zeros(4, EXPERTS),
+        topk=TOPK,
+        renormalize=True,
+    )
+    ((_, stack, index),) = calls
+    assert stack.shape == (3, EXPERTS)
+    assert index.dtype == torch.int32 and index.shape == (1,)
+    assert torch.equal(stack[index[0]], want)

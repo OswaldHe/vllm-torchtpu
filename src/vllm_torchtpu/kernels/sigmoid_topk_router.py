@@ -22,7 +22,9 @@ expert groups:
 
 The selection is `router_topk.py`'s k max-and-mask passes, in the same
 kernel as the scoring and the renormalization; a row whose biased scores are
-all at or below `router_topk.NEG` (NaN, -inf) keeps NaN weights.
+all at or below `router_topk.NEG` (NaN, -inf) keeps NaN weights. The bias
+comes as a stack of every layer's biases, with the layer's index
+(`kernels/layer_stacks.py`).
 """
 
 from __future__ import annotations
@@ -33,13 +35,15 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
 from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, NEG
 
 
-def _kernel(logits_ref, bias_ref, w_ref, i_ref, *, topk, renormalize, scale):
+def _kernel(idx_ref, logits_ref, bias_ref, w_ref, i_ref, *, topk, renormalize, scale):
     scores = jax.nn.sigmoid(logits_ref[...])
-    x = scores + bias_ref[...]
+    x = scores + pick_row(bias_ref[...], idx_ref[0])
     x = jnp.where(x > NEG, x, NEG)
     masked = jnp.finfo(x.dtype).min
     n = x.shape[1]
@@ -69,6 +73,7 @@ def _kernel(logits_ref, bias_ref, w_ref, i_ref, *, topk, renormalize, scale):
 def sigmoid_topk_router(
     logits: jax.Array,
     bias: jax.Array,
+    index: jax.Array,
     *,
     topk: int,
     renormalize: bool,
@@ -79,7 +84,9 @@ def sigmoid_topk_router(
 
     Args:
         logits: `[T, E]` f32 router logits.
-        bias: `[E]` f32 score-correction bias (chooses, does not weight).
+        bias: `[L, E]` f32 stack of the layers' score-correction biases (they
+            choose, they do not weight).
+        index: `[1]` int32: this layer's row of `bias`.
         topk: experts per token.
         renormalize: Divide the weights by their sum.
         scale: The routed scaling factor, applied after renormalizing.
@@ -91,26 +98,30 @@ def sigmoid_topk_router(
     """
     rows, n = logits.shape
     assert logits.dtype == bias.dtype == jnp.float32, (logits.dtype, bias.dtype)
-    assert bias.shape == (n,), bias.shape
+    assert bias.shape[1] == n, bias.shape
+    assert index.shape == (1,) and index.dtype == jnp.int32, index
     assert 1 <= topk <= n, (topk, n)
     block = min(MAX_BLOCK_ROWS, rows)
     return pl.pallas_call(
         functools.partial(
             _kernel, topk=topk, renormalize=renormalize, scale=float(scale)
         ),
-        grid=(pl.cdiv(rows, block),),
-        in_specs=[
-            pl.BlockSpec((block, n), lambda i: (i, 0)),
-            pl.BlockSpec((1, n), lambda i: (0, 0)),
-        ],
-        out_specs=[
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(pl.cdiv(rows, block),),
+            in_specs=[
+                pl.BlockSpec((block, n), lambda i, idx: (i, 0)),
+                row_spec(bias, lambda i, idx: idx[0]),
+            ],
+            out_specs=[
+                pl.BlockSpec((block, topk), lambda i, idx: (i, 0)),
+                pl.BlockSpec((block, topk), lambda i, idx: (i, 0)),
+            ],
+        ),
         out_shape=[
             jax.ShapeDtypeStruct((rows, topk), jnp.float32),
             jax.ShapeDtypeStruct((rows, topk), jnp.int32),
         ],
         interpret=interpret,
         name="sigmoid_topk_router",
-    )(logits, bias.reshape(1, n))
+    )(index, logits, bias)
