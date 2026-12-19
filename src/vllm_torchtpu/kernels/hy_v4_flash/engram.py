@@ -18,7 +18,11 @@ all-reduce of the projection.
 chip's hash heads into its share of the keys and value:
 
     rows_h = bf16(rms(rows_h) * lookup_norm[h])          per head
-    proj   = bf16(rows @ W.T + bias)                     [T, (hc + 1) * d]
+    proj   = bf16(rows @ W + bias)                       [T, (hc + 1) * d]
+
+`W` comes as `[in, out]`, whose minor dimension is the projection's width:
+in `[out, in]` it would be this chip's heads (192 lanes on 8 chips), which
+XLA stores column-major and copies into rows before every call.
 
 `engram_update` adds the previous block's output to the residual streams
 (optional, as the iHC kernel does) and applies the gated update to each
@@ -45,7 +49,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
 
-_NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
+_NN = (((1,), (0,)), ((), ()))  # x [m, k] . w [k, n]
 _BLOCK_TOKENS = 64
 
 
@@ -71,7 +75,7 @@ def _project_kernel(rows_ref, norm_ref, w_ref, bias_ref, out_ref, *, eps, head_d
         inv_rms = jnp.where(lanes, lax.rsqrt(mean / head_dim + eps), inv_rms)
     normed = rows * inv_rms * norm_ref[...].astype(jnp.float32)
     proj = lax.dot_general(
-        normed.astype(jnp.bfloat16), w_ref[...], _NT, preferred_element_type=jnp.float32
+        normed.astype(jnp.bfloat16), w_ref[...], _NN, preferred_element_type=jnp.float32
     )
     out_ref[...] = (proj + bias_ref[...].astype(jnp.float32)).astype(out_ref.dtype)
 
@@ -92,7 +96,7 @@ def engram_project(
     Args:
         rows: `[T, heads * head_dim]` bf16 gathered table rows.
         lookup_norm: `[heads, head_dim]` per-head RMSNorm weights.
-        weight: `[(hc + 1) * d, heads * head_dim]` bf16 projection.
+        weight: `[heads * head_dim, (hc + 1) * d]` bf16 projection (`[in, out]`).
         bias: `[(hc + 1) * d]` bf16 (zero on all but one chip).
         interpret: Run the Pallas interpreter (CPU tests).
 
@@ -100,10 +104,10 @@ def engram_project(
         `[T, (hc + 1) * d]` bf16, before the all-reduce over the chips.
     """
     num_tokens, width = rows.shape
-    out_width = weight.shape[0]
+    out_width = weight.shape[1]
     heads, head_dim = lookup_norm.shape
     assert heads * head_dim == width, (lookup_norm.shape, width)
-    assert weight.shape == (out_width, width), weight.shape
+    assert weight.shape == (width, out_width), weight.shape
     assert bias.shape == (out_width,), bias.shape
     block = min(block_tokens, num_tokens)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)

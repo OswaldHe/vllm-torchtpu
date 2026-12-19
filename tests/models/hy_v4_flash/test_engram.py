@@ -130,6 +130,31 @@ def test_table_gather_writes_local_rows(monkeypatch):
     assert (staging[:, 0] == 7).all() and (staging[:, 1 + 2 * dim :] == 7).all()
 
 
+def test_projections_load_as_in_out_columns(monkeypatch):
+    """Each key projection and the value projection fill their own columns of
+    `proj_weight` (`[in, out]`) with this rank's heads' input rows."""
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
+    config = SimpleNamespace(
+        hidden_size=8,
+        hc_mult=2,
+        engram_n_embed_per_ngram=6,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
+    )
+    layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram")
+    assert (layer.table.head_start, layer.local_width) == (2, 6)
+    gen = torch.Generator().manual_seed(0)
+    names = ("key_projs.0.weight", "key_projs.1.weight", "value_proj.weight")
+    loaded = [torch.randn(8, 12, generator=gen).bfloat16() for _ in names]
+    for name, value in zip(names, loaded):
+        assert layer.load_weight(name, value)
+    want = torch.cat([value[:, 6:12].T for value in loaded], dim=1)
+    assert torch.equal(layer.proj_weight.data, want)
+
+
 @pytest.mark.skipif(
     platform.system() != "Linux" or platform.machine() not in _SYS_GET_MEMPOLICY,
     reason="NUMA memory policies are Linux syscalls",
@@ -247,7 +272,7 @@ def test_gated_update_matches_reference():
     x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
     x = (x * params["lookup_norm_weight"].float()).bfloat16().view(16, -1)
     proj = torch.nn.functional.linear(
-        x, params["proj_weight"].flatten(0, 1), params["proj_bias"].flatten()
+        x, params["proj_weight"].T, params["proj_bias"].flatten()
     ).view(16, 5, 256)
     expected = _gated_update_reference(
         hidden,

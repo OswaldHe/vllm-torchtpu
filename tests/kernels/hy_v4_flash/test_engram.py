@@ -43,7 +43,7 @@ def _rms(x, eps=EPS):
 def _reference_project(rows, lookup_norm, weight, bias):
     rows = rows.reshape(TOKENS, HEADS, HEAD_DIM)
     rows = _bf16(_rms(rows) * lookup_norm).reshape(TOKENS, -1)
-    return _bf16(rows.astype(np.float64) @ weight.T + bias)
+    return _bf16(rows.astype(np.float64) @ weight + bias)
 
 
 def _reference_update(
@@ -69,7 +69,7 @@ def test_engram_project_matches_reference():
     rng = np.random.default_rng(0)
     rows = _bf16(rng.standard_normal((TOKENS, HEADS * HEAD_DIM)))
     lookup_norm = _bf16(rng.uniform(0.5, 1.5, (HEADS, HEAD_DIM)))
-    weight = _bf16(rng.standard_normal(((HC + 1) * DIM, HEADS * HEAD_DIM)) * 0.1)
+    weight = _bf16(rng.standard_normal((HEADS * HEAD_DIM, (HC + 1) * DIM)) * 0.1)
     bias = _bf16(rng.standard_normal((HC + 1) * DIM) * 0.1)
 
     got = engram.engram_project(

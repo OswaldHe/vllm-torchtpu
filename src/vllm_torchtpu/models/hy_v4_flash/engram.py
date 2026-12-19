@@ -258,7 +258,7 @@ def _project_op():
     op = pallas.jax_op("pallas::hy4_flash_engram_project", run)
     op.register_fake(
         lambda rows, lookup_norm, weight, bias: rows.new_empty(
-            rows.shape[0], weight.shape[0]
+            rows.shape[0], weight.shape[1]
         )
     )
     return op
@@ -329,7 +329,9 @@ class FlashEngram(nn.Module):
                 torch.zeros(shape, dtype=torch.bfloat16), requires_grad=False
             )
 
-        self.proj_weight = param(hc + 1, hidden, self.local_width)
+        # `[in, out]`: the keys then the value along the 128-lane dimension,
+        # which the local heads' width (192 on 8 chips) would not fill.
+        self.proj_weight = param(self.local_width, (hc + 1) * hidden)
         self.proj_bias = param(hc + 1, hidden)
         self.lookup_norm_weight = param(local_heads, head_dim)
         self.key_norm_weight = param(hc, hidden)
@@ -372,8 +374,11 @@ class FlashEngram(nn.Module):
                 if tuple(value.shape) != (self.hidden_size, self.total_width):
                     raise ValueError(f"Engram projection shape {tuple(value.shape)}")
                 start = self.table.head_start * self.head_dim
-                self.proj_weight.data[index].copy_(
-                    value[:, start : start + self.local_width].to(torch.bfloat16)
+                columns = slice(
+                    index * self.hidden_size, (index + 1) * self.hidden_size
+                )
+                self.proj_weight.data[:, columns].copy_(
+                    value[:, start : start + self.local_width].T.to(torch.bfloat16)
                 )
             else:
                 bias = value if self.rank == 0 else torch.zeros_like(value)
@@ -415,7 +420,7 @@ class FlashEngram(nn.Module):
         proj = self._project_op(
             rows,
             self.lookup_norm_weight,
-            self.proj_weight.flatten(0, 1),
+            self.proj_weight,
             self.proj_bias.flatten(),
         )
         proj = tensor_model_parallel_all_reduce(proj)
