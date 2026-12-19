@@ -45,8 +45,11 @@ V6E_8 = {
         (256, 3072, "ring"),
         (512, 1536, "ring"),
         (1024, 3072, "ring"),
-        # Over the ring's VMEM budget, and a split no kernel takes.
-        (4096, 3072, None),
+        # In ring passes of row chunks (the Engram projection at 1,024
+        # tokens), more chunks than the ring takes, and a split no kernel
+        # takes.
+        (1024, 15360, "ring"),
+        (65536, 3072, None),
         (24, 3072, None),
     ],
 )
