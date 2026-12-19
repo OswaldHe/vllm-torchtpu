@@ -11,13 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash runner hooks: the Engram token history of a chunk."""
+"""Hy4-Flash runner hooks: the Engram token history of a chunk and the
+compile cache key."""
 
 from types import SimpleNamespace
 
 import numpy as np
 
-from vllm_torchtpu.models.hy_v4_flash.hooks import HYV4FlashHooks
+from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.models.hy_v4_flash.hooks import HYV4FlashHooks, register_cache_key
 
 
 def test_history_maps_chunk_rows_and_positions():
@@ -54,3 +56,15 @@ def test_history_without_chunk_is_dead():
     )
     history, live = HYV4FlashHooks._history(runner, num_tokens=4)
     assert history is None and not live.any()
+
+
+def test_cache_key_covers_the_parameter_banks(monkeypatch):
+    monkeypatch.setattr(tpu_compiler, "_MODEL_CACHE_KEY_PATHS", {})
+    monkeypatch.setattr(tpu_compiler, "_MODEL_ENV_FACTORS", {})
+    monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
+    register_cache_key()
+    # Again, as each runner does: a no-op.
+    register_cache_key()
+    assert tpu_compiler._MODEL_CACHE_KEY_PATHS == {
+        "hy_v4_flash": ("vllm_torchtpu/models/hy_v4_flash/param_bank.py",)
+    }

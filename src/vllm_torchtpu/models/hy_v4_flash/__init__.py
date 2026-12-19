@@ -37,7 +37,7 @@ def register() -> None:
             "vllm_torchtpu.models.hy_v4_flash.model:HYV4FlashForCausalLM",
         )
         MODELS_CONFIG_MAP[architecture] = TPUHYV4FlashConfig
-    register_model_adapter(_ARCHITECTURES, _make_hooks)
+    register_model_adapter(_ARCHITECTURES, _make_hooks, _setup_runner)
 
 
 def _make_hooks(runner):
@@ -45,3 +45,10 @@ def _make_hooks(runner):
     from vllm_torchtpu.models.hy_v4_flash.hooks import HYV4FlashHooks
 
     return HYV4FlashHooks()
+
+
+def _setup_runner(vllm_config) -> None:
+    del vllm_config
+    from vllm_torchtpu.models.hy_v4_flash.hooks import register_cache_key
+
+    register_cache_key()

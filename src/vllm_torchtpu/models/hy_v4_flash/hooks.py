@@ -44,6 +44,21 @@ def indexpool_bytes_per_block(block_size: int, ratio: int) -> int:
     return pool + indexpool.TAIL_ROWS * indexpool.DIM * 4
 
 
+def register_cache_key() -> None:
+    """Hash the parameter banks' source into the compile cache key.
+
+    `on_load` moves the small per-layer tensors into stacks after loading, so
+    a compiled forward reads its inputs from the layout `param_bank` builds;
+    one compiled for another layout fails on its first call.
+    """
+    from vllm_torchtpu.compilation.tpu_compiler import register_compile_cache_key
+
+    register_compile_cache_key(
+        "hy_v4_flash",
+        paths=("vllm_torchtpu/models/hy_v4_flash/param_bank.py",),
+    )
+
+
 def _backbone(runner: Any):
     from vllm_torchtpu.models.hy_v4_flash.model import HYV4FlashModel
 
@@ -57,6 +72,13 @@ class HYV4FlashHooks(ModelHooks):
     def __init__(self) -> None:
         # Host copy of the backbone's `engram_inputs`.
         self._staging: torch.Tensor | None = None
+
+    def on_load(self, runner: Any) -> None:
+        # 648 fewer forward inputs, each costing the host time at every launch
+        # (`param_bank`). Last, once loading has placed every tensor.
+        from vllm_torchtpu.models.hy_v4_flash.param_bank import bank_small_tensors
+
+        bank_small_tensors(runner.model)
 
     def on_kv_cache_config(self, runner: Any, kv_cache_config: Any) -> None:
         backbone = _backbone(runner)
