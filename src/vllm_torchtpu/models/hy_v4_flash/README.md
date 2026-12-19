@@ -48,13 +48,14 @@ The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 - `hc.py`: the iHC mix: the previous block's output added to the streams,
   the pre/post gates, the weighted reduction and the block's RMSNorm in one
   pass.
-It also uses three shared Pallas kernels: `kernels/mla/prologue.py` runs an
+It also uses four shared Pallas kernels: `kernels/mla/prologue.py` runs an
 attention layer's projections, norms, RoPE and key absorption up to the MLA
-kernel's inputs (when the dense weights load as bf16),
-`kernels/mla/tensorcore_kv_write.py` writes each step's latent keys into the
-FP8 KV cache, and `kernels/collectives/all_reduce.py` is the two-shot
-all-reduce (reduce-scatter and all-gather by remote DMA) that `all_reduce.py`
-runs for small tensors.
+kernel's inputs, `kernels/mla/gated_output.py` runs its W_UV up-projection,
+sigmoid gate and o_proj up to the all-reduce (both when the dense weights load
+as bf16), `kernels/mla/tensorcore_kv_write.py` writes each step's latent
+keys into the FP8 KV cache, and `kernels/collectives/all_reduce.py` is the
+two-shot all-reduce (reduce-scatter and all-gather by remote DMA) that
+`all_reduce.py` runs for small tensors.
 
 The MoE layers use shared Pallas kernels: `gmm_v2` for the FP8 routed
 experts, `kernels/router_topk.py` for the top-16 selection (it also reads the

@@ -16,8 +16,10 @@
 Every layer is MLA (latent 512 + RoPE 64) on TensorCore kernels:
 `kernels/mla/prologue.py` turns the hidden states into the absorbed queries
 and this step's latents, `kernels/mla/tensorcore_kv_write.py` quantizes the
-latents into the paged caches, and `hy4_flash_mla`
-(`kernels/hy_v4_flash/mla.py`) streams the cache pages with a mask. A
+latents into the paged caches, `hy4_flash_mla`
+(`kernels/hy_v4_flash/mla.py`) streams the cache pages with a mask, and
+`kernels/mla/gated_output.py` turns its latent output into this chip's share
+of the gated o_proj output. A
 sliding-window layer attends to its last `sliding_window` positions; a DSA
 layer to the groups its IndexPool (`kernels/hy_v4_flash/indexpool.py`)
 selects, passed as group bits.
@@ -40,6 +42,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -53,6 +56,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_torchtpu.kernels.hy_v4_flash import indexpool
 from vllm_torchtpu.kernels.hy_v4_flash import mla as flash_mla
+from vllm_torchtpu.kernels.mla import gated_output as mla_gated_output
 from vllm_torchtpu.kernels.mla import prologue as mla_prologue
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
@@ -133,6 +137,32 @@ def _mla_prologue_op(eps: float):
             x.new_empty(tokens, latent),
             x.new_empty(tokens, rope),
         )
+
+    op.register_fake(fake)
+    _OPS[key] = op
+    return op
+
+
+def _mla_gated_output_op():
+    """The fused gated output op (`kernels/mla/gated_output.py`): this
+    chip's share of `o_proj(up_project(attn) * sigmoid(linear_gate(x)))`."""
+    key = "pallas::mla_gated_output"
+    if key in _OPS:
+        return _OPS[key]
+
+    def run(
+        attn: jax.Array,
+        x: jax.Array,
+        w_uv: jax.Array,
+        w_gate: jax.Array,
+        w_o: jax.Array,
+    ) -> jax.Array:
+        return mla_gated_output.mla_gated_output(attn, x, w_uv, w_gate, w_o)
+
+    op = pallas.jax_op(key, run)
+
+    def fake(attn, x, w_uv, w_gate, w_o):
+        return x.new_empty(x.shape[0], w_o.shape[0])
 
     op.register_fake(fake)
     _OPS[key] = op
@@ -656,6 +686,16 @@ class HyFlashAttention(nn.Module):
             for name in dense:
                 setattr(getattr(self, name), KEEP_VLLM_LAYOUT_ATTR, True)
             self._prologue_op = _mla_prologue_op(eps)
+        # Likewise one kernel runs the output stage (W_UV, the sigmoid gate and
+        # o_proj) up to the all-reduce.
+        gated_output = ("linear_gate", "o_proj")
+        self.fused_output = all(
+            quant_for(f"{prefix_attn}.{name}") is None for name in gated_output
+        ) and not should_quantize_on_load(self.mla_attn.prefix)
+        if self.fused_output:
+            for name in gated_output:
+                setattr(getattr(self, name), KEEP_VLLM_LAYOUT_ATTR, True)
+            self._output_op = _mla_gated_output_op()
 
     @property
     def output_norm(self) -> RMSNorm:
@@ -708,12 +748,23 @@ class HyFlashAttention(nn.Module):
         out = self.mla_attn.forward_with_sinks(
             ql_nope, q_pe, kv_c, k_pe, words, self.learnable_sink_param
         )
-        out = self.mla_attn.up_project(out)
-        gate = self.linear_gate(hidden_states)[0]
-        out = (out.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))).to(
-            hidden_states.dtype
-        )
-        out = self.o_proj(out)[0]
+        if self.fused_output:
+            out = self._output_op(
+                out,
+                hidden_states,
+                self.mla_attn.W_UV,
+                self.linear_gate.weight,
+                self.o_proj.weight,
+            )
+            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+        else:
+            out = self.mla_attn.up_project(out)
+            gate = self.linear_gate(hidden_states)[0]
+            out = (out.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))).to(
+                hidden_states.dtype
+            )
+            out = self.o_proj(out)[0]
         return self.post_proj_norm(out) if normalize else out
 
 

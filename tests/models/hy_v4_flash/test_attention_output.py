@@ -15,9 +15,10 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-TOKENS, HEADS, LATENT, V_DIM = 12, 4, 512, 256
+TOKENS, HEADS, LATENT, V_DIM, HIDDEN = 12, 4, 512, 256, 1024
 
 
 def test_up_project_applies_w_uv_per_head():
@@ -33,3 +34,36 @@ def test_up_project_applies_w_uv_per_head():
     assert got.shape == (TOKENS, HEADS * V_DIM)
     # One bf16 ulp: the bmm and the einsum may sum in different orders.
     torch.testing.assert_close(got, want.flatten(1), rtol=2**-7, atol=2**-7)
+
+
+@pytest.mark.tpu_test
+def test_fused_output_op_matches_the_unfused_math():
+    from vllm_torchtpu.models.hy_v4_flash.attention import (
+        HyFlashMLA,
+        _mla_gated_output_op,
+    )
+
+    gen = torch.Generator().manual_seed(1)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(shape, generator=gen) * scale).bfloat16()
+
+    tokens = 48
+    attn = randn(tokens, HEADS, LATENT)
+    x = randn(tokens, HIDDEN)
+    w_uv = randn(HEADS, LATENT, V_DIM, scale=LATENT**-0.5)
+    w_gate = randn(HEADS * V_DIM, HIDDEN, scale=HIDDEN**-0.5)
+    w_o = randn(HIDDEN, HEADS * V_DIM, scale=(HEADS * V_DIM) ** -0.5)
+    args = (attn, x, w_uv, w_gate, w_o)
+
+    got = _mla_gated_output_op()(*(a.to("tpu") for a in args)).cpu().float()
+
+    # The layer's unfused path, with its linears' [out, in] weights.
+    v = HyFlashMLA.up_project(SimpleNamespace(W_UV=w_uv), attn)
+    gate = (x.float() @ w_gate.float().T).bfloat16()
+    y = (v.float() * torch.sigmoid(gate.float())).bfloat16()
+    want = (y.float() @ w_o.float().T).bfloat16().float()
+    assert got.shape == want.shape
+    # An intermediate rounded the other way, carried through o_proj.
+    tol = 2.0**-6 * want.abs().max().item()
+    torch.testing.assert_close(got, want, rtol=0, atol=tol)
