@@ -95,15 +95,13 @@ vllm serve tencent/Hy4-flash-FP8 \
 ```
 
 The two layout variables are required: the Hy4-Flash kernels read and write
-the sparse-MLA caches in the TensorCore layout only. The others are faster:
-`TPU_MOE_SKIP_PADDED_TOKENS=1` drops the routes of a step's padding rows from
-the routed experts, `USE_MOE_SPARSE_CORE=0` moves the routed rows of EP steps
-with the TensorCore kernels instead of SparseCore gathers, and
-`ONEHOT_MOE_PERMUTE_THRESHOLD=1024` (`--max-num-seqs` x top-16) keeps every
-decode step on the one-hot route move. Without the threshold the auto value
-(255 routes on v6e) moves decode steps of 16 tokens or more with gathers, and
-the median TPOT rises from 8.9 to 9.2 ms at 1k / 1k, concurrency 1, and from
-11.9 to 12.3 ms at concurrency 8.
+the sparse-MLA caches in the TensorCore layout only.
+`TPU_MOE_SKIP_PADDED_TOKENS=1` hands the routed-expert kernel each step's
+padding mask, so the padding rows of a decode step pull in no expert's
+weights. `USE_MOE_SPARSE_CORE=0` and `ONEHOT_MOE_PERMUTE_THRESHOLD=1024`
+(`--max-num-seqs` x top-16) apply only to steps of more than 2,048 tokens,
+which run `gmm_v2` and which this command does not make: they move such a
+step's routed rows with the TensorCore kernels instead of SparseCore gathers.
 
 `examples/hy4_flash_chat.py` is an interactive chat client for the server
 (`/think` toggles `reasoning_effort` between `no_think` and `high`).
@@ -111,24 +109,26 @@ the median TPOT rises from 8.9 to 9.2 ms at 1k / 1k, concurrency 1, and from
 On v6e, which has no FP8 MXU path, the dense FP8 linears (`q_b_proj`,
 `linear_gate`, `o_proj`) load dequantized to bf16; XLA runs FP8-weight
 matmuls there at under 100 GB/s (5.7 of 15.7 ms per decode step in an early
-build). The routed experts stay FP8 (`gmm_v2`).
+build). The routed experts stay FP8: `kernels/moe_dense_expert_w8.py` feeds
+their FP8 weights to bf16 matmuls.
 
 ### Performance (v6e-8, TP8 + EP, `vllm bench serve`, random data)
 
 The setup was the one above (async scheduling and the default KV cache
 sizing), with `--ignore-eos`. TTFT, TPOT and E2E are medians. At concurrency
-1 the TPOT varies by up to 0.6 ms between runs.
+1 the TPOT varies by up to 0.6 ms between server starts (a second run of
+1k / 1k gave 125 output tok/s).
 
 | Input / output | Concurrency | Requests | Output tok/s | Total tok/s | TTFT (ms) | TPOT (ms) | E2E (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1k / 1k | 1 | 6 | 110 | 221 | 71 | 9.0 | 9.3 |
-| 1k / 1k | 8 | 32 | 657 | 1313 | 229 | 12.0 | 12.5 |
-| 1k / 1k | 32 | 128 | 1653 | 3306 | 239 | 19.0 | 19.7 |
-| 1k / 1k | 64 | 256 | 2428 | 4856 | 251 | 25.8 | 26.8 |
-| 8k / 1k | 1 | 4 | 104 | 937 | 519 | 9.1 | 9.8 |
-| 8k / 1k | 8 | 32 | 492 | 4431 | 816 | 15.4 | 16.5 |
-| 8k / 1k | 16 | 64 | 710 | 6392 | 773 | 21.5 | 22.7 |
-| 8k / 1k | 32 | 96 | 933 | 8399 | 939 | 32.2 | 34.2 |
+| 1k / 1k | 1 | 6 | 122 | 244 | 61 | 8.1 | 8.3 |
+| 1k / 1k | 8 | 32 | 722 | 1445 | 201 | 10.9 | 11.4 |
+| 1k / 1k | 32 | 128 | 1856 | 3711 | 211 | 17.0 | 17.6 |
+| 1k / 1k | 64 | 256 | 2738 | 5477 | 222 | 22.9 | 23.7 |
+| 8k / 1k | 1 | 4 | 122 | 1094 | 457 | 7.7 | 8.4 |
+| 8k / 1k | 8 | 32 | 543 | 4884 | 726 | 14.1 | 15.1 |
+| 8k / 1k | 16 | 64 | 800 | 7202 | 688 | 19.0 | 20.1 |
+| 8k / 1k | 32 | 96 | 1043 | 9388 | 843 | 28.9 | 30.6 |
 
 The first port ran IndexPool and the iHC mix as XLA ops, attended with the
 shared sparse MLA kernel (its keys gathered on the SparseCores) and moved the
@@ -137,14 +137,14 @@ async scheduling), it reached these output tok/s:
 
 | Input / output | Concurrency | First port | Now | Speedup |
 | :--- | ---: | ---: | ---: | ---: |
-| 1k / 1k | 1 | 72 | 110 | 1.53x |
-| 1k / 1k | 8 | 442 | 657 | 1.49x |
-| 1k / 1k | 32 | 1019 | 1653 | 1.62x |
-| 1k / 1k | 64 | 1387 | 2428 | 1.75x |
-| 8k / 1k | 1 | 58 | 104 | 1.79x |
-| 8k / 1k | 8 | 240 | 492 | 2.05x |
-| 8k / 1k | 16 | 321 | 710 | 2.21x |
-| 8k / 1k | 32 | 368 | 933 | 2.54x |
+| 1k / 1k | 1 | 72 | 122 | 1.69x |
+| 1k / 1k | 8 | 442 | 722 | 1.63x |
+| 1k / 1k | 32 | 1019 | 1856 | 1.82x |
+| 1k / 1k | 64 | 1387 | 2738 | 1.97x |
+| 8k / 1k | 1 | 58 | 122 | 2.10x |
+| 8k / 1k | 8 | 240 | 543 | 2.26x |
+| 8k / 1k | 16 | 321 | 800 | 2.49x |
+| 8k / 1k | 32 | 368 | 1043 | 2.83x |
 
 Its median TTFT was 228 ms at 1k / 1k and 1,837 ms at 8k / 1k (concurrency 1).
 
@@ -152,14 +152,14 @@ Its median TTFT was 228 ms at 1k / 1k and 1,837 ms at 8k / 1k (concurrency 1).
 
 | Benchmark | Protocol | Score | Model card (Base) |
 | :--- | :--- | ---: | ---: |
-| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.7 / 83.1 | 71.1 (5-shot) |
-| ARC-Challenge | 1,172 questions, 0-shot | 96.9 | 95.0 (0-shot) |
-| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 80.9 | 69.8 (5-shot) |
+| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.6 / 83.1 | 71.1 (5-shot) |
+| ARC-Challenge | 1,172 questions, 0-shot | 96.8 | 95.0 (0-shot) |
+| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 80.2 | 69.8 (5-shot) |
 
 The model card reports these benchmarks for the Base model only, so the
 instruct checkpoint scoring above them is expected; a broken port scores far
 below. The U-MATH judge saw every `\boxed{}` answer and the problem; an
-earlier judge pass that saw only the last box gave 75.9. The first port, before
+earlier judge pass that saw only the last box gave 75.3. The first port, before
 the Pallas kernels, scored 82.4 / 82.9, 96.8 and 80.3.
 
 ## Limitations

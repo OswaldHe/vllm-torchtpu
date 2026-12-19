@@ -96,8 +96,9 @@ def _warn_on_slower_moe_settings() -> None:
     """Name the MoE settings that the routed experts are faster with.
 
     Without them the experts still compute the same result: the padding rows
-    of a decode step route to real experts, whose FP8 weights the grouped
-    matmul then reads, and EP moves the routed rows with SparseCore gathers.
+    of a step route to real experts, whose FP8 weights the routed-expert
+    kernel then reads, and a step of more than 2,048 tokens (`gmm_v2`) moves
+    its routed rows with SparseCore gathers.
     """
     from vllm_torchtpu import envs
 
