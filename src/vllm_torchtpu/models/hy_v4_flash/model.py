@@ -67,7 +67,9 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.kernels import dense_matmul as dense_matmul_kernel
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
+from vllm_torchtpu.kernels import vocab_embedding as vocab_embedding_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
+from vllm_torchtpu.layers.adapter.dp_vocab_parallel import DP_VOCAB_ATTR
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
@@ -231,6 +233,33 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
     op.register_fake(fake)
     _HC_OPS[key] = op
     return op
+
+
+@functools.cache
+def _vocab_embedding_op():
+    """The embedding shard's lookup op (`kernels/vocab_embedding.py`)."""
+
+    def run(ids: jax.Array, table: jax.Array, bounds: jax.Array) -> jax.Array:
+        return vocab_embedding_kernel.vocab_embedding(ids, table, bounds)
+
+    op = pallas.jax_op("pallas::vocab_embedding", run)
+    op.register_fake(
+        lambda ids, table, bounds: table.new_empty((ids.shape[0], table.shape[1]))
+    )
+    return op
+
+
+def gathers_with_kernel(embed: VocabParallelEmbedding) -> bool:
+    """Whether the embedding kernel can stand in for `embed`'s forward: a bf16
+    table with vLLM's plain method, sharded over the TP group alone, with no
+    added (LoRA) vocabulary."""
+    shard = embed.shard_indices
+    return (
+        type(embed.quant_method) is UnquantizedEmbeddingMethod
+        and embed.weight.dtype == torch.bfloat16
+        and not getattr(embed, DP_VOCAB_ATTR, False)
+        and shard.added_vocab_start_index == shard.added_vocab_end_index
+    )
 
 
 class HCPre(nn.Module):
@@ -574,6 +603,19 @@ class HYV4FlashModel(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
         )
+        # The embedding kernel gathers this chip's rows, zero for the other
+        # chips' tokens, ahead of the all-reduce. Its vocabulary bounds are
+        # data, not constants, so every chip compiles the same program.
+        self.fused_embedding = gathers_with_kernel(self.embed_tokens)
+        if self.fused_embedding:
+            shard = self.embed_tokens.shard_indices
+            bounds = (shard.org_vocab_start_index, shard.org_vocab_end_index)
+            self.register_buffer(
+                "vocab_bounds",
+                torch.tensor(bounds, dtype=torch.int32),
+                persistent=False,
+            )
+            self._embed_op = _vocab_embedding_op()
         self.hasher = EngramHasher(config)
         max_tokens = max(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -623,7 +665,13 @@ class HYV4FlashModel(nn.Module):
         self._head_op = _hc_op(config, add=True)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        embed = self.embed_tokens
+        if not self.fused_embedding:
+            return embed(input_ids)
+        out = self._embed_op(input_ids.to(torch.int32), embed.weight, self.vocab_bounds)
+        if embed.tp_size > 1:
+            out = tensor_model_parallel_all_reduce(out)
+        return out
 
     def forward(
         self,
