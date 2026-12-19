@@ -75,6 +75,7 @@ def test_hc_kernel_with_head_gates_matches_the_unfused_head():
     _, got, _ = jax.jit(
         lambda *a: hc.hc_mix(
             *a[:7],
+            jnp.zeros(4, jnp.int32),
             hc_rms_eps=EPS,
             hc_eps=HC_EPS,
             magnitude=2.0,
@@ -92,10 +93,11 @@ def test_hc_kernel_with_head_gates_matches_the_unfused_head():
                 out,
                 post,
                 head.hc_head_fn,
-                head.hc_head_scale,
-                head.hc_head_base,
-                weight,
-                out_weight,
+                # Stacks of one entry (`param_bank.stacked`).
+                head.hc_head_scale[:, None],
+                head.hc_head_base[:, None],
+                weight[None],
+                out_weight[None],
             ),
         )
     )

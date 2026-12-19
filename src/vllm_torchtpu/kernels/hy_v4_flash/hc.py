@@ -33,6 +33,9 @@ token blocks. `hidden` may also be one stream `[T, d]` standing for `hc`
 equal streams (the token embeddings entering the first layer): the kernel
 reads it for every stream, so the streams are never materialized before the
 first block output is added.
+
+The layer's scales, biases and norm weights come as stacks of every layer's
+copies, with their indices (`kernels/layer_stacks.py`).
 """
 
 from __future__ import annotations
@@ -46,14 +49,16 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
 
 DEFAULT_BLOCK_TOKENS = 64
 
 
 def _rms_norm(x, weight, eps):
-    """RMSNorm of f32 `x` in f32, one cast at the end (the TPU RMSNorm)."""
+    """RMSNorm of f32 `x` in f32 (f32 `weight`), one cast at the end (the
+    TPU RMSNorm)."""
     var = jnp.mean(x * x, axis=1, keepdims=True)
-    return x * lax.rsqrt(var + eps) * weight.astype(jnp.float32)
+    return x * lax.rsqrt(var + eps) * weight
 
 
 def _bf16_parts(x):
@@ -67,6 +72,7 @@ def _bf16_parts(x):
 
 def _mix(
     streams,
+    idx_ref,
     fn_ref,
     scale_ref,
     base_ref,
@@ -99,13 +105,16 @@ def _mix(
     mixes = by_part[:, :n] + by_part[:, n : 2 * n] + by_part[:, 2 * n :]
     hc = len(streams)
     rstd = lax.rsqrt(sumsq / (hc * dim) + hc_rms_eps)
-    # The scales and biases come as SMEM scalars: the pre gates take the
-    # first scale, the post gates the second.
+    # The scales and biases come as SMEM scalars, the layer's column of
+    # each stack: the pre gates take the first scale, the post gates the
+    # second.
     lane = lax.broadcasted_iota(jnp.int32, (1, n), 1)
-    scale = jnp.where(lane < hc, scale_ref[0], scale_ref[1])
+    col = idx_ref[0]
+    scale = jnp.where(lane < hc, scale_ref[0, col], scale_ref[1, col])
     base = jnp.zeros((1, n), jnp.float32)
+    col = idx_ref[1]
     for j in range(n):
-        base = jnp.where(lane == j, base_ref[j], base)
+        base = jnp.where(lane == j, base_ref[j, col], base)
     gates = jax.nn.sigmoid(mixes * rstd * scale + base)
     pre = gates[:, :hc] + hc_eps
     post_ref[...] = magnitude * gates[:, hc:] + hc_eps
@@ -114,7 +123,8 @@ def _mix(
     for i in range(1, hc):
         y += pre[:, i : i + 1] * streams[i]
     y = y.astype(x_ref.dtype).astype(jnp.float32)
-    x_ref[...] = _rms_norm(y, w_ref[...], norm_eps).astype(x_ref.dtype)
+    weight = pick_row(w_ref[...], idx_ref[2])
+    x_ref[...] = _rms_norm(y, weight, norm_eps).astype(x_ref.dtype)
 
 
 def _stream(h_ref, i, dim):
@@ -125,13 +135,15 @@ def _stream(h_ref, i, dim):
     return h_ref[:, pl.ds(i * dim, dim)]
 
 
-def _mix_kernel(h_ref, fn_ref, *refs, hc, **kw):
+def _mix_kernel(idx_ref, h_ref, fn_ref, *refs, hc, **kw):
     dim = fn_ref.shape[1] // hc
     streams = [_stream(h_ref, i, dim).astype(jnp.float32) for i in range(hc)]
-    _mix(streams, fn_ref, *refs, **kw)
+    _mix(streams, idx_ref, fn_ref, *refs, **kw)
 
 
-def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
+def _add_mix_kernel(
+    idx_ref, h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw
+):
     if out_norm_eps is None:
         out_w_ref = None
         fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
@@ -140,7 +152,7 @@ def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
     dim = out_ref.shape[1]
     out = out_ref[...].astype(jnp.float32)
     if out_w_ref is not None:
-        out = _rms_norm(out, out_w_ref[...], out_norm_eps)
+        out = _rms_norm(out, pick_row(out_w_ref[...], idx_ref[3]), out_norm_eps)
         out = out.astype(out_ref.dtype).astype(jnp.float32)
     gate = post_in_ref[...]
     streams = []
@@ -149,7 +161,7 @@ def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
         h = (gate[:, i : i + 1] * out + h.astype(jnp.float32)).astype(h.dtype)
         h_out_ref[:, pl.ds(i * dim, dim)] = h
         streams.append(h.astype(jnp.float32))
-    _mix(streams, fn_ref, scale_ref, base_ref, w_ref, x_ref, post_ref, **kw)
+    _mix(streams, idx_ref, fn_ref, scale_ref, base_ref, w_ref, x_ref, post_ref, **kw)
 
 
 def hc_mix(
@@ -160,6 +172,7 @@ def hc_mix(
     hc_scale: jax.Array,
     hc_base: jax.Array,
     norm_weight: jax.Array,
+    indices: jax.Array,
     *,
     hc_rms_eps: float,
     hc_eps: float,
@@ -178,11 +191,14 @@ def hc_mix(
         out: `[T, d]` previous block output, or None to skip step 1.
         post: `[T, hc]` f32 post gates for `out`.
         hc_fn: `[2 * hc, hc * d]` f32 gate projection.
-        hc_scale: `[2]` f32: pre and post scales.
-        hc_base: `[2 * hc]` f32 biases.
-        norm_weight: `[d]` RMSNorm weight.
-        out_norm_weight: `[d]` RMSNorm weight for `out`, or None to add `out`
-            as it is.
+        hc_scale: `[2, L]` f32 stack of the layers' pre and post scales.
+        hc_base: `[2 * hc, L]` f32 stack of the layers' biases.
+        norm_weight: `[L, d]` stack of the layers' RMSNorm weights.
+        indices: `[3]` int32 (`[4]` with `out_norm_weight`): this layer's
+            column of `hc_scale` and of `hc_base`, its row of `norm_weight`
+            (and of `out_norm_weight`).
+        out_norm_weight: `[L', d]` stack of the RMSNorm weights for `out`, or
+            None to add `out` as it is.
         out_norm_eps: That RMSNorm's epsilon.
         interpret: Run the Pallas interpreter (CPU tests).
 
@@ -194,22 +210,30 @@ def hc_mix(
     two_hc, width = hc_fn.shape
     hc = two_hc // 2
     dim = width // hc
-    if in_width not in (dim, width) or norm_weight.shape != (dim,):
+    if in_width not in (dim, width) or norm_weight.shape[1] != dim:
         raise ValueError("hc_fn / norm_weight do not match the streams")
+    if hc_scale.shape[0] != 2 or hc_base.shape[0] != two_hc:
+        raise ValueError("hc_scale / hc_base do not match hc_fn")
+    assert indices.shape == (3 if out_norm_weight is None else 4,), indices.shape
+    assert indices.dtype == jnp.int32, indices.dtype
     bt = min(block_tokens, tokens)
     grid = (pl.cdiv(tokens, bt),)
     scale = hc_scale.astype(jnp.float32)
     base = hc_base.astype(jnp.float32)
-    weight = norm_weight[None, :]
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
 
     def rows(cols):
-        return pl.BlockSpec((bt, cols), lambda t: (t, 0))
+        return pl.BlockSpec((bt, cols), lambda t, idx: (t, 0))
 
     def whole(shape):
-        return pl.BlockSpec(shape, lambda t: (0,) * len(shape))
+        return pl.BlockSpec(shape, lambda t, idx: (0,) * len(shape))
 
-    params = [whole((two_hc, width)), smem, smem, whole((1, dim))]
+    params = [
+        whole((two_hc, width)),
+        smem,
+        smem,
+        row_spec(norm_weight, lambda t, idx: idx[2]),
+    ]
     x_shape = jax.ShapeDtypeStruct((tokens, dim), hidden.dtype)
     post_shape = jax.ShapeDtypeStruct((tokens, hc), jnp.float32)
     kw = dict(
@@ -227,21 +251,28 @@ def hc_mix(
     if out is not None:
         assert post is not None
         out_params = []
+        out_specs = []
         out_eps = None
         if out_norm_weight is not None:
-            out_params = [out_norm_weight[None, :]]
+            if out_norm_weight.shape[1] != dim:
+                raise ValueError("out_norm_weight does not match the streams")
+            out_params = [out_norm_weight]
+            out_specs = [row_spec(out_norm_weight, lambda t, idx: idx[3])]
             out_eps = out_norm_eps
         new_hidden, x, new_post = pl.pallas_call(
             functools.partial(_add_mix_kernel, out_norm_eps=out_eps, **kw),
-            grid=grid,
-            in_specs=[
-                rows(in_width),
-                rows(dim),
-                rows(hc),
-                *(whole((1, dim)) for _ in out_params),
-                *params,
-            ],
-            out_specs=[rows(width), rows(dim), rows(hc)],
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                grid=grid,
+                in_specs=[
+                    rows(in_width),
+                    rows(dim),
+                    rows(hc),
+                    *out_specs,
+                    *params,
+                ],
+                out_specs=[rows(width), rows(dim), rows(hc)],
+            ),
             out_shape=[
                 jax.ShapeDtypeStruct((tokens, width), hidden.dtype),
                 x_shape,
@@ -251,6 +282,7 @@ def hc_mix(
             interpret=mode,
             name="hy4_flash_hc_add_mix",
         )(
+            indices,
             hidden,
             out,
             post.astype(jnp.float32),
@@ -258,17 +290,20 @@ def hc_mix(
             hc_fn,
             scale,
             base,
-            weight,
+            norm_weight,
         )
         return new_hidden, x, new_post
     x, new_post = pl.pallas_call(
         functools.partial(_mix_kernel, **kw),
-        grid=grid,
-        in_specs=[rows(in_width), *params],
-        out_specs=[rows(dim), rows(hc)],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=grid,
+            in_specs=[rows(in_width), *params],
+            out_specs=[rows(dim), rows(hc)],
+        ),
         out_shape=[x_shape, post_shape],
         compiler_params=compiler_params,
         interpret=mode,
         name="hy4_flash_hc_mix",
-    )(hidden, hc_fn, scale, base, weight)
+    )(indices, hidden, hc_fn, scale, base, norm_weight)
     return hidden, x, new_post

@@ -97,6 +97,7 @@ from vllm_torchtpu.models.hy_v4_flash.attention import (
 )
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
+from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked
 
 logger = init_logger(__name__)
 
@@ -179,9 +180,20 @@ def _skipped_modules(vllm_config: VllmConfig) -> frozenset[str]:
 _HC_OPS: dict[str, Any] = {}
 
 
+def _stacks(
+    device: torch.device, *entries: tuple[nn.Module, str]
+) -> tuple[list[torch.Tensor], torch.Tensor]:
+    """The stacks holding each `(module, name)` tensor (`param_bank.stacked`)
+    and an int32 tensor of their indices, a constant of the compiled graph."""
+    stacks, indices = zip(*(stacked(module, name) for module, name in entries))
+    return list(stacks), torch.tensor(indices, dtype=torch.int32, device=device)
+
+
 def _hc_op(config: HYV4FlashTextConfig, add: bool):
     """The fused iHC op (`kernels/hy_v4_flash/hc.py`), with or without adding
-    the previous block's RMS-normalized output to the streams first."""
+    the previous block's RMS-normalized output to the streams first. It takes
+    the stacks of the layers' scales, biases and norm weights and the layer's
+    indices in them (`_stacks`)."""
     key = f"pallas::hy_v4_flash_hc_{'add_mix' if add else 'mix'}"
     op = _HC_OPS.get(key)
     if op is not None:
@@ -205,6 +217,7 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
             hc_scale: jax.Array,
             hc_base: jax.Array,
             weight: jax.Array,
+            indices: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             return mix(
                 hidden,
@@ -214,6 +227,7 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
                 hc_scale,
                 hc_base,
                 weight,
+                indices,
                 out_norm_weight=out_weight,
                 out_norm_eps=float(config.rms_norm_eps),
             )
@@ -234,8 +248,11 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
             hc_scale: jax.Array,
             hc_base: jax.Array,
             weight: jax.Array,
+            indices: jax.Array,
         ) -> tuple[jax.Array, jax.Array]:
-            _, x, post = mix(hidden, None, None, hc_fn, hc_scale, hc_base, weight)
+            _, x, post = mix(
+                hidden, None, None, hc_fn, hc_scale, hc_base, weight, indices
+            )
             return x, post
 
         def fake(hidden, hc_fn, *args):  # type: ignore[misc]
@@ -316,12 +333,15 @@ class HCLayer(nn.Module):
         previous block's output if pending: (streams, `norm(x)`, post).
         """
         pre = self.hc_pre
-        weights = (pre.hc_fn, pre.hc_scale, pre.hc_base, norm.weight)
+        entries = [(pre, "hc_scale"), (pre, "hc_base"), (norm, "weight")]
         if pending is None:
-            x, post = self._mix_op(hidden, *weights)
+            stacks, indices = _stacks(hidden.device, *entries)
+            x, post = self._mix_op(hidden, pre.hc_fn, *stacks, indices)
             return hidden, x, post
         out, post, out_norm = pending
-        return self._add_op(hidden, out, post, out_norm.weight, *weights)
+        stacks, indices = _stacks(hidden.device, *entries, (out_norm, "weight"))
+        *stacks, out_weight = stacks
+        return self._add_op(hidden, out, post, out_weight, pre.hc_fn, *stacks, indices)
 
 
 def _load_pre_gate_rows(param: torch.Tensor, loaded: torch.Tensor) -> None:
@@ -960,15 +980,16 @@ class HYV4FlashModel(nn.Module):
         head = self.hc_head
         # The last block's output added to the streams, `HCHead` and the final
         # norm in one iHC kernel call; its streams and post gates go unused.
+        stacks, indices = _stacks(
+            hidden.device,
+            (head, "hc_head_scale"),
+            (head, "hc_head_base"),
+            (self.norm, "weight"),
+            (out_norm, "weight"),
+        )
+        *stacks, out_weight = stacks
         _, x, _ = self._head_op(
-            hidden,
-            out,
-            post,
-            out_norm.weight,
-            head.hc_head_fn,
-            head.hc_head_scale,
-            head.hc_head_base,
-            self.norm.weight,
+            hidden, out, post, out_weight, head.hc_head_fn, *stacks, indices
         )
         return x
 
