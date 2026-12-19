@@ -1,0 +1,151 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A gated MLA layer's output in one TensorCore kernel, up to the TP
+all-reduce:
+
+    v   = attn[:, h] @ W_UV[h]              per head
+    y   = v * sigmoid(x @ W_gate.T)         in f32
+    out = y @ W_o.T                         this chip's partial sum
+
+with `v`, the gate projection, `y` and `out` each rounded to bf16, as
+vLLM's TPU path does.
+
+The weights are whole VMEM operands in vLLM's `[out, in]` layout, so XLA
+can prefetch them while the attention kernels run. In the `[T, H, L]`
+attention output each 32-bit sublane holds a pair of heads (the low half
+head `2p`, the high half head `2p + 1`). The kernel reads a pair as bf16
+rows interleaved by head, multiplies them by both heads' `W_UV` and keeps
+each head's rows: the bf16 rounding of `v` then packs the pair back into
+32-bit words, from which each head's `v` is exact in f32. This costs a
+second `W_UV` matmul per pair but no conversion of the inputs.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+_NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
+_SUBLANES = 8
+
+
+def _dot_nt(x: jax.Array, w: jax.Array) -> jax.Array:
+    return lax.dot_general(x, w, _NT, preferred_element_type=jnp.float32)
+
+
+def _kernel(
+    attn_ref,  # [bt, H, L] bf16
+    x_ref,  # [bt, D] bf16
+    w_uv,  # [H, L, V]
+    w_gate,  # [H * V, D]
+    w_o,  # [D, H * V]
+    out_ref,  # [bt, D]
+    y_buf,  # [bt, H * V] bf16
+):
+    heads, _, v_dim = w_uv.shape
+    gate = _dot_nt(x_ref[...], w_gate[...]).astype(jnp.bfloat16)
+    attn_words = attn_ref.bitcast(jnp.uint32)  # [bt, H / 2, L]
+    for pair in range(heads // 2):
+        # Row 2t is token t's head 2p, row 2t + 1 its head 2p + 1.
+        rows = pltpu.bitcast(attn_words[:, pair, :], jnp.bfloat16)
+        v_even = jnp.dot(rows, w_uv[2 * pair], preferred_element_type=jnp.float32)
+        v_odd = jnp.dot(rows, w_uv[2 * pair + 1], preferred_element_type=jnp.float32)
+        odd_row = lax.broadcasted_iota(jnp.int32, v_even.shape, 0) % 2 == 1
+        v = jnp.where(odd_row, v_odd, v_even).astype(jnp.bfloat16)
+        v_words = pltpu.bitcast(v, jnp.uint32)  # [bt, V]
+        for h, v_h in (
+            (2 * pair, v_words << 16),
+            (2 * pair + 1, v_words & jnp.uint32(0xFFFF0000)),
+        ):
+            cols = slice(h * v_dim, (h + 1) * v_dim)
+            g = jax.nn.sigmoid(gate[:, cols].astype(jnp.float32))
+            y_buf[:, cols] = (pltpu.bitcast(v_h, jnp.float32) * g).astype(jnp.bfloat16)
+    out_ref[...] = _dot_nt(y_buf[...], w_o[...]).astype(jnp.bfloat16)
+
+
+@functools.partial(jax.jit, static_argnames=("block_tokens",))
+def mla_gated_output(
+    attn: jax.Array,
+    x: jax.Array,
+    w_uv: jax.Array,
+    w_gate: jax.Array,
+    w_o: jax.Array,
+    *,
+    block_tokens: int = 256,
+) -> jax.Array:
+    """This chip's share of a gated MLA layer's output.
+
+    Args:
+        attn: `[T, H, L]` bf16 latent attention output of this chip's heads.
+        x: `[T, D]` bf16 hidden states the gate projects.
+        w_uv: `[H, L, V]` bf16 value up-projection.
+        w_gate: `[H * V, D]` bf16 gate projection (this chip's heads).
+        w_o: `[D, H * V]` bf16 output projection (this chip's heads).
+        block_tokens: tokens per grid step, a multiple of 8.
+
+    Returns:
+        `[T, D]` bf16, before the all-reduce over the heads' chips.
+    """
+    num_tokens, heads, latent = attn.shape
+    hidden = x.shape[1]
+    v_dim = w_uv.shape[2]
+    weights = (w_uv, w_gate, w_o)
+    for a in (attn, x) + weights:
+        assert a.dtype == jnp.bfloat16, f"mla_gated_output takes bf16, got {a.dtype}"
+    assert heads % 2 == 0, f"mla_gated_output reads heads in pairs, got {heads}"
+    assert x.shape == (num_tokens, hidden), x.shape
+    assert w_uv.shape[:2] == (heads, latent), w_uv.shape
+    assert w_gate.shape == (heads * v_dim, hidden), w_gate.shape
+    assert w_o.shape == (hidden, heads * v_dim), w_o.shape
+    assert block_tokens % _SUBLANES == 0, block_tokens
+    if num_tokens % _SUBLANES:
+        # A block's pair rows become `2 * block` bf16 rows: whole sublane tiles
+        # only.
+        raise NotImplementedError(
+            f"mla_gated_output takes a multiple of {_SUBLANES} tokens, got {num_tokens}"
+        )
+    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    weight_bytes = sum(w.size * w.dtype.itemsize for w in weights)
+    if weight_bytes > vmem_capacity // 4:
+        raise NotImplementedError(
+            f"mla_gated_output keeps its weights in VMEM: {weight_bytes / 2**20:.1f} "
+            f"MiB of weights exceed a quarter of the chip's "
+            f"{vmem_capacity / 2**20:.0f} MiB; shard the heads over more chips"
+        )
+    block = min(block_tokens, num_tokens)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _kernel,
+        grid=(pl.cdiv(num_tokens, block),),
+        in_specs=[
+            pl.BlockSpec((block, heads, latent), lambda i: (i, 0, 0)),
+            pl.BlockSpec((block, hidden), lambda i: (i, 0)),
+        ]
+        + [vmem] * len(weights),
+        out_specs=pl.BlockSpec((block, hidden), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),
+        scratch_shapes=[pltpu.VMEM((block, heads * v_dim), jnp.bfloat16)],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            # The weights (up to a quarter of VMEM) and the token blocks; the
+            # rest stays free for XLA to prefetch the next ops' operands.
+            vmem_limit_bytes=vmem_capacity * 3 // 8,
+        ),
+        name="mla_gated_output",
+    )(attn, x, *weights)
