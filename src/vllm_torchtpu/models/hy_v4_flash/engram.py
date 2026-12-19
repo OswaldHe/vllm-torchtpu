@@ -55,6 +55,7 @@ from vllm.distributed import (
 from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 from vllm_torchtpu.worker import cpu_pinning
 
 logger = init_logger(__name__)
@@ -245,19 +246,24 @@ class HostEngramTable:
 
 
 @functools.cache
-def _project_op():
-    """The Engram projection op (`engram_kernel.engram_project`)."""
+def _project_op(head_dim: int):
+    """The Engram projection op (`engram_kernel.engram_project`) for
+    `head_dim`-lane heads."""
 
     def run(
-        rows: jax.Array, lookup_norm: jax.Array, weight: jax.Array, bias: jax.Array
+        rows: jax.Array,
+        lookup_norm: jax.Array,
+        weight: jax.Array,
+        bias: jax.Array,
+        indices: jax.Array,
     ) -> jax.Array:
         return engram_kernel.engram_project(
-            rows, lookup_norm, weight, bias, eps=_FP32_EPS
+            rows, lookup_norm, weight, bias, indices, head_dim=head_dim, eps=_FP32_EPS
         )
 
-    op = pallas.jax_op("pallas::hy4_flash_engram_project", run)
+    op = pallas.jax_op(f"pallas::hy4_flash_engram_project_h{head_dim}", run)
     op.register_fake(
-        lambda rows, lookup_norm, weight, bias: rows.new_empty(
+        lambda rows, lookup_norm, weight, *args: rows.new_empty(
             rows.shape[0], weight.shape[1]
         )
     )
@@ -280,6 +286,7 @@ def _update_op(out_norm_eps: float):
         query_norm: jax.Array,
         hc_scale: jax.Array,
         gamma: jax.Array,
+        indices: jax.Array,
     ) -> jax.Array:
         return engram_kernel.engram_update(
             hidden,
@@ -292,6 +299,7 @@ def _update_op(out_norm_eps: float):
             query_norm,
             hc_scale,
             gamma,
+            indices,
             eps=_FP32_EPS,
             out_norm_eps=out_norm_eps,
         )
@@ -333,12 +341,14 @@ class FlashEngram(nn.Module):
         # which the local heads' width (192 on 8 chips) would not fill.
         self.proj_weight = param(self.local_width, (hc + 1) * hidden)
         self.proj_bias = param(hc + 1, hidden)
-        self.lookup_norm_weight = param(local_heads, head_dim)
+        # Flat, each head's `head_dim` values in turn: the layers' copies
+        # stack into rows of this chip's width, which the kernel reads.
+        self.lookup_norm_weight = param(self.local_width)
         self.key_norm_weight = param(hc, hidden)
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
         self.unified_pre_gamma = param(hidden)
-        self._project_op = _project_op()
+        self._project_op = _project_op(head_dim)
         self._update_op = _update_op(float(config.rms_norm_eps))
 
     def load_weight(self, name: str, value: torch.Tensor) -> bool:
@@ -387,7 +397,10 @@ class FlashEngram(nn.Module):
         if family == "lookup_per_head_norms":
             if not self.table.head_start <= index < self.table.head_end:
                 return False
-            index -= self.table.head_start
+            start = (index - self.table.head_start) * self.head_dim
+            lanes = self.lookup_norm_weight.data[start : start + self.head_dim]
+            lanes.copy_(value.to(torch.bfloat16))
+            return True
         getattr(self, targets[family]).data[index].copy_(value.to(torch.bfloat16))
         return True
 
@@ -403,7 +416,7 @@ class FlashEngram(nn.Module):
     def forward(
         self,
         hidden: torch.Tensor,
-        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        pending: tuple[torch.Tensor, torch.Tensor, nn.Module],
         rows: torch.Tensor,
         live: torch.Tensor,
     ) -> torch.Tensor:
@@ -412,28 +425,27 @@ class FlashEngram(nn.Module):
         Args:
             hidden: `[T, hc * hidden]` iHC residual streams.
             pending: The previous block's output before its RMSNorm, its
-                post gates `[T, hc]` and that RMSNorm's weight.
+                post gates `[T, hc]` and that RMSNorm (its `weight`).
             rows: `[T, local_heads * head_dim]` table rows the runner hook
                 gathered (zero for missing buckets).
             live: `[T, 1]`, 1 for tokens that have buckets, else 0.
         """
-        proj = self._project_op(
-            rows,
-            self.lookup_norm_weight,
-            self.proj_weight,
-            self.proj_bias.flatten(),
+        # The layer's small weights as their banks' stacks and its indices.
+        (lookup_norm, bias), indices = stacked_entries(
+            rows.device, (self, "lookup_norm_weight"), (self, "proj_bias")
         )
+        proj = self._project_op(rows, lookup_norm, self.proj_weight, bias, indices)
         proj = tensor_model_parallel_all_reduce(proj)
         out, post, out_norm = pending
+        stacks, indices = stacked_entries(
+            hidden.device,
+            (out_norm, "weight"),
+            (self, "key_norm_weight"),
+            (self, "query_norm_weight"),
+            (self, "hc_scale_weight"),
+            (self, "unified_pre_gamma"),
+        )
+        out_norm_weight, *stacks = stacks
         return self._update_op(
-            hidden,
-            out,
-            post,
-            out_norm,
-            proj,
-            live,
-            self.key_norm_weight,
-            self.query_norm_weight,
-            self.hc_scale_weight,
-            self.unified_pre_gamma,
+            hidden, out, post, out_norm_weight, proj, live, *stacks, indices
         )

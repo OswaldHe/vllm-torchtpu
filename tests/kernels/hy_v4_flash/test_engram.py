@@ -24,6 +24,10 @@ from vllm_torchtpu.kernels.hy_v4_flash import engram
 HC, DIM, HEADS, HEAD_DIM, TOKENS = 4, 256, 2, 96, 40
 EPS = float(np.finfo(np.float32).eps)
 NORM_EPS = 1e-6
+# Stack sizes and the layer's entries: 18 is in the partial second tile of
+# a bf16 row stack of 21 (16 rows a tile).
+LAYERS, LOOKUP_AT, BIAS_AT = 21, 18, 2
+OUT_AT, KEY_AT, QUERY_AT, SCALE_AT, GAMMA_AT = 18, 1, 0, 2, 3
 
 
 def _interpret():
@@ -38,6 +42,13 @@ def _bf16(x):
 def _rms(x, eps=EPS):
     x = np.asarray(x, np.float64)
     return x / np.sqrt((x**2).mean(-1, keepdims=True) + eps)
+
+
+def _stack(rng, value, layers, at):
+    """`value` as entry `at` of a stack of `layers` random copies."""
+    stack = _bf16(rng.uniform(-2.0, 2.0, (layers, *value.shape)))
+    stack[at] = value
+    return jnp.asarray(stack, jnp.bfloat16)
 
 
 def _reference_project(rows, lookup_norm, weight, bias):
@@ -73,7 +84,12 @@ def test_engram_project_matches_reference():
     bias = _bf16(rng.standard_normal((HC + 1) * DIM) * 0.1)
 
     got = engram.engram_project(
-        *(jnp.asarray(a, jnp.bfloat16) for a in (rows, lookup_norm, weight, bias)),
+        jnp.asarray(rows, jnp.bfloat16),
+        _stack(rng, lookup_norm.reshape(-1), LAYERS, LOOKUP_AT),
+        jnp.asarray(weight, jnp.bfloat16),
+        _stack(rng, bias.reshape(HC + 1, DIM), 3, BIAS_AT),
+        jnp.asarray([LOOKUP_AT, BIAS_AT], jnp.int32),
+        head_dim=HEAD_DIM,
         eps=EPS,
         block_tokens=16,
         interpret=_interpret(),
@@ -105,10 +121,14 @@ def test_engram_update_matches_reference(live_all):
         jnp.asarray(hidden, bf16),
         jnp.asarray(out, bf16),
         jnp.asarray(post),
-        jnp.asarray(out_norm, bf16),
+        _stack(rng, out_norm, LAYERS, OUT_AT),
         jnp.asarray(proj, bf16),
         jnp.asarray(live, bf16),
-        *(jnp.asarray(a, bf16) for a in (key_w, query_w, scale_w, gamma)),
+        _stack(rng, key_w, 3, KEY_AT),
+        _stack(rng, query_w, 3, QUERY_AT),
+        _stack(rng, scale_w, 3, SCALE_AT),
+        _stack(rng, gamma, 5, GAMMA_AT),
+        jnp.asarray([OUT_AT, KEY_AT, QUERY_AT, SCALE_AT, GAMMA_AT], jnp.int32),
         eps=EPS,
         out_norm_eps=NORM_EPS,
         block_tokens=16,

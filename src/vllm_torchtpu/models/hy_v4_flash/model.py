@@ -859,7 +859,7 @@ class FlashDecoderLayer(nn.Module):
             start, end = self.engram_columns
             hidden = self.engram_layer(
                 hidden,
-                (out, post, out_norm.weight),
+                (out, post, out_norm),
                 engram_inputs[:, start:end],
                 engram_inputs[:, -1:],
             )

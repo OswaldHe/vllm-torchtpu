@@ -34,7 +34,8 @@ stream `i` from the all-reduced projection (key `i`, value `hc`):
     h_i   = bf16(h_i + bf16((gate_i + hc_scale[i]) * gamma * rms(value)) * live)
 
 RMS norms are in f32 with the model's epsilon; the bf16 roundings are the
-PyTorch path's.
+PyTorch path's. The small weights come as stacks of every Engram layer's
+copies, with the layer's indices (`kernels/layer_stacks.py`).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
 
 _NN = (((1,), (0,)), ((), ()))  # x [m, k] . w [k, n]
 _BLOCK_TOKENS = 64
@@ -61,7 +63,15 @@ def _bf16(x):
     return x.astype(jnp.bfloat16).astype(jnp.float32)
 
 
-def _project_kernel(rows_ref, norm_ref, w_ref, bias_ref, out_ref, *, eps, head_dim):
+def _entry_spec(stack: jax.Array, slot: int) -> pl.BlockSpec:
+    """The layer's `[a, b]` entry of an `[L, a, b]` stack, at index
+    `idx[slot]` of the scalar-prefetch indices."""
+    return pl.BlockSpec((None, *stack.shape[1:]), lambda i, idx: (idx[slot], 0, 0))
+
+
+def _project_kernel(
+    idx_ref, rows_ref, norm_ref, w_ref, bias_ref, out_ref, *, eps, head_dim
+):
     rows = rows_ref[...].astype(jnp.float32)  # [bt, heads * head_dim]
     width = rows.shape[1]
     # Each head's RMS over its own lanes, with full-width masks (a head is not
@@ -73,20 +83,29 @@ def _project_kernel(rows_ref, norm_ref, w_ref, bias_ref, out_ref, *, eps, head_d
         lanes = head == h
         mean = jnp.sum(jnp.where(lanes, squares, 0.0), axis=1, keepdims=True)
         inv_rms = jnp.where(lanes, lax.rsqrt(mean / head_dim + eps), inv_rms)
-    normed = rows * inv_rms * norm_ref[...].astype(jnp.float32)
+    normed = rows * inv_rms * pick_row(norm_ref[...], idx_ref[0])
     proj = lax.dot_general(
         normed.astype(jnp.bfloat16), w_ref[...], _NN, preferred_element_type=jnp.float32
     )
-    out_ref[...] = (proj + bias_ref[...].astype(jnp.float32)).astype(out_ref.dtype)
+    # The bias entry is `[hc + 1, d]`: row i adds to output columns i * d...
+    dim = bias_ref.shape[1]
+    for i in range(bias_ref.shape[0]):
+        bias = bias_ref[i : i + 1, :].astype(jnp.float32)
+        cols = slice(i * dim, (i + 1) * dim)
+        out_ref[:, cols] = (proj[:, cols] + bias).astype(out_ref.dtype)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_tokens", "interpret"))
+@functools.partial(
+    jax.jit, static_argnames=("head_dim", "eps", "block_tokens", "interpret")
+)
 def engram_project(
     rows: jax.Array,
     lookup_norm: jax.Array,
     weight: jax.Array,
     bias: jax.Array,
+    indices: jax.Array,
     *,
+    head_dim: int,
     eps: float,
     block_tokens: int = _BLOCK_TOKENS,
     interpret: bool = False,
@@ -95,9 +114,13 @@ def engram_project(
 
     Args:
         rows: `[T, heads * head_dim]` bf16 gathered table rows.
-        lookup_norm: `[heads, head_dim]` per-head RMSNorm weights.
+        lookup_norm: `[L, heads * head_dim]` stack of the layers' per-head
+            RMSNorm weights, each head's `head_dim` values in turn.
         weight: `[heads * head_dim, (hc + 1) * d]` bf16 projection (`[in, out]`).
-        bias: `[(hc + 1) * d]` bf16 (zero on all but one chip).
+        bias: `[L, hc + 1, d]` bf16 stack of the layers' biases (zero on all
+            but one chip).
+        indices: `[2]` int32: this layer's entry in `lookup_norm` and `bias`.
+        head_dim: Lanes per head.
         interpret: Run the Pallas interpreter (CPU tests).
 
     Returns:
@@ -105,17 +128,26 @@ def engram_project(
     """
     num_tokens, width = rows.shape
     out_width = weight.shape[1]
-    heads, head_dim = lookup_norm.shape
-    assert heads * head_dim == width, (lookup_norm.shape, width)
+    assert lookup_norm.shape[1] == width and width % head_dim == 0, lookup_norm.shape
     assert weight.shape == (width, out_width), weight.shape
-    assert bias.shape == (out_width,), bias.shape
+    assert bias.shape[1] * bias.shape[2] == out_width, bias.shape
+    assert bias.shape[2] % 128 == 0, f"bias rows must fill whole vregs: {bias.shape}"
+    assert indices.shape == (2,) and indices.dtype == jnp.int32, indices
     block = min(block_tokens, num_tokens)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(_project_kernel, eps=eps, head_dim=head_dim),
-        grid=(pl.cdiv(num_tokens, block),),
-        in_specs=[pl.BlockSpec((block, width), lambda i: (i, 0)), vmem, vmem, vmem],
-        out_specs=pl.BlockSpec((block, out_width), lambda i: (i, 0)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(pl.cdiv(num_tokens, block),),
+            in_specs=[
+                pl.BlockSpec((block, width), lambda i, idx: (i, 0)),
+                row_spec(lookup_norm, lambda i, idx: idx[0]),
+                vmem,
+                _entry_spec(bias, 1),
+            ],
+            out_specs=pl.BlockSpec((block, out_width), lambda i, idx: (i, 0)),
+        ),
         out_shape=jax.ShapeDtypeStruct((num_tokens, out_width), rows.dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -123,11 +155,12 @@ def engram_project(
         ),
         interpret=interpret,
         name="hy4_flash_engram_project",
-    )(rows, lookup_norm.reshape(1, width), weight, bias.reshape(1, out_width))
+    )(indices, rows, lookup_norm, weight, bias)
 
 
 def _update_kernel(*refs, hc, eps, add, out_norm, out_norm_eps):
     refs = list(refs)
+    idx_ref = refs.pop(0)
     h_ref = refs.pop(0)
     out_ref = post_ref = out_w_ref = None
     if add:
@@ -140,10 +173,11 @@ def _update_kernel(*refs, hc, eps, add, out_norm, out_norm_eps):
     if out_ref is not None and post_ref is not None:
         out = out_ref[...].astype(jnp.float32)
         if out_w_ref is not None:
-            out = _bf16(_rms(out, out_norm_eps) * out_w_ref[...].astype(jnp.float32))
+            out_w = pick_row(out_w_ref[...], idx_ref[0])
+            out = _bf16(_rms(out, out_norm_eps) * out_w)
         post = post_ref[...]
     value = proj_ref[:, hc * dim : (hc + 1) * dim].astype(jnp.float32)
-    signal = gamma_ref[...].astype(jnp.float32) * _rms(value, eps)
+    signal = pick_row(gamma_ref[...], idx_ref[4]) * _rms(value, eps)
     live = live_ref[...].astype(jnp.float32)
     for i in range(hc):
         cols = pl.ds(i * dim, dim)
@@ -177,6 +211,7 @@ def engram_update(
     query_norm: jax.Array,
     hc_scale: jax.Array,
     gamma: jax.Array,
+    indices: jax.Array,
     *,
     eps: float,
     out_norm_eps: float = 0.0,
@@ -189,11 +224,15 @@ def engram_update(
         hidden: `[T, hc * d]` bf16 residual streams.
         out: `[T, d]` previous block output to add first, or None.
         post: `[T, hc]` f32 post gates for `out`.
-        out_norm: `[d]` RMSNorm weight for `out`, or None to add it as is.
+        out_norm: `[L', d]` stack of RMSNorm weights for `out`, or None to
+            add it as is.
         proj: `[T, (hc + 1) * d]` bf16 all-reduced keys and value.
         live: `[T, 1]`, 1 for tokens with Engram buckets, else 0.
-        key_norm, query_norm, hc_scale: `[hc, d]` bf16.
-        gamma: `[d]` bf16.
+        key_norm, query_norm, hc_scale: `[L, hc, d]` bf16 stacks of the
+            layers' weights.
+        gamma: `[L, d]` bf16 stack of the layers' weights.
+        indices: `[5]` int32: this layer's entry in `out_norm` (unused
+            without it), `key_norm`, `query_norm`, `hc_scale` and `gamma`.
         eps: The Engram norms' epsilon.
         out_norm_eps: `out_norm`'s epsilon.
         interpret: Run the Pallas interpreter (CPU tests).
@@ -202,32 +241,35 @@ def engram_update(
         `[T, hc * d]` bf16 streams.
     """
     num_tokens, width = hidden.shape
-    hc, dim = key_norm.shape
+    _, hc, dim = key_norm.shape
     assert width == hc * dim and proj.shape == (num_tokens, (hc + 1) * dim)
+    assert query_norm.shape[1:] == hc_scale.shape[1:] == (hc, dim)
+    assert gamma.shape[1] == dim, gamma.shape
+    assert indices.shape == (5,) and indices.dtype == jnp.int32, indices
     add = out is not None
     block = min(block_tokens, num_tokens)
 
     def rows(cols):
-        return pl.BlockSpec((block, cols), lambda i: (i, 0))
+        return pl.BlockSpec((block, cols), lambda i, idx: (i, 0))
 
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     args, specs = [hidden], [rows(width)]
     if add:
         assert post is not None
         args += [out, post]
         specs += [rows(dim), rows(hc)]
         if out_norm is not None:
-            args.append(out_norm.reshape(1, dim))
-            specs.append(vmem)
-    args += [
-        proj,
-        live.reshape(num_tokens, 1),
-        key_norm,
-        query_norm,
-        hc_scale,
-        gamma.reshape(1, dim),
+            assert out_norm.shape[1] == dim, out_norm.shape
+            args.append(out_norm)
+            specs.append(row_spec(out_norm, lambda i, idx: idx[0]))
+    args += [proj, live.reshape(num_tokens, 1), key_norm, query_norm, hc_scale, gamma]
+    specs += [
+        rows((hc + 1) * dim),
+        rows(1),
+        _entry_spec(key_norm, 1),
+        _entry_spec(query_norm, 2),
+        _entry_spec(hc_scale, 3),
+        row_spec(gamma, lambda i, idx: idx[4]),
     ]
-    specs += [rows((hc + 1) * dim), rows(1)] + [vmem] * 4
     return pl.pallas_call(
         functools.partial(
             _update_kernel,
@@ -237,9 +279,12 @@ def engram_update(
             out_norm=out_norm is not None,
             out_norm_eps=out_norm_eps,
         ),
-        grid=(pl.cdiv(num_tokens, block),),
-        in_specs=specs,
-        out_specs=rows(width),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(pl.cdiv(num_tokens, block),),
+            in_specs=specs,
+            out_specs=rows(width),
+        ),
         out_shape=jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -247,4 +292,4 @@ def engram_update(
         ),
         interpret=interpret,
         name="hy4_flash_engram_update",
-    )(*args)
+    )(indices, *args)

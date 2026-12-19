@@ -155,6 +155,93 @@ def test_projections_load_as_in_out_columns(monkeypatch):
     assert torch.equal(layer.proj_weight.data, want)
 
 
+def test_lookup_norms_load_into_their_heads_lanes(monkeypatch):
+    """This rank's heads' lookup norms fill their `head_dim` lanes of the
+    flat weight in turn; other heads' are not kept."""
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
+    config = SimpleNamespace(
+        hidden_size=8,
+        hc_mult=2,
+        engram_n_embed_per_ngram=6,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
+    )
+    layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram")
+    norms = torch.randn(4, 3, generator=torch.Generator().manual_seed(0)).bfloat16()
+    kept = [
+        layer.load_weight(f"lookup_per_head_norms.{h}.weight", norms[h])
+        for h in range(4)
+    ]
+    assert kept == [False, False, True, True]
+    assert torch.equal(layer.lookup_norm_weight.data, norms[2:].flatten())
+
+
+def test_engram_ops_take_the_banked_stacks_and_the_layers_indices(monkeypatch):
+    from vllm_torchtpu.models.hy_v4_flash import engram
+    from vllm_torchtpu.models.hy_v4_flash.param_bank import bank_small_tensors
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(engram, "tensor_model_parallel_all_reduce", lambda x: x)
+    config = SimpleNamespace(
+        hidden_size=128,
+        hc_mult=2,
+        engram_n_embed_per_ngram=192,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
+    )
+
+    class Layer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.engram = engram.FlashEngram(config, [5, 9], "engram")
+            self.norm = torch.nn.RMSNorm(128, dtype=torch.bfloat16)
+
+    root = torch.nn.Module()
+    root.layers = torch.nn.ModuleList(Layer() for _ in range(3))
+    generator = torch.Generator().manual_seed(0)
+    for param in root.parameters():
+        param.data.normal_(generator=generator)
+    layer = root.layers[2].engram
+    names = (
+        "lookup_norm_weight",
+        "proj_bias",
+        "key_norm_weight",
+        "query_norm_weight",
+        "hc_scale_weight",
+        "unified_pre_gamma",
+    )
+    want = [getattr(layer, name).clone() for name in names]
+    out_norm_weight = root.layers[1].norm.weight.clone()
+    bank_small_tensors(root)
+
+    calls = []
+    layer._project_op = lambda *args: calls.append(args) or "proj"
+    layer._update_op = lambda *args: calls.append(args)
+    hidden = torch.zeros(4, 2 * 128, dtype=torch.bfloat16)
+    out = torch.zeros(4, 128, dtype=torch.bfloat16)
+    pending = (out, torch.zeros(4, 2), root.layers[1].norm)
+    layer(hidden, pending, torch.zeros(4, 192, dtype=torch.bfloat16), out[:, :1])
+
+    (_, lookup, weight, bias, project_at), update = calls
+    out_stack, proj, _, *stacks, update_at = update[3:]
+    assert weight is layer.proj_weight and proj == "proj"
+    # Whole stacks of the three layers' copies (the lookup norms as rows of
+    # this chip's heads' lanes).
+    stacks = [lookup, bias, *stacks]
+    shapes = [(3, 192), (3, 3, 128), (3, 2, 128), (3, 2, 128), (3, 2, 128), (3, 128)]
+    assert [tuple(s.shape) for s in stacks] == shapes
+    indices = torch.cat([project_at, update_at[1:]])
+    assert project_at.dtype == update_at.dtype == torch.int32
+    for stack, index, value in zip(stacks, indices, want):
+        assert torch.equal(stack[index], value)
+    assert out_stack.shape == (3, 128)
+    assert torch.equal(out_stack[update_at[0]], out_norm_weight)
+
+
 @pytest.mark.skipif(
     platform.system() != "Linux" or platform.machine() not in _SYS_GET_MEMPOLICY,
     reason="NUMA memory policies are Linux syscalls",
@@ -254,7 +341,7 @@ def test_gated_update_matches_reference():
         pending = (
             torch.zeros(16, 256, dtype=torch.bfloat16),
             torch.zeros(16, 4),
-            torch.ones(256, dtype=torch.bfloat16),
+            torch.nn.RMSNorm(256, dtype=torch.bfloat16),
         )
         params = {name: p.data.clone() for name, p in layer.named_parameters()}
         layer.to("tpu")
@@ -270,7 +357,8 @@ def test_gated_update_matches_reference():
     eps = torch.finfo(torch.float32).eps
     x = rows.view(16, -1, layer.head_dim).float()
     x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-    x = (x * params["lookup_norm_weight"].float()).bfloat16().view(16, -1)
+    lookup_norm = params["lookup_norm_weight"].view(-1, layer.head_dim)
+    x = (x * lookup_norm.float()).bfloat16().view(16, -1)
     proj = torch.nn.functional.linear(
         x, params["proj_weight"].T, params["proj_bias"].flatten()
     ).view(16, 5, 256)
