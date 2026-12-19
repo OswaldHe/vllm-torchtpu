@@ -65,15 +65,26 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels import dense_matmul as dense_matmul_kernel
+from vllm_torchtpu.kernels import moe_dense_expert_w8 as dense_moe_kernel
 from vllm_torchtpu.kernels import sigmoid_topk_router as router_kernel
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
 from vllm_torchtpu.kernels import vocab_embedding as vocab_embedding_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
+from vllm_torchtpu.kernels.megablox.gmm_v2 import clamped_silu_activation
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import DP_VOCAB_ATTR
+from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    VllmFp8MoEMethodTPU,
+    moe_owns_collectives,
+)
+from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
 from vllm_torchtpu.models.hy_v4_flash.attention import (
@@ -526,6 +537,143 @@ def use_routing_kernel(experts: nn.Module) -> bool:
     return True
 
 
+# Up to this many tokens the dense-expert kernel is faster than the grouped
+# matmuls at Hy4-Flash's shapes on a v6e (they cross between 256 and 384).
+DENSE_MOE_MAX_TOKENS = 256
+
+
+@functools.cache
+def _dense_moe_op(swiglu_limit: float | None):
+    """The dense-expert MoE op (`kernels/moe_dense_expert_w8.py`)."""
+    key = "pallas::dense_expert_moe_w8"
+    if swiglu_limit is not None:
+        key += f"_l{swiglu_limit:g}".replace(".", "p").replace("-", "m")
+
+    def run(
+        x: jax.Array,
+        ids: jax.Array,
+        weights: jax.Array,
+        live: jax.Array,
+        start: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        s1: jax.Array,
+        s2: jax.Array,
+    ) -> jax.Array:
+        return dense_moe_kernel.dense_expert_moe_w8(
+            x,
+            ids,
+            weights,
+            live,
+            start.reshape(1),
+            w1,
+            w2,
+            s1,
+            s2,
+            swiglu_limit=swiglu_limit,
+        )
+
+    op = pallas.jax_op(key, run)
+    op.register_fake(
+        lambda x, ids, weights, live, start, w1, w2, s1, s2: (torch.empty_like(x))
+    )
+    return op
+
+
+class DenseDecodeMoE:
+    """The routed experts' `apply_monolithic`: a decode-sized step routes
+    with the layer's routing (the sigmoid routing kernel) and runs the
+    dense-expert MoE kernel; any other step, or a layer that another TPU MoE
+    path armed, runs the TPU FP8 method's."""
+
+    def __init__(self, method: VllmFp8MoEMethodTPU, swiglu_limit: float | None):
+        self._method = method
+        self._inner = method.apply_monolithic
+        self._activation = (
+            "silu" if swiglu_limit is None else clamped_silu_activation(swiglu_limit)
+        )
+        self._op = _dense_moe_op(swiglu_limit)
+
+    def _takes(self, layer: nn.Module, x: torch.Tensor) -> bool:
+        method = self._method
+        rows = x.shape[0]
+        # A branch on the token count: each side gets its own trace
+        # (`compilation/shape_variants.py`).
+        if not (
+            x.dim() == 2
+            and rows <= DENSE_MOE_MAX_TOKENS
+            and rows % 8 == 0
+            and shape_variants.can_branch_on_token_count()
+        ):
+            return False
+        if (
+            method._use_adaptive_fused_moe
+            or fused_moe_ep_supported(method)
+            or routing_moe_supported(method)
+            or moe_tp_decode_supported(method)
+            or moe_owns_collectives()
+            or layer.moe_config.is_sequence_parallel
+        ):
+            return False
+        return (
+            getattr(layer, "_experts_start", None) is not None
+            and method._tpu_activation_str == self._activation
+            and layer.w13_weight.dtype == torch.float8_e4m3fn
+            and layer.w13_weight_scale_inv.dim() == 4
+        )
+
+    def __call__(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        **extra: Any,
+    ) -> torch.Tensor:
+        if extra or input_ids is not None or not self._takes(layer, x):
+            return self._inner(
+                layer=layer,
+                x=x,
+                router_logits=router_logits,
+                input_ids=input_ids,
+                **extra,
+            )
+        weights, ids = moe_routing.route(
+            layer, x, router_logits, topk_weights_float32=True
+        )
+        padding = token_padding.get_padding_mask_for_tokens(x.shape[0])
+        if padding is None:
+            live = torch.ones(x.shape[0], dtype=torch.int32, device=x.device)
+        else:
+            live = torch.logical_not(padding).to(torch.int32)
+        return self._op(
+            x,
+            ids,
+            weights,
+            live,
+            layer._experts_start,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+        )
+
+
+def use_dense_decode_moe(experts: nn.Module, swiglu_limit: float | None) -> bool:
+    """Gives FP8 routed experts on the TPU FP8 MoE method the dense-expert
+    kernel for decode-sized steps. Returns whether it does."""
+    method = experts.quant_method
+    if not isinstance(method, VllmFp8MoEMethodTPU):
+        return False
+    # pyrefly: ignore[bad-assignment]
+    method.apply_monolithic = DenseDecodeMoE(method, swiglu_limit)
+    logger.info_once(
+        "Hy4-Flash: MoE steps of up to %d tokens run the dense-expert kernel",
+        DENSE_MOE_MAX_TOKENS,
+    )
+    return True
+
+
 class FlashMoE(nn.Module):
     """Latent routed experts plus a shared expert, then the sandwich norm."""
 
@@ -569,6 +717,10 @@ class FlashMoE(nn.Module):
         use_dense_matmul(self.moe.routed_expert_down_proj, torch.bfloat16)
         use_dense_matmul(self.moe.routed_expert_up_proj, torch.bfloat16)
         use_routing_kernel(self.moe.experts.routed_experts)
+        use_dense_decode_moe(
+            self.moe.experts.routed_experts,
+            float(swiglu_limit) if swiglu_limit else None,
+        )
         self.combine_output_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     @property
