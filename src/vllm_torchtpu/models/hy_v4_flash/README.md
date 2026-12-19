@@ -64,7 +64,7 @@ On a TPU v6e-8:
 
 ```bash
 TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore \
-USE_MOE_SPARSE_CORE=0 TPU_MOE_SKIP_PADDED_TOKENS=1 \
+USE_MOE_SPARSE_CORE=0 TPU_MOE_SKIP_PADDED_TOKENS=1 ONEHOT_MOE_PERMUTE_THRESHOLD=1024 \
 vllm serve tencent/Hy4-flash-FP8 \
   --tensor-parallel-size 8 --enable-expert-parallel --enable-ep-weight-filter \
   --kv-cache-dtype fp8 --no-enable-prefix-caching \
@@ -72,10 +72,15 @@ vllm serve tencent/Hy4-flash-FP8 \
 ```
 
 The two layout variables are required: the Hy4-Flash kernels read and write
-the sparse-MLA caches in the TensorCore layout only. The other two are faster:
+the sparse-MLA caches in the TensorCore layout only. The others are faster:
 `TPU_MOE_SKIP_PADDED_TOKENS=1` drops the routes of a step's padding rows from
-the routed experts, and `USE_MOE_SPARSE_CORE=0` moves the routed rows of EP
-steps with the TensorCore kernels instead of SparseCore gathers.
+the routed experts, `USE_MOE_SPARSE_CORE=0` moves the routed rows of EP steps
+with the TensorCore kernels instead of SparseCore gathers, and
+`ONEHOT_MOE_PERMUTE_THRESHOLD=1024` (`--max-num-seqs` x top-16) keeps every
+decode step on the one-hot route move. Without the threshold the auto value
+(255 routes on v6e) moves decode steps of 16 tokens or more with gathers, and
+the median TPOT rises from 8.9 to 9.2 ms at 1k / 1k, concurrency 1, and from
+11.9 to 12.3 ms at concurrency 8.
 
 `examples/hy4_flash_chat.py` is an interactive chat client for the server
 (`/think` toggles `reasoning_effort` between `no_think` and `high`).
