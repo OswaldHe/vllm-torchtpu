@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""HF configs and the vLLM config hook for Tencent Hy4-Flash (text only).
+"""HF configs for Tencent Hy4-Flash (text only).
 
 The checkpoint's `config.json` is multimodal (`model_type: hy_v4_flash`, a
 `text_config` and a `vision_config`); the pinned vLLM has no class for it.
@@ -21,18 +21,9 @@ vision tower, which this TPU port does not serve.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from transformers import PretrainedConfig
-from vllm.model_executor.models.config import VerifyAndUpdateConfig
-
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.worker import cpu_pinning
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-
-logger = init_logger(__name__)
+from transformers import AutoConfig, PretrainedConfig
 
 SPARSE_ATTENTION = "deepseek_sparse_attention"
 SLIDING_ATTENTION = "sliding_attention"
@@ -52,16 +43,17 @@ class HYV4FlashTextConfig(PretrainedConfig):
 
     model_type = "hy_v4"
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, swiglu_limit: float | None = None, **kwargs: Any) -> None:
+        self.swiglu_limit = swiglu_limit
         rope = kwargs.pop("rope_parameters", None) or {}
         kwargs.pop("quantization_config", None)
         # The checkpoint's text_config says `hy_v4_flash`; keep the class's.
         kwargs.pop("model_type", None)
-        super().__init__(**kwargs)
         layer_types = [
             SPARSE_ATTENTION if kind in _SPARSE_ALIASES else kind
-            for kind in (getattr(self, "layer_types", None) or [])
+            for kind in kwargs.pop("layer_types", None) or []
         ]
+        super().__init__(**kwargs)
         self.layer_types = layer_types
         nested = {k: v for k, v in rope.items() if isinstance(v, dict)}
         if not nested:
@@ -102,7 +94,7 @@ class HYV4FlashConfig(PretrainedConfig):
         super().__init__(**kwargs)
         if quantization is not None:
             self.quantization_config = quantization
-        if not getattr(self, "architectures", None):
+        if not self.architectures:
             self.architectures = ["HYV4FlashForCausalLM"]
 
     def get_text_config(self, *args: Any, **kwargs: Any) -> PretrainedConfig:
@@ -128,98 +120,7 @@ class HYV4FlashConfig(PretrainedConfig):
 
 
 def register_hy_v4_flash_config() -> None:
-    """Make vLLM read `model_type: hy_v4_flash` with `HYV4FlashConfig`."""
-    from vllm.transformers_utils.config import _CONFIG_REGISTRY
-
-    existing = _CONFIG_REGISTRY.get(HYV4FlashConfig.model_type)
-    if existing is not None and existing is not HYV4FlashConfig:
-        logger.warning(
-            "Replacing the config class for model_type %r (%r) with the TPU "
-            "Hy4-Flash config",
-            HYV4FlashConfig.model_type,
-            existing,
-        )
-    _CONFIG_REGISTRY[HYV4FlashConfig.model_type] = HYV4FlashConfig
-
-
-class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
-    """Rejects or adjusts the engine options the TPU Hy4-Flash port needs.
-
-    - The compressed indexer and Engram keep no per-block state that prefix
-      caching could share, so prefix caching is turned off.
-    - Only tensor parallelism (with or without expert parallelism) on one
-      host is supported.
-    - The Hy4-Flash kernels need the TensorCore sparse-MLA cache layout.
-    """
-
-    @staticmethod
-    def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        cache = vllm_config.cache_config
-        if cache.enable_prefix_caching:
-            logger.warning("Hy4-Flash: turning prefix caching off.")
-            cache.enable_prefix_caching = False
-        parallel = vllm_config.parallel_config
-        if parallel.pipeline_parallel_size != 1:
-            raise ValueError("Hy4-Flash on TPU does not support pipeline parallelism")
-        if parallel.data_parallel_size != 1:
-            raise ValueError("Hy4-Flash on TPU does not support data parallelism")
-        if parallel.prefill_context_parallel_size != 1:
-            raise ValueError(
-                "Hy4-Flash on TPU requires prefill_context_parallel_size=1"
-            )
-        if parallel.decode_context_parallel_size != 1:
-            raise ValueError("Hy4-Flash on TPU requires decode_context_parallel_size=1")
-        if vllm_config.speculative_config is not None:
-            raise ValueError("Hy4-Flash on TPU does not support speculative decoding")
-        text = vllm_config.model_config.hf_text_config
-        tp = parallel.tensor_parallel_size
-        for name in ("num_attention_heads", "swa_num_attention_heads"):
-            if getattr(text, name) % tp:
-                raise ValueError(f"{name} must be divisible by tensor_parallel_size")
-        heads = (text.engram_max_ngram_size - 1) * text.engram_n_head_per_ngram
-        if text.engram_layer_ids and tp > heads:
-            raise ValueError("Engram needs at least one hash head per TP rank")
-        _check_cache_layout()
-        _warn_on_slower_moe_settings()
-        # Each worker's threads run on its chip's NUMA node after warmup, next
-        # to its Engram tables (`engram.node_local_buffer`). A default only:
-        # `tpu_cpu_pinning: false` still turns it off.
-        vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
-
-
-def _check_cache_layout() -> None:
-    """The Hy4-Flash kernels (`kernels/hy_v4_flash`) read and write the
-    sparse-MLA caches in the TensorCore layout only."""
-    from vllm_torchtpu import envs
-
-    layouts = (envs.TPU_SPARSE_MLA_NOPE_LAYOUT, envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
-    if layouts != ("tensorcore", "tensorcore"):
-        raise ValueError(
-            "Hy4-Flash on TPU needs the TensorCore sparse-MLA cache layout: set "
-            "TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore and "
-            f"TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore (got {layouts})."
-        )
-
-
-def _warn_on_slower_moe_settings() -> None:
-    """Name the MoE settings that the routed experts are faster with.
-
-    Without them the experts still compute the same result: the padding rows
-    of a decode step route to real experts, whose FP8 weights the grouped
-    matmul then reads, and EP moves the routed rows with SparseCore gathers.
-    """
-    from vllm_torchtpu import envs
-
-    missing = []
-    if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        missing.append("TPU_MOE_SKIP_PADDED_TOKENS=1 (skips the padding rows' routes)")
-    if envs.USE_MOE_SPARSE_CORE:
-        missing.append(
-            "USE_MOE_SPARSE_CORE=0 (moves the routed rows on the TensorCore, "
-            "faster on v6e)"
-        )
-    if missing:
-        logger.warning_once(
-            "Hy4-Flash: the routed experts run slower without %s.",
-            " and ".join(missing),
-        )
+    """Make transformers, and so vLLM, read `model_type: hy_v4_flash` with
+    `HYV4FlashConfig`. Applied at plugin load (`patch_registry`), before any
+    model config is parsed."""
+    AutoConfig.register(HYV4FlashConfig.model_type, HYV4FlashConfig, exist_ok=True)

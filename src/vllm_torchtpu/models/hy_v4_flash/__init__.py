@@ -14,7 +14,9 @@
 """Tencent Hy4-Flash (text) on TPU.
 
 Kept import-free: ``register()`` runs at plugin load in every process, and the
-registry imports ``model`` lazily by its module path.
+registry imports ``model`` lazily by its module path. The HF config class,
+which needs transformers, is registered by a `plugin_load` patch
+(`config.register_hy_v4_flash_config`).
 """
 
 _ARCHITECTURES = ("HYV4FlashForConditionalGeneration", "HYV4FlashForCausalLM")
@@ -24,13 +26,9 @@ def register() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    from vllm_torchtpu.models.hy_v4_flash.config import (
-        TPUHYV4FlashConfig,
-        register_hy_v4_flash_config,
-    )
+    from vllm_torchtpu.models.hy_v4_flash.entry import TPUHYV4FlashConfig
     from vllm_torchtpu.runner.model_adapters import register_model_adapter
 
-    register_hy_v4_flash_config()
     for architecture in _ARCHITECTURES:
         ModelRegistry.register_model(
             architecture,

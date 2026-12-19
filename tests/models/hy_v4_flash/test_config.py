@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash config hook: the settings it checks and the ones it names."""
+"""Hy4-Flash configs: the HF config registration and the vLLM config hook."""
 
 import pytest
+from transformers import AutoConfig
 
-from vllm_torchtpu.models.hy_v4_flash import config
+from vllm_torchtpu.models.hy_v4_flash import config, entry
 
 
 @pytest.mark.parametrize(
@@ -32,13 +33,13 @@ def test_rejects_a_cache_layout_the_kernels_cannot_read(monkeypatch, nope, rope)
         else:
             monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match="TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore"):
-        config._check_cache_layout()
+        entry._check_cache_layout()
 
 
 def test_accepts_the_tensorcore_cache_layout(monkeypatch):
     monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
     monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
-    config._check_cache_layout()
+    entry._check_cache_layout()
 
 
 @pytest.mark.parametrize(
@@ -61,9 +62,28 @@ def test_names_the_missing_moe_settings(monkeypatch, skip, sparse_core, named):
             monkeypatch.setenv(name, value)
     warnings = []
     monkeypatch.setattr(
-        config.logger, "warning_once", lambda msg, *a: warnings.append(msg % a)
+        entry.logger, "warning_once", lambda msg, *a: warnings.append(msg % a)
     )
-    config._warn_on_slower_moe_settings()
+    entry._warn_on_slower_moe_settings()
     assert len(warnings) == (1 if named else 0)
     for setting in named:
         assert setting in warnings[0]
+
+
+def test_transformers_reads_the_checkpoint_model_type_with_the_tpu_config():
+    config.register_hy_v4_flash_config()
+    made = AutoConfig.for_model(
+        "hy_v4_flash",
+        text_config={"layer_types": ["sparse", "sliding_attention"]},
+    )
+    assert isinstance(made, config.HYV4FlashConfig)
+    assert made.get_text_config().layer_types == [
+        config.SPARSE_ATTENTION,
+        config.SLIDING_ATTENTION,
+    ]
+
+
+@pytest.mark.parametrize("limit", [None, 10.0])
+def test_text_config_keeps_the_swiglu_limit(limit):
+    text = {} if limit is None else {"swiglu_limit": limit}
+    assert config.HYV4FlashConfig(text_config=text).text_config.swiglu_limit == limit

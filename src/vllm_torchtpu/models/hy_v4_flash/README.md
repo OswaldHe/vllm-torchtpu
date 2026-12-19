@@ -11,12 +11,15 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
 
 ## Directory Layout
 
-- `config.py`: `HYV4FlashConfig` (the checkpoint's top-level config; vLLM
-  0.34 has no `hy_v4_flash` config) and `TPUHYV4FlashConfig`, which turns off
-  prefix caching, rejects unsupported parallelism, pins each worker's threads
-  to its chip's NUMA node (`tpu_cpu_pinning`), requires the TensorCore
-  sparse-MLA cache layout the kernels below read, and warns when the routed
-  experts run without the faster MoE settings of the serving command.
+- `config.py`: `HYV4FlashConfig`, the checkpoint's top-level config (vLLM
+  0.34 has no `hy_v4_flash` config), registered with transformers by a
+  `plugin_load` patch.
+- `entry.py`: `TPUHYV4FlashConfig`, the import-clean config hook, which turns
+  off prefix caching, rejects unsupported parallelism, pins each worker's
+  threads to its chip's NUMA node (`tpu_cpu_pinning`), requires the
+  TensorCore sparse-MLA cache layout the kernels below read, and warns when
+  the routed experts run without the faster MoE settings of the serving
+  command.
 - `attention.py`: gated MLA with learnable sinks on every layer.
   Sliding-window layers attend to their last 512 positions, DSA layers to the
   positions IndexPool selects (top-511 groups of 4 plus the unfinished tail).
