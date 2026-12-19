@@ -60,11 +60,7 @@ def can_use_blockwise_onehot_permute(
     (route_capacity,) = token_indices_sorted.shape
     if route_capacity % _ROUTE_BLOCK_SIZE:
         return False
-    try:
-        tpu_info = pltpu.get_tpu_info()
-    except ValueError:
-        # Not a TPU host (get_tpu_info raises for other device kinds).
-        return False
+    tpu_info = pltpu.get_tpu_info()
     if hidden_size % tpu_info.mxu_column_size:
         return False
     if num_tokens % tpu_info.get_sublane_tiling(hidden_states.dtype):

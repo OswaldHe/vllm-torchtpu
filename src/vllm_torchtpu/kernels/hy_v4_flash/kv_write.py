@@ -32,6 +32,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+
 FP8_MAX = 448.0
 GROUP = 4
 CHUNK_TILES = 8
@@ -251,7 +253,7 @@ def write_kv(
         input_output_aliases={6: 0, 7: 1},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=64 * 1024 * 1024,
+            vmem_limit_bytes=scoped_vmem_limit(),
         ),
         name="hy4_flash_write_kv",
     )(

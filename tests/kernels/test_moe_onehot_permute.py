@@ -106,22 +106,10 @@ def test_support_checks(num_tokens, hidden, routes, dtype, supported):
         )
 
 
-def test_unsupported_without_tpu_info(monkeypatch):
-    def _raise():
-        raise ValueError("Unsupported TPU device kind: cpu")
-
-    monkeypatch.setattr(moe_onehot_permute.pltpu, "get_tpu_info", _raise)
-    assert not moe_onehot_permute.can_use_blockwise_onehot_permute(
-        jax.ShapeDtypeStruct((64, 256), jnp.bfloat16),
-        jax.ShapeDtypeStruct((512,), jnp.int32),
-        jax.ShapeDtypeStruct((1,), jnp.int32),
-    )
-
-
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("valid", [0, 2000, 16384])
-def test_hy4_prefill_shape_matches_gather_on_tpu(valid):
-    # Hy4-Flash under EP 8: 1024 tokens, top-16, latent width 1536.
+def test_ep_prefill_shape_matches_gather_on_tpu(valid):
+    # An EP-8 prefill chunk: 1024 tokens, top-16, a 1536-wide latent.
     hidden_states, token_ids = _inputs(1024, 1536, 16384)
     out = moe_onehot_permute.blockwise_onehot_permute(
         hidden_states, jnp.asarray(token_ids), jnp.array([valid], jnp.int32)

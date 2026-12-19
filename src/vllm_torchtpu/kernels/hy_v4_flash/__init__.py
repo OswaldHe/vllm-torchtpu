@@ -12,3 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TensorCore Pallas kernels for Hy4-Flash."""
+
+from jax.experimental.pallas import tpu as pltpu
+
+
+def scoped_vmem_limit(fraction: float = 0.5, interpret: bool = False) -> int | None:
+    """The VMEM a kernel may take: `fraction` of the chip's VMEM, which its
+    double-buffered blocks need beyond the compiler's default scoped limit.
+    None (that default) under the interpreter, which has no chip to ask."""
+    if interpret:
+        return None
+    return int(pltpu.get_tpu_info().vmem_capacity_bytes * fraction)

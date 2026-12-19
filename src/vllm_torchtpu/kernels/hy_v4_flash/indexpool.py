@@ -39,6 +39,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+
 DIM = 128
 ROPE_START = 64
 GROUP = 4
@@ -53,7 +55,6 @@ _TWO_PI_HI = np.float32(6.28125)
 _TWO_PI_LO = np.float32(2 * np.pi - 6.28125)
 _INV_TWO_PI = np.float32(1 / (2 * np.pi))
 _HIGHEST = lax.Precision.HIGHEST
-_PREFILL_SCORES_BYTES = 16 * 1024 * 1024
 # Per-request metadata rows (SMEM).
 _Q_START, _P0, _KV, _TAIL_OLD, _TAIL_NEW = range(5)
 # Per-tile metadata rows (SMEM).
@@ -414,7 +415,7 @@ def update_pool(
         input_output_aliases={10: 0, 11: 1},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=64 * 1024 * 1024,
+            vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="hy4_flash_indexpool_update",
@@ -831,8 +832,11 @@ def select_groups(
         # Prefill blocks of 128 tokens spread the selection passes' loop
         # overhead over twice the rows of 64: 357 instead of 447 us for 1024
         # tokens at 8k context on a v6e (256 gain nothing more). Very long
-        # contexts keep 64 rows, so the scores scratch stays small in VMEM.
-        prefill_rows = 128 if 128 * columns * 4 <= _PREFILL_SCORES_BYTES else 64
+        # contexts keep 64 rows, so the f32 scores scratch stays within a
+        # quarter of the kernel's VMEM.
+        limit = scoped_vmem_limit(interpret=interpret)
+        fits = limit is None or 128 * columns * 4 <= limit // 4
+        prefill_rows = 128 if fits else 64
     # Rows past the last token are read by the last block of a request.
     decode_rows = -(-min(num_slots, tokens) // DECODE_ROWS) * DECODE_ROWS
     if prefill_rows % DECODE_ROWS:
@@ -892,7 +896,7 @@ def select_groups(
             input_output_aliases={9: 0},
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
-                vmem_limit_bytes=64 * 1024 * 1024,
+                vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
             ),
             interpret=pltpu.InterpretParams() if interpret else False,
             name=f"hy4_flash_indexpool_select_{'decode' if decode else 'prefill'}",

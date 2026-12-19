@@ -48,13 +48,14 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+
 MASK_VALUE = -0.7 * float(jnp.finfo(jnp.float32).max)
 LATENT = 512
 ROPE = 64
 ROPE_LANES = 128
 GROUP = 4
 TOKENS_PER_WORD = 32 * GROUP
-DEFAULT_VMEM_LIMIT_BYTES = 96 * 1024 * 1024
 
 # Scalar state slots (SMEM scratch).
 _KV_SLOT, _Q_SLOT, _O_Q0, _O_NQ = 0, 1, 2, 4
@@ -673,7 +674,7 @@ def _decode_call(
     window: int | None,
     sm_scale: float,
     k_scale: float,
-    vmem_limit_bytes: int,
+    vmem_limit_bytes: int | None,
 ):
     num_tokens, heads, _ = q_nope.shape
     num_seqs = seq_lens.shape[0]
@@ -775,7 +776,7 @@ def _call(
     window: int | None,
     sm_scale: float,
     k_scale: float,
-    vmem_limit_bytes: int,
+    vmem_limit_bytes: int | None,
 ):
     _, heads, _ = q_nope.shape
     page_size = cache_nope.shape[1]
@@ -866,7 +867,6 @@ def hy4_flash_mla(
     window_chunk: int = 256,
     decode_bufs: int = 6,
     prefill_bkv: int = 512,
-    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
 ) -> jax.Array:
     """Latent MLA attention with sinks over the paged caches.
 
@@ -906,7 +906,7 @@ def hy4_flash_mla(
         window=window,
         sm_scale=sm_scale,
         k_scale=k_scale,
-        vmem_limit_bytes=vmem_limit_bytes,
+        vmem_limit_bytes=scoped_vmem_limit(0.75),
     )
     args = (q_nope, q_pe, cache_nope, cache_rope, words, sinks)
     meta = (seq_lens, block_tables, query_start_loc)

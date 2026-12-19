@@ -40,6 +40,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+
 DEFAULT_BLOCK_TOKENS = 64
 _HIGHEST = lax.Precision.HIGHEST
 
@@ -188,7 +190,8 @@ def hc_mix(
         norm_eps=norm_eps,
     )
     compiler_params = pltpu.CompilerParams(
-        dimension_semantics=("parallel",), vmem_limit_bytes=64 * 1024 * 1024
+        dimension_semantics=("parallel",),
+        vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
     )
     mode = pltpu.InterpretParams() if interpret else False
     if out is not None:

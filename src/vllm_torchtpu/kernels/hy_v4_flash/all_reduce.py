@@ -37,6 +37,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+
 # The barrier semaphore id of this kernel; no other kernel in the Hy4-Flash
 # program uses a barrier.
 COLLECTIVE_ID = 0
@@ -146,7 +148,7 @@ def all_reduce_shard(
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=64 * 1024 * 1024,
+            vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name=f"hy4_flash_all_reduce_{'one' if oneshot else 'two'}shot",
