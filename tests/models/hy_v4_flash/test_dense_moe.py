@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash's decode-sized MoE steps on the dense-expert kernel: which
-steps take it, and the op's routed sum against a PyTorch reference."""
+"""Hy4-Flash's MoE steps on the FP8 MoE kernel: which steps take it, and
+the op's routed sum against a PyTorch reference."""
 
 from types import SimpleNamespace
 
@@ -48,8 +48,8 @@ def _layer(**overrides):
     "rows,method_fields,layer_fields,extra,dense",
     [
         (16, {}, {}, {}, True),
-        (256, {}, {}, {}, True),
-        (264, {}, {}, {}, False),
+        (2048, {}, {}, {}, True),
+        (2056, {}, {}, {}, False),
         (12, {}, {}, {}, False),
         (16, {}, {}, {"x_scale": torch.ones(16)}, False),
         (16, {"_use_adaptive_fused_moe": True}, {}, {}, False),
@@ -59,13 +59,13 @@ def _layer(**overrides):
         (16, {}, {"w13_weight": torch.zeros(EXPERTS, HIDDEN, 2 * INTER)}, {}, False),
     ],
 )
-def test_takes_only_decode_sized_default_fp8_steps(
+def test_takes_only_kernel_sized_default_fp8_steps(
     monkeypatch, rows, method_fields, layer_fields, extra, dense
 ):
     from vllm_torchtpu.models.hy_v4_flash import model
 
     method, inner_calls = _method(**method_fields)
-    apply = model.DenseDecodeMoE(method, LIMIT)
+    apply = model.Fp8MoEKernelApply(method, LIMIT)
     op_calls = []
     monkeypatch.setattr(apply, "_op", lambda *args: op_calls.append(args) or "dense")
     monkeypatch.setattr(
@@ -98,18 +98,18 @@ def test_takes_only_decode_sized_default_fp8_steps(
 def test_installs_only_on_the_tpu_fp8_method():
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
     from vllm_torchtpu.models.hy_v4_flash.model import (
-        DenseDecodeMoE,
-        use_dense_decode_moe,
+        Fp8MoEKernelApply,
+        use_fp8_moe_kernel,
     )
 
     other = SimpleNamespace(quant_method=SimpleNamespace(apply_monolithic=print))
-    assert not use_dense_decode_moe(other, LIMIT)
+    assert not use_fp8_moe_kernel(other, LIMIT)
     assert other.quant_method.apply_monolithic is print
 
     method = object.__new__(VllmFp8MoEMethodTPU)
     fp8 = SimpleNamespace(quant_method=method)
-    assert use_dense_decode_moe(fp8, LIMIT)
-    assert isinstance(method.apply_monolithic, DenseDecodeMoE)
+    assert use_fp8_moe_kernel(fp8, LIMIT)
+    assert isinstance(method.apply_monolithic, Fp8MoEKernelApply)
 
 
 def _reference(x, ids, weights, live, start, w1, w2, s1, s2):

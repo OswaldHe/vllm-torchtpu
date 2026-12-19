@@ -66,10 +66,12 @@ two-shot all-reduce (reduce-scatter and all-gather by remote DMA) that
 The MoE layers use shared Pallas kernels: `kernels/dense_matmul.py` for the
 router's f32 logits and the bf16 latent down and up projections,
 `kernels/sigmoid_topk_router.py` for the routing (sigmoid, correction bias,
-top-16 and renormalized weights), and for the FP8 routed experts
-`kernels/moe_dense_expert_w8.py` on steps of up to 256 tokens (every token
-through each local expert a token routes to, with no sort or permutation)
-or `gmm_v2` and `kernels/megablox/moe_onehot_permute.py` on larger ones. The shared expert, like layer 0's
+top-16 and renormalized weights), and `kernels/moe_dense_expert_w8.py` for
+the FP8 routed experts: each local expert a token routes to sees every token
+(up to 64) or its own tokens gathered by one-hot matmuls, with no sort or
+permutation. Steps of more than 2,048 tokens, which the serving command
+below does not make, would run `gmm_v2` and
+`kernels/megablox/moe_onehot_permute.py` instead. The shared expert, like layer 0's
 dense MLP, runs `kernels/swiglu_mlp.py` when its weights load as bf16. With the
 serving command below nothing runs on the SparseCores. The lm_head's logits
 run `streamed_dense_matmul` (`kernels/dense_matmul.py`), which streams each
