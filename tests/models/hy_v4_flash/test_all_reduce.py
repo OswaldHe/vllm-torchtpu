@@ -1,0 +1,128 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash's TP all-reduce: which Pallas kernel takes each shape, and
+the ring order it derives from the chips' coordinates."""
+
+import itertools
+
+import pytest
+import torch
+
+# The chip coordinates of a v6e-8 (a 2 x 4 grid) by device id.
+V6E_8 = {
+    0: (0, 0, 0),
+    1: (1, 0, 0),
+    2: (0, 1, 0),
+    3: (1, 1, 0),
+    4: (0, 2, 0),
+    5: (1, 2, 0),
+    6: (0, 3, 0),
+    7: (1, 3, 0),
+}
+
+
+@pytest.mark.parametrize(
+    "rows, cols, kind",
+    [
+        # Decode: the attention output and the MoE's latent output.
+        (16, 3072, "two-shot"),
+        (16, 1536, "one-shot"),
+        (64, 1536, "two-shot"),
+        # Up to 768 KiB the two-shot beats the ring.
+        (128, 3072, "two-shot"),
+        (256, 1536, "two-shot"),
+        (256, 3072, "ring"),
+        (512, 1536, "ring"),
+        (1024, 3072, "ring"),
+        # Over the ring's VMEM budget, and a split no kernel takes.
+        (4096, 3072, None),
+        (24, 3072, None),
+    ],
+)
+def test_kernel_for_each_shape(rows, cols, kind):
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import kernel_for
+
+    assert kernel_for(rows, cols, 8) == kind
+
+
+def _assert_ring_of_neighbours(order, coords):
+    assert sorted(order) == list(range(len(coords)))
+    for a, b in itertools.pairwise(order + order[:1]):
+        hops = sum(abs(p - q) for p, q in zip(coords[a], coords[b], strict=True))
+        assert hops == 1, (order, a, b)
+
+
+@pytest.mark.parametrize(
+    "mesh_devices",
+    [
+        tuple(range(8)),
+        # The EP mesh's order on a v6e-8.
+        (1, 3, 2, 0, 4, 7, 5, 6),
+    ],
+)
+def test_ring_order_follows_the_v6e_8_links(mesh_devices):
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import ring_order
+
+    coords = [V6E_8[d] for d in mesh_devices]
+    _assert_ring_of_neighbours(ring_order(coords), coords)
+
+
+@pytest.mark.parametrize("shape", [(4, 2), (2, 2), (4, 4), (3, 4), (4, 3)])
+def test_ring_order_on_other_grids(shape):
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import ring_order
+
+    coords = [(x, y, 0) for y in range(shape[1]) for x in range(shape[0])]
+    coords = coords[1:] + coords[:1]
+    _assert_ring_of_neighbours(ring_order(coords), coords)
+
+
+@pytest.mark.parametrize(
+    "coords",
+    [
+        [(0, 0, 0), (1, 0, 0), None, (1, 1, 0)],
+        # A line, an odd grid and a grid with a hole have no ring of
+        # neighbours; two cores of one chip share their coordinates; the
+        # ring does not follow a third dimension.
+        [(x, 0, 0) for x in range(4)],
+        [(x, y, 0) for y in range(3) for x in range(3)],
+        [(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 1, 0)],
+        [(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0)],
+        [(0, 0, 0), (1, 0, 0), (0, 1, 1), (1, 1, 1)],
+    ],
+)
+def test_ring_order_falls_back_to_mesh_order(coords):
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import ring_order
+
+    assert ring_order(coords) == tuple(range(len(coords)))
+
+
+def test_all_reduce_runs_the_picked_kernel(monkeypatch):
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
+
+    impl = PallasAllReduce()
+    impl.size = 8
+    impl._ops = {
+        kind: (lambda x, kind=kind: kind) for kind in ("two-shot", "ring", "one-shot")
+    }
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    bf16 = torch.bfloat16
+    assert impl.all_reduce((), torch.empty(16, 3072, dtype=bf16)) == "two-shot"
+    assert impl.all_reduce((), torch.empty(16, 1536, dtype=bf16)) == "one-shot"
+    assert impl.all_reduce((), torch.empty(1024, 1536, dtype=bf16)) == "ring"
+    assert impl.all_reduce((), torch.empty(24, 3072, dtype=bf16)) is None
+    assert impl.all_reduce((), torch.empty(16, 3072)) is None
+    assert impl.all_reduce((), torch.empty(2, 16, 3072, dtype=bf16)) is None
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: False)
+    assert impl.all_reduce((), torch.empty(16, 3072, dtype=bf16)) is None
