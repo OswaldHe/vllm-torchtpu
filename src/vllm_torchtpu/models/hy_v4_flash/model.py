@@ -84,6 +84,9 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8MoEMethodTPU,
     moe_owns_collectives,
 )
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    VllmUnquantizedLinearMethod,
+)
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
@@ -365,8 +368,9 @@ def _swiglu_mlp_op():
 
 class FlashGatedMLP(GatedMLP):
     """A SwiGLU `GatedMLP` that runs as one Pallas kernel when its linears keep
-    bf16 weights (chips without an FP8 MXU); the kernel reads them in vLLM's
-    `[out, in]` layout."""
+    bf16 weights (chips without an FP8 MXU). The kernel reads the gate and up
+    rows in vLLM's `[out, in]` layout and the down projection as the TPU
+    linear's method (`VllmUnquantizedLinearMethod`) stores it, `[in, out]`."""
 
     def __init__(
         self,
@@ -389,8 +393,11 @@ class FlashGatedMLP(GatedMLP):
         linears = (self.gate_up_proj, self.down_proj)
         self.fused = hidden_act == "silu" and keeps_unquantized_weights(*linears)
         if self.fused:
-            for linear in linears:
-                setattr(linear, KEEP_VLLM_LAYOUT_ATTR, True)
+            setattr(self.gate_up_proj, KEEP_VLLM_LAYOUT_ATTR, True)
+            # vLLM's plain method keeps `[out, in]`; the TPU linear's stores
+            # the weight `[in, out]` once loaded.
+            if not isinstance(self.down_proj.quant_method, VllmUnquantizedLinearMethod):
+                self.down_proj.quant_method = VllmUnquantizedLinearMethod()
             self._op = _swiglu_mlp_op()
 
     def forward(

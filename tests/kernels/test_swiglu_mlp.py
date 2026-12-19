@@ -32,12 +32,12 @@ HIDDEN = 3072
 
 @jax.jit
 def _reference(x, w_gate_up, w_down):
-    inter = w_down.shape[1]
+    inter = w_down.shape[0]
     gate_up = jnp.dot(x, w_gate_up.T, preferred_element_type=jnp.float32)
     gate_up = gate_up.astype(jnp.bfloat16)
     act = jax.nn.silu(gate_up[:, :inter].astype(jnp.float32)).astype(jnp.bfloat16)
     hidden = act.astype(jnp.float32) * gate_up[:, inter:].astype(jnp.float32)
-    out = jnp.dot(hidden.astype(jnp.bfloat16), w_down.T)
+    out = jnp.dot(hidden.astype(jnp.bfloat16), w_down)
     return out.astype(jnp.bfloat16)
 
 
@@ -59,7 +59,7 @@ def test_swiglu_mlp_matches_unfused_math(num_tokens, inter):
     args = (
         array(num_tokens, HIDDEN),
         array(2 * inter, HIDDEN, scale=HIDDEN**-0.5),
-        array(HIDDEN, inter, scale=inter**-0.5),
+        array(inter, HIDDEN, scale=inter**-0.5),
     )
     got = np.asarray(swiglu_mlp.swiglu_mlp(*args), np.float32)
     want = np.asarray(_reference(*args), np.float32)
@@ -75,7 +75,7 @@ def test_swiglu_mlp_rejects_a_split_inside_a_tile():
     args = (
         jnp.zeros((16, HIDDEN), jnp.bfloat16),
         jnp.zeros((2 * 200, HIDDEN), jnp.bfloat16),
-        jnp.zeros((HIDDEN, 200), jnp.bfloat16),
+        jnp.zeros((200, HIDDEN), jnp.bfloat16),
     )
     with pytest.raises(NotImplementedError, match="16-row tile"):
         swiglu_mlp.swiglu_mlp(*args)
