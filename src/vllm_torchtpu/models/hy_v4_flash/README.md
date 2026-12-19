@@ -37,7 +37,9 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   cache allocation, and the parameter banks.
 - `param_bank.py`: after loading, stacks each small per-layer tensor (norm
   weights, gates, sinks, routing biases) into one buffer per name, so the
-  compiled forward takes 939 instead of 1,587 inputs.
+  compiled forward takes 939 instead of 1,587 inputs. The kernels take the
+  stacks whole with each layer's index and read its entry themselves
+  (`kernels/layer_stacks.py`), so XLA copies no layer's weights out of them.
 
 The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 
@@ -114,53 +116,94 @@ their FP8 weights to bf16 matmuls.
 
 ### Performance (v6e-8, TP8 + EP, `vllm bench serve`, random data)
 
-The setup was the one above (async scheduling and the default KV cache
-sizing), with `--ignore-eos`. TTFT, TPOT and E2E are medians. At concurrency
-1 the TPOT varies by up to 0.6 ms between server starts (a second run of
-1k / 1k gave 125 output tok/s).
+Both builds below were measured on 2026-12-19, one server start each, with
+the serving command above (async scheduling and the default KV cache sizing)
+and this benchmark, at each row's input length, concurrency and request
+count:
 
-| Input / output | Concurrency | Requests | Output tok/s | Total tok/s | TTFT (ms) | TPOT (ms) | E2E (s) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1k / 1k | 1 | 6 | 122 | 244 | 61 | 8.1 | 8.3 |
-| 1k / 1k | 8 | 32 | 722 | 1445 | 201 | 10.9 | 11.4 |
-| 1k / 1k | 32 | 128 | 1856 | 3711 | 211 | 17.0 | 17.6 |
-| 1k / 1k | 64 | 256 | 2738 | 5477 | 222 | 22.9 | 23.7 |
-| 8k / 1k | 1 | 4 | 122 | 1094 | 457 | 7.7 | 8.4 |
-| 8k / 1k | 8 | 32 | 543 | 4884 | 726 | 14.1 | 15.1 |
-| 8k / 1k | 16 | 64 | 800 | 7202 | 688 | 19.0 | 20.1 |
-| 8k / 1k | 32 | 96 | 1043 | 9388 | 843 | 28.9 | 30.6 |
+```bash
+vllm bench serve --backend vllm --model tencent/Hy4-flash-FP8 \
+  --endpoint /v1/completions --dataset-name random \
+  --random-input-len 1024 --random-output-len 1024 --ignore-eos \
+  --num-prompts 6 --max-concurrency 1 --seed 0 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99
+```
 
-The first port ran IndexPool and the iHC mix as XLA ops, attended with the
-shared sparse MLA kernel (its keys gathered on the SparseCores) and moved the
-MoE routes on the SparseCores. Measured the same way (with the Engram fix for
-async scheduling), it reached these output tok/s:
+TTFT, TPOT and E2E are medians unless marked p99. At concurrency 1 the TPOT
+varies by up to 0.6 ms between server starts (a second 1k / 1k run of the
+Pallas build gave 126 output tok/s). The p99 TTFT grows with concurrency
+because the benchmark sends a full batch at once and the server prefills at
+most 1,024 tokens per step, so the batch's last request waits for the
+others' prefills.
 
-| Input / output | Concurrency | First port | Now | Speedup |
+**Pallas build** (commit `a88219a5`): the forward runs as the Pallas kernels
+listed above, and nothing runs on the SparseCores.
+
+| Input / output | Concurrency | Requests | Output tok/s | Total tok/s | TTFT (ms) | TTFT p99 (ms) | TPOT (ms) | TPOT p99 (ms) | E2E (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k / 1k | 1 | 6 | 124 | 249 | 60 | 75 | 7.9 | 8.3 | 8.2 |
+| 1k / 1k | 8 | 32 | 736 | 1473 | 197 | 431 | 10.7 | 10.8 | 11.1 |
+| 1k / 1k | 32 | 128 | 1870 | 3739 | 206 | 1,632 | 16.9 | 17.0 | 17.4 |
+| 1k / 1k | 64 | 256 | 2763 | 5525 | 217 | 3,297 | 22.7 | 22.8 | 23.5 |
+| 8k / 1k | 1 | 4 | 117 | 1054 | 451 | 457 | 8.1 | 8.2 | 8.7 |
+| 8k / 1k | 8 | 32 | 546 | 4912 | 708 | 3,345 | 13.9 | 14.1 | 14.9 |
+| 8k / 1k | 16 | 64 | 799 | 7195 | 677 | 6,729 | 19.0 | 19.4 | 20.2 |
+| 8k / 1k | 32 | 96 | 1057 | 9515 | 821 | 14,002 | 28.6 | 28.8 | 30.3 |
+
+**First port** (commit `7fd6ddda` with the Engram fix for async scheduling,
+`25374ea7`, applied): it ran IndexPool and the iHC mix as XLA ops, attended
+with the shared sparse MLA kernel (its keys gathered on the SparseCores) and
+moved the MoE routes on the SparseCores. It was served without the three MoE
+variables of the serving command.
+
+| Input / output | Concurrency | Requests | Output tok/s | Total tok/s | TTFT (ms) | TTFT p99 (ms) | TPOT (ms) | TPOT p99 (ms) | E2E (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k / 1k | 1 | 6 | 72 | 144 | 228 | 260 | 13.7 | 13.9 | 14.3 |
+| 1k / 1k | 8 | 32 | 442 | 884 | 855 | 1,786 | 17.3 | 18.0 | 18.4 |
+| 1k / 1k | 32 | 128 | 1019 | 2039 | 862 | 6,878 | 30.2 | 31.0 | 31.8 |
+| 1k / 1k | 64 | 256 | 1387 | 2774 | 864 | 13,897 | 44.9 | 45.5 | 46.8 |
+| 8k / 1k | 1 | 4 | 58 | 522 | 1,837 | 2,292 | 15.4 | 15.4 | 17.5 |
+| 8k / 1k | 8 | 32 | 240 | 2157 | 2,719 | 14,709 | 30.4 | 31.2 | 33.8 |
+| 8k / 1k | 16 | 64 | 321 | 2890 | 2,732 | 28,104 | 46.4 | 47.9 | 50.8 |
+| 8k / 1k | 32 | 96 | 368 | 3311 | 4,542 | 58,415 | 76.2 | 77.2 | 83.5 |
+
+The Pallas build over the first port:
+
+| Input / output | Concurrency | Output tok/s | TTFT | TPOT |
 | :--- | ---: | ---: | ---: | ---: |
-| 1k / 1k | 1 | 72 | 122 | 1.69x |
-| 1k / 1k | 8 | 442 | 722 | 1.63x |
-| 1k / 1k | 32 | 1019 | 1856 | 1.82x |
-| 1k / 1k | 64 | 1387 | 2738 | 1.97x |
-| 8k / 1k | 1 | 58 | 122 | 2.10x |
-| 8k / 1k | 8 | 240 | 543 | 2.26x |
-| 8k / 1k | 16 | 321 | 800 | 2.49x |
-| 8k / 1k | 32 | 368 | 1043 | 2.83x |
+| 1k / 1k | 1 | 1.73x | 3.8x lower | 1.73x lower |
+| 1k / 1k | 8 | 1.67x | 4.3x lower | 1.62x lower |
+| 1k / 1k | 32 | 1.83x | 4.2x lower | 1.79x lower |
+| 1k / 1k | 64 | 1.99x | 4.0x lower | 1.98x lower |
+| 8k / 1k | 1 | 2.02x | 4.1x lower | 1.89x lower |
+| 8k / 1k | 8 | 2.28x | 3.8x lower | 2.18x lower |
+| 8k / 1k | 16 | 2.49x | 4.0x lower | 2.44x lower |
+| 8k / 1k | 32 | 2.87x | 5.5x lower | 2.67x lower |
 
-Its median TTFT was 228 ms at 1k / 1k and 1,837 ms at 8k / 1k (concurrency 1).
+To serve the first port again, check it out in a worktree and serve from
+its sources:
+
+```bash
+git worktree add --detach ../hy4-first-port 7fd6ddda
+git -C ../hy4-first-port cherry-pick --no-commit 25374ea7
+PYTHONPATH=../hy4-first-port/src TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore \
+TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore vllm serve tencent/Hy4-flash-FP8 ...
+```
 
 ### Accuracy (v6e-8, `reasoning_effort=no_think`)
 
-| Benchmark | Protocol | Score | Model card (Base) |
-| :--- | :--- | ---: | ---: |
-| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.6 / 83.1 | 71.1 (5-shot) |
-| ARC-Challenge | 1,172 questions, 0-shot | 96.8 | 95.0 (0-shot) |
-| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 80.2 | 69.8 (5-shot) |
+| Benchmark | Protocol | Pallas build | First port | Model card (Base) |
+| :--- | :--- | ---: | ---: | ---: |
+| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.9 / 83.4 | 82.4 / 82.9 | 71.1 (5-shot) |
+| ARC-Challenge | 1,172 questions, 0-shot | 96.9 | 96.8 | 95.0 (0-shot) |
+| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 81.7 | 80.3 | 69.8 (5-shot) |
 
-The model card reports these benchmarks for the Base model only, so the
-instruct checkpoint scoring above them is expected; a broken port scores far
-below. The U-MATH judge saw every `\boxed{}` answer and the problem; an
-earlier judge pass that saw only the last box gave 75.3. The first port, before
-the Pallas kernels, scored 82.4 / 82.9, 96.8 and 80.3.
+The Pallas build is commit `a88219a5`, measured on 2026-12-19 on the server
+of the speed table; the first port is the build described there. The model
+card reports these benchmarks for the Base model only, so the instruct
+checkpoint scoring above them is expected; a broken port scores far below.
+The U-MATH judge saw every `\boxed{}` answer and the problem; a judge pass
+that saw only the last box gave 75.7 for the Pallas build.
 
 ## Limitations
 
