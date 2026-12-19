@@ -165,6 +165,35 @@ def test_select_experts_rowmax_matches_sort(monkeypatch):
     assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
+@pytest.mark.parametrize("impl", ["rowmax", "sort"])
+def test_select_experts_bias_weights_match_gather(monkeypatch, impl):
+    """With a correction bias, experts are chosen on the biased scores and
+    weighted by the unbiased ones: exactly `scores.gather` at the chosen ids."""
+    torch = pytest.importorskip("torch")
+    gen = torch.Generator().manual_seed(0)
+    hidden = torch.randn(64, 8, dtype=torch.bfloat16, generator=gen)
+    logits = torch.randn(64, 512, generator=gen)
+    bias = torch.randn(512, generator=gen) / 4
+    layer = _routing_layer(
+        topk=16, renormalize=False, scoring_func="sigmoid", e_score_correction_bias=bias
+    )
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
+    weights, ids = moe_routing.select_experts(
+        hidden_states=hidden,
+        router_logits=logits,
+        topk=16,
+        renormalize=False,
+        scoring_fn="sigmoid",
+        layer=layer,
+        topk_weights_float32=True,
+    )
+
+    scores = logits.sigmoid()
+    want_ids = torch.topk(scores + bias, k=16, dim=-1).indices
+    assert torch.equal(ids, want_ids.to(torch.int32))
+    assert torch.equal(weights, scores.gather(-1, want_ids))
+
+
 def test_router_topk_op_is_registered_at_import():
     """The op must exist before the first call: a lazy, lock-guarded
     registration is untraceable by Dynamo and aborts the MoE compile."""
