@@ -105,3 +105,34 @@ def test_mla_prologue_matches_unfused_math(num_tokens, heads):
         tol = 2.0**-6 * np.abs(b).max()
         np.testing.assert_allclose(a, b, rtol=0, atol=tol, err_msg=name)
         assert np.mean(a == b) > 0.3, f"{name}: too few bit-exact values"
+
+
+@pytest.mark.parametrize("num_tokens, heads", [(16, 8), (600, 4)])
+def test_mla_prologue_pads_q_pe_with_zeros(num_tokens, heads):
+    rng = np.random.default_rng(num_tokens + heads)
+
+    def weight(*shape):
+        return jnp.asarray(rng.standard_normal(shape) * shape[-1] ** -0.5, jnp.bfloat16)
+
+    args = (
+        jnp.asarray(rng.standard_normal((num_tokens, HIDDEN)), jnp.bfloat16),
+        jnp.asarray(rng.integers(0, 1 << 17, num_tokens), jnp.int32),
+        jnp.asarray(1e4 ** (-np.arange(0, ROPE, 2) / ROPE), jnp.float32),
+        jnp.asarray(rng.uniform(0.5, 1.5, Q_LORA), jnp.bfloat16),
+        jnp.asarray(rng.uniform(0.5, 1.5, LATENT), jnp.bfloat16),
+        weight(LATENT + ROPE, HIDDEN),
+        weight(Q_LORA, HIDDEN),
+        weight(heads * (NOPE + ROPE), Q_LORA),
+        weight(heads, NOPE, LATENT),
+    )
+    plain = prologue.mla_prologue(*args, eps=EPS)
+    padded = prologue.mla_prologue(*args, eps=EPS, q_pe_lanes=128)
+
+    q_pe = np.asarray(padded[2], np.float32)
+    assert q_pe.shape == (num_tokens, heads, 128)
+    np.testing.assert_array_equal(q_pe[..., :ROPE], np.asarray(plain[2], np.float32))
+    assert (q_pe[..., ROPE:] == 0).all()
+    for a, b in zip(padded[:2] + padded[3:], plain[:2] + plain[3:], strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(a, np.float32), np.asarray(b, np.float32)
+        )

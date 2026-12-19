@@ -139,7 +139,8 @@ def _indexer_projections_op(eps: float):
 
 def _mla_prologue_op(eps: float):
     """The fused MLA prologue op (`kernels/mla/prologue.py`) for norms with
-    epsilon `eps`."""
+    epsilon `eps`. It writes `q_pe` in the MLA kernel's 128 lanes, zeros past
+    the RoPE dims, so the MLA call pads nothing."""
     key = f"pallas::mla_prologue_e{eps:.3g}".replace(".", "p").replace("-", "m")
     if key in _OPS:
         return _OPS[key]
@@ -166,6 +167,7 @@ def _mla_prologue_op(eps: float):
             w_q_b,
             w_uk_t,
             eps=eps,
+            q_pe_lanes=flash_mla.ROPE_LANES,
         )
 
     op = pallas.jax_op(key, run)
@@ -177,7 +179,7 @@ def _mla_prologue_op(eps: float):
         return (
             x.new_empty(tokens, w_q_a.shape[0]),
             x.new_empty(tokens, heads, latent),
-            x.new_empty(tokens, heads, rope),
+            x.new_empty(tokens, heads, flash_mla.ROPE_LANES),
             x.new_empty(tokens, latent),
             x.new_empty(tokens, rope),
         )

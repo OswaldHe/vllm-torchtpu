@@ -204,3 +204,36 @@ def test_mla_matches_reference(dsa, config):
     assert rel < 1e-2, rel
     np.testing.assert_allclose(got[:total], want[:total], atol=0.05, rtol=0)
     assert (got[total:] == 0).all()
+
+
+def test_mla_takes_q_pe_in_128_lanes_without_a_pad():
+    # The attention prologue writes q_pe in the kernel's 128 lanes, zeros past
+    # the 64 RoPE dims: the call then pads nothing and gives the same output.
+    batch = _Batch(1)
+    nope, rope = _write(batch)
+    heads = 8
+    rng = batch.rng
+    q_nope = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 512)) * 0.05, jnp.bfloat16
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
+    )
+    sinks = jnp.asarray(rng.standard_normal(heads).astype(np.float32))
+    call = jax.jit(
+        lambda *a: mla.hy4_flash_mla(
+            *a, window=512, sm_scale=SCALE, decode_bkv=PAGE, prefill_bkv=PAGE
+        )
+    )
+
+    def args(q):
+        return (q_nope, q, nope, rope, *batch.meta, sinks, None)
+
+    padded = jnp.pad(q_pe, ((0, 0), (0, 0), (0, 64)))
+    got = call(*args(padded))
+
+    np.testing.assert_array_equal(
+        np.asarray(got, np.float32), np.asarray(call(*args(q_pe)), np.float32)
+    )
+    assert "stablehlo.pad" in call.lower(*args(q_pe)).as_text()
+    assert "stablehlo.pad" not in call.lower(*args(padded)).as_text()
