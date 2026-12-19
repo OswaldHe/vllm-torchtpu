@@ -50,6 +50,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
@@ -91,6 +92,14 @@ def rope_interleaved(
     even, odd = x[..., 0::2], x[..., 1::2]
     out = torch.stack((even * cos - odd * sin, odd * cos + even * sin), dim=-1)
     return out.flatten(-2)
+
+
+def keeps_unquantized_weights(*linears: nn.Module) -> bool:
+    """Whether every linear keeps its weight unquantized: neither FP8 from the
+    checkpoint nor quantized on load (`QUANTIZE_ON_LOAD_PREFIXES`)."""
+    return all(
+        isinstance(linear.quant_method, UnquantizedLinearMethod) for linear in linears
+    )
 
 
 def _mla_prologue_op(eps: float):
@@ -678,23 +687,20 @@ class HyFlashAttention(nn.Module):
         # One Pallas kernel runs the projections up to the MLA kernel's inputs
         # when they are bf16 (chips without an FP8 MXU); it reads the weights
         # in vLLM's [out, in] layout.
-        dense = ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj")
-        self.fused_prologue = all(
-            quant_for(f"{prefix_attn}.{name}") is None for name in dense
-        ) and not should_quantize_on_load(self.mla_attn.prefix)
+        absorbed_bf16 = not should_quantize_on_load(self.mla_attn.prefix)
+        dense = (self.q_a_proj, self.kv_a_proj_with_mqa, self.q_b_proj)
+        self.fused_prologue = absorbed_bf16 and keeps_unquantized_weights(*dense)
         if self.fused_prologue:
-            for name in dense:
-                setattr(getattr(self, name), KEEP_VLLM_LAYOUT_ATTR, True)
+            for linear in dense:
+                setattr(linear, KEEP_VLLM_LAYOUT_ATTR, True)
             self._prologue_op = _mla_prologue_op(eps)
         # Likewise one kernel runs the output stage (W_UV, the sigmoid gate and
         # o_proj) up to the all-reduce.
-        gated_output = ("linear_gate", "o_proj")
-        self.fused_output = all(
-            quant_for(f"{prefix_attn}.{name}") is None for name in gated_output
-        ) and not should_quantize_on_load(self.mla_attn.prefix)
+        gated_output = (self.linear_gate, self.o_proj)
+        self.fused_output = absorbed_bf16 and keeps_unquantized_weights(*gated_output)
         if self.fused_output:
-            for name in gated_output:
-                setattr(getattr(self, name), KEEP_VLLM_LAYOUT_ATTR, True)
+            for linear in gated_output:
+                setattr(linear, KEEP_VLLM_LAYOUT_ATTR, True)
             self._output_op = _mla_gated_output_op()
 
     @property

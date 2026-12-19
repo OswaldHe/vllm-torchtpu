@@ -67,3 +67,15 @@ def test_fused_output_op_matches_the_unfused_math():
     # An intermediate rounded the other way, carried through o_proj.
     tol = 2.0**-6 * want.abs().max().item()
     torch.testing.assert_close(got, want, rtol=0, atol=tol)
+
+
+def test_fused_paths_take_only_unquantized_linears():
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_torchtpu.models.hy_v4_flash.attention import keeps_unquantized_weights
+
+    bf16 = SimpleNamespace(quant_method=UnquantizedLinearMethod())
+    # An FP8 linear (from the checkpoint or quantized on load) has another method.
+    fp8 = SimpleNamespace(quant_method=object())
+    assert keeps_unquantized_weights(bf16, bf16)
+    assert not keeps_unquantized_weights(bf16, fp8)
