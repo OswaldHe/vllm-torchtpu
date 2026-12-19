@@ -45,6 +45,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -120,10 +121,23 @@ def dequantize_block_fp8(
     return (weight.to(torch.float32) * scale).to(torch.bfloat16)
 
 
+def _fp8_config(vllm_config: VllmConfig) -> Fp8Config | None:
+    """The checkpoint's block-FP8 quantization, or None when unquantized."""
+    quant = vllm_config.quant_config
+    if quant is None:
+        return None
+    if not isinstance(quant, Fp8Config):
+        raise NotImplementedError(
+            f"Hy4-Flash on TPU loads block-FP8 or unquantized checkpoints, got "
+            f"{type(quant).__name__}"
+        )
+    return quant
+
+
 def _skipped_modules(vllm_config: VllmConfig) -> frozenset[str]:
     """The checkpoint's unquantized modules, in this model's names."""
-    quant = getattr(vllm_config.model_config.hf_config, "quantization_config", None)
-    names = (quant or {}).get("modules_to_not_convert") or ()
+    quant = _fp8_config(vllm_config)
+    names = quant.ignored_layers if quant is not None else ()
     return frozenset(n.removeprefix("language_model.model.") for n in names)
 
 
@@ -325,7 +339,7 @@ class FlashMoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
                 reduce_results=False,
             )
-        swiglu_limit = getattr(config, "swiglu_limit", None)
+        swiglu_limit = config.swiglu_limit
         self.moe = LatentMoE(
             hidden_size=config.hidden_size,
             num_experts=config.n_routed_experts,
@@ -593,10 +607,11 @@ class HYV4FlashForCausalLM(nn.Module):
         # FP8 dense weights whose parameter is bf16 wait for their block
         # scales (either may come first).
         pending: dict[str, dict[str, torch.Tensor]] = {}
-        quant = getattr(
-            self.vllm_config.model_config.hf_config, "quantization_config", None
-        )
-        block_size = tuple((quant or {}).get("weight_block_size") or (128, 128))
+        quant = _fp8_config(self.vllm_config)
+        block_size = None
+        if quant is not None and quant.weight_block_size is not None:
+            block_out, block_in = quant.weight_block_size
+            block_size = (block_out, block_in)
         for name, value in self._dequantized(weights, params, pending, block_size):
             if name.startswith(_SKIPPED_PREFIXES):
                 continue
@@ -659,7 +674,7 @@ class HYV4FlashForCausalLM(nn.Module):
         weights: Iterable[tuple[str, torch.Tensor]],
         params: dict[str, nn.Parameter],
         pending: dict[str, dict[str, torch.Tensor]],
-        block_size: tuple[int, ...],
+        block_size: tuple[int, int] | None,
     ) -> Iterable[tuple[str, torch.Tensor]]:
         """Pass `weights` through, pairing each dense FP8 weight that loads
         into a bf16 parameter with its `weight_scale_inv` and yielding the
@@ -677,6 +692,12 @@ class HYV4FlashForCausalLM(nn.Module):
             if not dequantize:
                 yield name, value
                 continue
+            if block_size is None:
+                raise NotImplementedError(
+                    f"Hy4-Flash on TPU loads FP8 dense weights ({name}) as bf16 "
+                    "on chips without an FP8 MXU, which needs block scales: the "
+                    "checkpoint's quantization_config has no weight_block_size"
+                )
             parts = pending.setdefault(base, {})
             parts[leaf] = value
             if len(parts) == 2:
@@ -684,9 +705,7 @@ class HYV4FlashForCausalLM(nn.Module):
                 yield (
                     f"{base}.weight",
                     dequantize_block_fp8(
-                        parts["weight"],
-                        parts["weight_scale_inv"],
-                        (block_size[0], block_size[1]),
+                        parts["weight"], parts["weight_scale_inv"], block_size
                     ),
                 )
 
