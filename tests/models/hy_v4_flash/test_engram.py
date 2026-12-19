@@ -193,18 +193,20 @@ def _gated_update_reference(hidden, proj, live, key_norm, query_norm, gamma, sca
     return out
 
 
+@pytest.mark.tpu_test
 def test_gated_update_matches_reference():
     from unittest import mock
 
     from vllm_torchtpu.models.hy_v4_flash import engram as engram_module
 
     config = SimpleNamespace(
-        hidden_size=64,
+        hidden_size=256,
         hc_mult=4,
-        engram_n_embed_per_ngram=32,
-        engram_n_head_per_ngram=4,
+        engram_n_embed_per_ngram=192,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
     )
-    sizes = [11, 13, 17, 19, 23, 29, 31, 37]
+    sizes = [11, 13, 17, 19]
     with (
         mock.patch.object(
             engram_module, "get_tensor_model_parallel_world_size", return_value=1
@@ -220,26 +222,41 @@ def test_gated_update_matches_reference():
         generator = torch.Generator().manual_seed(0)
         for param in layer.parameters():
             param.data.normal_(generator=generator)
-        hidden = torch.randn(6, 4, 64, generator=generator).bfloat16()
-        rows = torch.randn(6, layer.local_width, generator=generator).bfloat16()
-        live = torch.tensor([1, 0, 1, 1, 0, 1], dtype=torch.bool)
-        out = layer(hidden, rows, live.to(torch.bfloat16).view(-1, 1, 1))
+        hidden = torch.randn(16, 4, 256, generator=generator).bfloat16()
+        rows = torch.randn(16, layer.local_width, generator=generator).bfloat16()
+        live = torch.rand(16, generator=generator) < 0.7
+        # No block output pending: a zero output with zero post gates.
+        pending = (
+            torch.zeros(16, 256, dtype=torch.bfloat16),
+            torch.zeros(16, 4),
+            torch.ones(256, dtype=torch.bfloat16),
+        )
+        params = {name: p.data.clone() for name, p in layer.named_parameters()}
+        layer.to("tpu")
+        out = layer(
+            hidden.flatten(1).to("tpu"),
+            tuple(x.to("tpu") for x in pending),
+            rows.to("tpu"),
+            live.to(torch.bfloat16).view(-1, 1).to("tpu"),
+        )
+    out = out.cpu().view(16, 4, 256)
 
     # The projection input: per-head RMS-normalized rows (upstream lookup_norm).
     eps = torch.finfo(torch.float32).eps
-    x = rows.view(6, -1, layer.head_dim).float()
+    x = rows.view(16, -1, layer.head_dim).float()
     x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-    x = (x * layer.lookup_norm_weight.float()).bfloat16().view(6, -1)
+    x = (x * params["lookup_norm_weight"].float()).bfloat16().view(16, -1)
     proj = torch.nn.functional.linear(
-        x, layer.proj_weight.flatten(0, 1), layer.proj_bias.flatten()
-    ).view(6, 5, 64)
+        x, params["proj_weight"].flatten(0, 1), params["proj_bias"].flatten()
+    ).view(16, 5, 256)
     expected = _gated_update_reference(
         hidden,
         proj,
         live,
-        layer.key_norm_weight,
-        layer.query_norm_weight,
-        layer.unified_pre_gamma,
-        layer.hc_scale_weight,
+        params["key_norm_weight"],
+        params["query_norm_weight"],
+        params["unified_pre_gamma"],
+        params["hc_scale_weight"],
     )
-    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    # The kernels sum in another order: a value or a gate a bf16 step apart.
+    torch.testing.assert_close(out.float(), expected.float(), rtol=2 / 128, atol=2e-2)

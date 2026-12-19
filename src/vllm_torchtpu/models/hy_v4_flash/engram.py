@@ -23,7 +23,9 @@ Upstream vLLM's `hy_v4_flash/common/engram*.py` semantics:
   (`[sum(primes), 96]`, about 31.7 GB in bf16 for each of the 4 layers).
 - Tokens equal to `engram_pad_id` get no buckets and pass through.
 - The rows are RMS-normalized per head, projected to `hc_mult` keys plus one
-  value (`[hc+1, hidden]`), and gate a per-stream update of the iHC residual.
+  value (`[hc+1, hidden]`), and gate a per-stream update of the iHC residual:
+  two Pallas kernels (`kernels/hy_v4_flash/engram.py`) around the TP
+  all-reduce of the projection.
 
 The tables do not fit in HBM, so each TP rank keeps its heads' rows (the
 upstream `head_range` split) in host memory. Before each forward the runner
@@ -34,19 +36,23 @@ copies them to a device buffer that the compiled forward reads.
 from __future__ import annotations
 
 import ctypes
+import functools
 import mmap
 import platform
 from collections.abc import Sequence
 
+import jax
 import numpy as np
 import torch
 from torch import nn
+from torch.tpu import pallas
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
 
+from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.worker import cpu_pinning
@@ -238,6 +244,64 @@ class HostEngramTable:
         out.view(torch.int16).numpy()[:] = rows.reshape(local.shape[0], -1)
 
 
+@functools.cache
+def _project_op():
+    """The Engram projection op (`engram_kernel.engram_project`)."""
+
+    def run(
+        rows: jax.Array, lookup_norm: jax.Array, weight: jax.Array, bias: jax.Array
+    ) -> jax.Array:
+        return engram_kernel.engram_project(
+            rows, lookup_norm, weight, bias, eps=_FP32_EPS
+        )
+
+    op = pallas.jax_op("pallas::hy4_flash_engram_project", run)
+    op.register_fake(
+        lambda rows, lookup_norm, weight, bias: rows.new_empty(
+            rows.shape[0], weight.shape[0]
+        )
+    )
+    return op
+
+
+@functools.cache
+def _update_op(out_norm_eps: float):
+    """The Engram update op (`engram_kernel.engram_update`), after adding the
+    previous block's output normalized with epsilon `out_norm_eps`."""
+
+    def run(
+        hidden: jax.Array,
+        out: jax.Array,
+        post: jax.Array,
+        out_norm: jax.Array,
+        proj: jax.Array,
+        live: jax.Array,
+        key_norm: jax.Array,
+        query_norm: jax.Array,
+        hc_scale: jax.Array,
+        gamma: jax.Array,
+    ) -> jax.Array:
+        return engram_kernel.engram_update(
+            hidden,
+            out,
+            post,
+            out_norm,
+            proj,
+            live,
+            key_norm,
+            query_norm,
+            hc_scale,
+            gamma,
+            eps=_FP32_EPS,
+            out_norm_eps=out_norm_eps,
+        )
+
+    key = f"pallas::hy4_flash_engram_update_e{out_norm_eps:.3g}"
+    op = pallas.jax_op(key.replace(".", "p").replace("-", "m"), run)
+    op.register_fake(lambda hidden, *args: torch.empty_like(hidden))
+    return op
+
+
 class FlashEngram(nn.Module):
     """Device side of one Engram layer: normalize, project, gated update."""
 
@@ -272,6 +336,8 @@ class FlashEngram(nn.Module):
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
         self.unified_pre_gamma = param(hidden)
+        self._project_op = _project_op()
+        self._update_op = _update_op(float(config.rms_norm_eps))
 
     def load_weight(self, name: str, value: torch.Tensor) -> bool:
         """Load one checkpoint tensor (`name` relative to `engram_layer.`).
@@ -330,48 +396,39 @@ class FlashEngram(nn.Module):
             param.data = param.data.cpu().to(param.device)
 
     def forward(
-        self, hidden: torch.Tensor, rows: torch.Tensor, live: torch.Tensor
+        self,
+        hidden: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        rows: torch.Tensor,
+        live: torch.Tensor,
     ) -> torch.Tensor:
-        """Apply the gated update.
+        """The streams after adding `pending` and the gated update.
 
         Args:
-            hidden: `[T, hc, hidden]` iHC residual.
+            hidden: `[T, hc * hidden]` iHC residual streams.
+            pending: The previous block's output before its RMSNorm, its
+                post gates `[T, hc]` and that RMSNorm's weight.
             rows: `[T, local_heads * head_dim]` table rows the runner hook
                 gathered (zero for missing buckets).
-            live: `[T, 1, 1]`, 1 for tokens that have buckets, else 0.
+            live: `[T, 1]`, 1 for tokens that have buckets, else 0.
         """
-        num_tokens = hidden.shape[0]
-        dtype = hidden.dtype
-        rows = rows.reshape(num_tokens, -1, self.head_dim)
-        rows = rows.to(torch.float32)
-        rows = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + _FP32_EPS)
-        rows = (rows * self.lookup_norm_weight.to(torch.float32)).to(dtype)
-        proj = torch.nn.functional.linear(
-            rows.view(num_tokens, -1),
+        proj = self._project_op(
+            rows,
+            self.lookup_norm_weight,
             self.proj_weight.flatten(0, 1),
             self.proj_bias.flatten(),
         )
         proj = tensor_model_parallel_all_reduce(proj)
-        proj = proj.view(num_tokens, self.hc_mult + 1, self.hidden_size)
-        key = proj[:, : self.hc_mult].to(torch.float32)
-        value = proj[:, self.hc_mult].to(torch.float32)
-        query = hidden.to(torch.float32)
-
-        def rms(x: torch.Tensor) -> torch.Tensor:
-            return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + _FP32_EPS)
-
-        key = (rms(key) * self.key_norm_weight.to(torch.float32)).to(dtype)
-        normed_query = (rms(query) * self.query_norm_weight.to(torch.float32)).to(dtype)
-        products = (key.to(torch.float32) * normed_query.to(torch.float32)).to(dtype)
-        dot = products.to(torch.float32).sum(-1).to(dtype).to(torch.float32)
-        dot = (dot * self.hidden_size**-0.5).to(dtype).to(torch.float32)
-        magnitude = torch.sqrt(torch.clamp(dot.abs(), min=1e-6)).to(dtype)
-        gate = torch.sigmoid(torch.sign(dot) * magnitude.to(torch.float32))
-        gate = gate.to(dtype).to(torch.float32)
-        signal = self.unified_pre_gamma.to(torch.float32) * rms(value)
-        update = (
-            (gate[..., None] + self.hc_scale_weight.to(torch.float32))
-            * signal[:, None, :]
-        ).to(dtype)
-        live = live.to(torch.float32)
-        return (query + update.to(torch.float32) * live).to(dtype)
+        out, post, out_norm = pending
+        return self._update_op(
+            hidden,
+            out,
+            post,
+            out_norm,
+            proj,
+            live,
+            self.key_norm_weight,
+            self.query_norm_weight,
+            self.hc_scale_weight,
+            self.unified_pre_gamma,
+        )

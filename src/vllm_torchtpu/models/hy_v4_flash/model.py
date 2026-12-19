@@ -270,19 +270,6 @@ class HCLayer(nn.Module):
         out, post, out_norm = pending
         return self._add_op(hidden, out, post, out_norm.weight, *weights)
 
-    @staticmethod
-    def add(streams: torch.Tensor, pending: Pending) -> torch.Tensor:
-        """`pending` added to the streams `[T, hc, d]` outside the kernel."""
-        out, post, out_norm = pending
-        return HCLayer.post(out_norm(out), streams, post)
-
-    @staticmethod
-    def post(
-        out: torch.Tensor, residual: torch.Tensor, post: torch.Tensor
-    ) -> torch.Tensor:
-        y = post.unsqueeze(-1) * out.to(torch.float32).unsqueeze(1)
-        return (y + residual.to(torch.float32)).to(out.dtype)
-
 
 def _load_pre_gate_rows(param: torch.Tensor, loaded: torch.Tensor) -> None:
     """The checkpoint's `hc_head` gates into the pre-gate rows of an `HCPre`
@@ -489,14 +476,17 @@ class FlashDecoderLayer(nn.Module):
         the addition fuse into the next iHC mix.
         """
         if self.engram_layer is not None:
-            streams = hidden.view(hidden.shape[0], -1, self.hidden_size)
-            if pending is not None:
-                streams = HCLayer.add(streams, pending)
-                pending = None
+            # Engram layers follow layer 0, so a block output is pending.
+            assert pending is not None
+            out, post, out_norm = pending
             start, end = self.engram_columns
-            live = engram_inputs[:, -1:].unsqueeze(-1)
-            streams = self.engram_layer(streams, engram_inputs[:, start:end], live)
-            hidden = streams.flatten(1)
+            hidden = self.engram_layer(
+                hidden,
+                (out, post, out_norm.weight),
+                engram_inputs[:, start:end],
+                engram_inputs[:, -1:],
+            )
+            pending = None
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
         x = self.self_attn(positions, x, normalize=False)
         hidden, x, post = self.hc_mlp_layer.mix(

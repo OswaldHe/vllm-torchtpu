@@ -49,6 +49,9 @@ The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
   the pre/post gates, the weighted reduction and the block's RMSNorm in one
   pass. With pre gates only it is also the head that merges the streams
   before the final norm.
+- `engram.py`: Engram's device side: the per-head norm and projection of the
+  gathered table rows, and, after their all-reduce, the gated update of the
+  streams (with the previous block's output added first).
 It also uses four shared Pallas kernels: `kernels/mla/prologue.py` runs an
 attention layer's projections, norms, RoPE and key absorption up to the MLA
 kernel's inputs, `kernels/mla/gated_output.py` runs its W_UV up-projection,
