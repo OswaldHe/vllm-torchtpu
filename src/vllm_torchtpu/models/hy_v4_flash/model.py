@@ -23,7 +23,9 @@ text modality:
   sliding-window (512) or IndexPool-selected (2048) positions.
 - MLP: dense SwiGLU on layer 0, else a latent MoE (512 experts, top-16,
   sigmoid routing with a correction bias, clamped SwiGLU, 1536-dim latent)
-  plus a shared expert; both followed by a sandwich RMSNorm.
+  plus a shared expert; both followed by a sandwich RMSNorm. The dense
+  SwiGLUs (layer 0, the shared experts) run `kernels/swiglu_mlp.py` when
+  their weights are bf16.
 - Engram (`engram.py`) on 4 layers, host-offloaded.
 
 The vision tower and the DFly draft layers in the checkpoint are skipped.
@@ -42,6 +44,7 @@ from torch import nn
 from torch.tpu import pallas
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -54,12 +57,18 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
-from vllm_torchtpu.models.hy_v4_flash.attention import HyFlashAttention, quant_or_none
+from vllm_torchtpu.models.hy_v4_flash.attention import (
+    HyFlashAttention,
+    keeps_unquantized_weights,
+    quant_or_none,
+)
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
 
@@ -299,12 +308,65 @@ class HCHead(nn.Module):
         return y.to(x.dtype)
 
 
+@functools.cache
+def _swiglu_mlp_op():
+    """The fused SwiGLU MLP op (`kernels/swiglu_mlp.py`)."""
+
+    def run(x: jax.Array, w_gate_up: jax.Array, w_down: jax.Array) -> jax.Array:
+        return swiglu_mlp_kernel.swiglu_mlp(x, w_gate_up, w_down)
+
+    op = pallas.jax_op("pallas::swiglu_mlp", run)
+    op.register_fake(lambda x, w_gate_up, w_down: torch.empty_like(x))
+    return op
+
+
+class FlashGatedMLP(GatedMLP):
+    """A SwiGLU `GatedMLP` that runs as one Pallas kernel when its linears keep
+    bf16 weights (chips without an FP8 MXU); the kernel reads them in vLLM's
+    `[out, in]` layout."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        hidden_act: str,
+        *,
+        quant_config,
+        prefix: str,
+        reduce_results: bool = True,
+    ) -> None:
+        super().__init__(
+            hidden_size,
+            intermediate_size,
+            hidden_act,
+            quant_config=quant_config,
+            prefix=prefix,
+            reduce_results=reduce_results,
+        )
+        linears = (self.gate_up_proj, self.down_proj)
+        self.fused = hidden_act == "silu" and keeps_unquantized_weights(*linears)
+        if self.fused:
+            for linear in linears:
+                setattr(linear, KEEP_VLLM_LAYOUT_ATTR, True)
+            self._op = _swiglu_mlp_op()
+
+    def forward(
+        self, hidden_states: torch.Tensor, sequence_parallel: bool = False
+    ) -> torch.Tensor:
+        if not self.fused or sequence_parallel:
+            return super().forward(hidden_states, sequence_parallel)
+        out = self._op(hidden_states, self.gate_up_proj.weight, self.down_proj.weight)
+        if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+            out = tensor_model_parallel_all_reduce(out)
+        return out
+
+
 class DenseFeedForward(nn.Module):
     """Layer 0's dense SwiGLU (not clamped) with the sandwich post-norm."""
 
     def __init__(self, config: HYV4FlashTextConfig, quant_for, prefix: str) -> None:
         super().__init__()
-        self.mlp = GatedMLP(
+        self.mlp = FlashGatedMLP(
             config.hidden_size,
             config.intermediate_size,
             config.hidden_act,
@@ -331,7 +393,7 @@ class FlashMoE(nn.Module):
         super().__init__()
         shared = None
         if config.n_shared_experts:
-            shared = GatedMLP(
+            shared = FlashGatedMLP(
                 config.hidden_size,
                 config.moe_intermediate_size * config.n_shared_experts,
                 config.hidden_act,

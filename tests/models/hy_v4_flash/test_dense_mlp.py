@@ -1,0 +1,49 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU test of the dense SwiGLU MLP op (layer 0, the shared experts) against
+the unfused PyTorch math: `[out, in]` linears around vLLM's `SiluAndMul`."""
+
+import pytest
+import torch
+from vllm.model_executor.layers.activation import SiluAndMul
+
+pytestmark = pytest.mark.tpu_test
+
+HIDDEN, INTER = 1024, 192
+
+
+def _proj(x, weight):
+    return (x.float() @ weight.float().T).bfloat16()
+
+
+def test_fused_swiglu_op_matches_the_unfused_math():
+    from vllm_torchtpu.models.hy_v4_flash.model import _swiglu_mlp_op
+
+    gen = torch.Generator().manual_seed(0)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(shape, generator=gen) * scale).bfloat16()
+
+    x = randn(48, HIDDEN)
+    w_gate_up = randn(2 * INTER, HIDDEN, scale=HIDDEN**-0.5)
+    w_down = randn(HIDDEN, INTER, scale=INTER**-0.5)
+
+    got = _swiglu_mlp_op()(x.to("tpu"), w_gate_up.to("tpu"), w_down.to("tpu"))
+
+    want = _proj(SiluAndMul.forward_native(_proj(x, w_gate_up)), w_down)
+    got = got.cpu().float()
+    assert got.shape == want.shape
+    # An intermediate rounded the other way, carried through down_proj.
+    tol = 2.0**-6 * want.float().abs().max().item()
+    torch.testing.assert_close(got, want.float(), rtol=0, atol=tol)
