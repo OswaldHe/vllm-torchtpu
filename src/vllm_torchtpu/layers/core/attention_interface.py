@@ -14,7 +14,7 @@
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, Literal, cast, overload
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -1020,18 +1020,6 @@ def sparse_mla_write_kv_shard(
     )
 
 
-@overload
-def sparse_mla_attention(
-    *args: Any, return_lse: Literal[True], **kwargs: Any
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]: ...
-
-
-@overload
-def sparse_mla_attention(
-    *args: Any, return_lse: Literal[False] = False, **kwargs: Any
-) -> tuple[jax.Array, jax.Array, jax.Array]: ...
-
-
 def sparse_mla_attention(
     ql_nope: jax.Array,
     q_pe: jax.Array,
@@ -1052,11 +1040,7 @@ def sparse_mla_attention(
     *,
     allow_masked_dense: bool = False,
     sparsecore_gather_ring: bool = True,
-    return_lse: bool = False,
-) -> (
-    tuple[jax.Array, jax.Array, jax.Array]
-    | tuple[jax.Array, jax.Array, jax.Array, jax.Array]
-):
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Sharded wrapper for the GLM-5.2 sparse (DSA) MLA Pallas kernel.
 
     Args:
@@ -1084,16 +1068,12 @@ def sparse_mla_attention(
         the layer compiles only the original sparse call.
       sparsecore_gather_ring: Whether the SparseCore KV gather uses its DMA
         ring; false serves it with the nested `emit_pipeline` gather.
-      return_lse: Also return each (token, head)'s natural-log log-sum-exp
-        of the scaled scores, f32 `[num_tokens, num_heads]` (for attention
-        sinks). Not supported with `allow_masked_dense`.
 
     Returns:
       A tuple containing:
         - The updated `kv_cache_nope`.
         - The updated `kv_cache_rope`.
         - The sparse attention output (`[num_tokens, num_heads, lkv_dim]`).
-        - With `return_lse`, the log-sum-exp (`[num_tokens, num_heads]`).
 
     Contract notes:
       * By default (`TPU_MLA_SPARSE_SPLIT_Q=0`), the kernel takes a single
@@ -1143,10 +1123,6 @@ def sparse_mla_attention(
         cache_spec,  # updated nope cache
         cache_spec,  # updated rope cache
     )
-    if return_lse:
-        if allow_masked_dense:
-            raise ValueError("return_lse is not supported with masked-dense MLA")
-        out_specs = (*out_specs, P(None, None))  # lse (T, N)
 
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     if nope_spec.layout is not rope_spec.layout:
@@ -1220,23 +1196,17 @@ def sparse_mla_attention(
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
             cache_layout=cache_layout,
-            return_lse=return_lse,
             **chunk_kwargs,
             **split_kwargs,
         )
-        lse = None
-        if return_lse:
-            output, lse = output
 
         lkv_dim = ql_nope.shape[-1]
         # On the concat path, the kernel's output is lkv_dim + rope_dim wide
         # (on the split-q path it is already lkv_dim wide); drop any rope tail
         # before the W_UV projection.
-        if return_lse:
-            return output[..., :lkv_dim], kv_cache_nope, kv_cache_rope, lse
         return output[..., :lkv_dim], kv_cache_nope, kv_cache_rope
 
-    results = jax.jit(
+    output, new_kv_cache_nope, new_kv_cache_rope = jax.jit(
         shard_map.shard_map(
             _sparse_mla_ragged_paged_attention,
             mesh=mesh,
@@ -1257,10 +1227,6 @@ def sparse_mla_attention(
         query_start_loc,
         request_distribution,
     )
-    if return_lse:
-        output, new_kv_cache_nope, new_kv_cache_rope, lse = results
-        return new_kv_cache_nope, new_kv_cache_rope, output, lse
-    output, new_kv_cache_nope, new_kv_cache_rope = results
     return new_kv_cache_nope, new_kv_cache_rope, output
 
 
