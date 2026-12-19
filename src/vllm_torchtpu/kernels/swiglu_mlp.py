@@ -1,0 +1,112 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A dense SwiGLU MLP in one TensorCore kernel:
+
+    g, u = x @ W_gate_up.T                  (the gate rows, then the up rows)
+    out  = (silu(g) * u) @ W_down.T
+
+with `g`, `u`, `silu(g)`, the product and `out` each rounded to bf16, as
+vLLM's `SiluAndMul` between two bf16 linears does. On a TP-sharded MLP the
+output is this chip's partial sum.
+
+The weights are whole VMEM operands in vLLM's `[out, in]` layout
+(`MergedColumnParallelLinear` and `RowParallelLinear`), so XLA can prefetch
+them while earlier ops run; token blocks reuse them.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+_NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
+# bf16 rows per sublane tile: the gate / up split must fall on one.
+_BF16_ROWS = 16
+
+
+def _dot_nt(x: jax.Array, w: jax.Array) -> jax.Array:
+    return lax.dot_general(x, w, _NT, preferred_element_type=jnp.float32)
+
+
+def _kernel(x_ref, w_gate_up, w_down, out_ref):
+    inter = w_down.shape[1]
+    x = x_ref[...]
+    gate = _dot_nt(x, w_gate_up[:inter, :]).astype(jnp.bfloat16)
+    up = _dot_nt(x, w_gate_up[inter:, :]).astype(jnp.bfloat16)
+    act = jax.nn.silu(gate.astype(jnp.float32)).astype(jnp.bfloat16)
+    hidden = (act.astype(jnp.float32) * up.astype(jnp.float32)).astype(jnp.bfloat16)
+    out_ref[...] = _dot_nt(hidden, w_down[...]).astype(jnp.bfloat16)
+
+
+@functools.partial(jax.jit, static_argnames=("block_tokens",))
+def swiglu_mlp(
+    x: jax.Array,
+    w_gate_up: jax.Array,
+    w_down: jax.Array,
+    *,
+    block_tokens: int = 256,
+) -> jax.Array:
+    """A SwiGLU MLP (this chip's share of a TP-sharded one).
+
+    Args:
+        x: `[T, D]` bf16 input.
+        w_gate_up: `[2 * I, D]` bf16 gate rows then up rows.
+        w_down: `[D, I]` bf16 down projection.
+        block_tokens: tokens per grid step.
+
+    Returns:
+        `[T, D]` bf16.
+    """
+    num_tokens, hidden = x.shape
+    inter = w_down.shape[1]
+    weights = (w_gate_up, w_down)
+    for a in (x,) + weights:
+        assert a.dtype == jnp.bfloat16, f"swiglu_mlp takes bf16, got {a.dtype}"
+    assert w_gate_up.shape == (2 * inter, hidden), w_gate_up.shape
+    assert w_down.shape == (hidden, inter), w_down.shape
+    if inter % _BF16_ROWS:
+        raise NotImplementedError(
+            f"swiglu_mlp splits the gate and up rows on a {_BF16_ROWS}-row tile; "
+            f"got an intermediate size of {inter}"
+        )
+    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    weight_bytes = sum(w.size * w.dtype.itemsize for w in weights)
+    if weight_bytes > vmem_capacity // 4:
+        raise NotImplementedError(
+            f"swiglu_mlp keeps its weights in VMEM: {weight_bytes / 2**20:.1f} MiB "
+            f"of weights exceed a quarter of the chip's "
+            f"{vmem_capacity / 2**20:.0f} MiB; shard the MLP over more chips"
+        )
+    block = min(block_tokens, num_tokens)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    rows = pl.BlockSpec((block, hidden), lambda i: (i, 0))
+    return pl.pallas_call(
+        _kernel,
+        grid=(pl.cdiv(num_tokens, block),),
+        in_specs=[rows, vmem, vmem],
+        out_specs=rows,
+        out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            # The weights (up to a quarter of VMEM) and the token blocks; the
+            # rest stays free for XLA to prefetch the next ops' operands.
+            vmem_limit_bytes=vmem_capacity * 3 // 8,
+        ),
+        name="swiglu_mlp",
+    )(x, *weights)
