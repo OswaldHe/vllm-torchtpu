@@ -216,8 +216,9 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
             )
 
         def fake(hidden, out, post, *args):
+            # `hidden` may be the one embedding stream `[T, d]`.
             return (
-                torch.empty_like(hidden),
+                hidden.new_empty((hidden.shape[0], hc * out.shape[1])),
                 torch.empty_like(out),
                 torch.empty_like(post),
             )
@@ -234,10 +235,10 @@ def _hc_op(config: HYV4FlashTextConfig, add: bool):
             _, x, post = mix(hidden, None, None, hc_fn, hc_scale, hc_base, weight)
             return x, post
 
-        def fake(hidden, *args):  # type: ignore[misc]
+        def fake(hidden, hc_fn, *args):  # type: ignore[misc]
             tokens = hidden.shape[0]
             return (
-                hidden.new_empty((tokens, hidden.shape[1] // hc)),
+                hidden.new_empty((tokens, hc_fn.shape[1] // hc)),
                 hidden.new_empty((tokens, hc), dtype=torch.float32),
             )
 
@@ -307,7 +308,8 @@ class HCLayer(nn.Module):
     def mix(
         self, hidden: torch.Tensor, norm: RMSNorm, pending: Pending | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`HCPre` and `norm` on the streams `[T, hc * d]`, after adding the
+        """`HCPre` and `norm` on the streams `[T, hc * d]` (or the one
+        embedding stream `[T, d]` standing for all of them), after adding the
         previous block's output if pending: (streams, `norm(x)`, post).
         """
         pre = self.hc_pre
@@ -772,7 +774,9 @@ class FlashDecoderLayer(nn.Module):
         engram_inputs: torch.Tensor,
         pending: Pending | None,
     ) -> tuple[torch.Tensor, Pending]:
-        """One layer on the streams `[T, hc * d]`.
+        """One layer on the streams `[T, hc * d]` (the first layer gets the
+        one embedding stream `[T, d]`, which its MLP's iHC mix writes out as
+        the `hc` streams).
 
         `pending` is the previous layer's MLP output, before its RMSNorm, with
         its post gates; this layer's is returned the same way, so the norm and
@@ -809,7 +813,6 @@ class HYV4FlashModel(nn.Module):
         config = _text_config(vllm_config)
         self.config = config
         self.prefix = prefix
-        self.hc_mult = config.hc_mult
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
         )
@@ -892,7 +895,9 @@ class HYV4FlashModel(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
-        hidden = inputs_embeds.repeat(1, self.hc_mult)
+        # The iHC streams start as `hc_mult` copies of the embeddings; the
+        # first layer's iHC kernels read the one stream for all of them.
+        hidden = inputs_embeds
         engram_inputs = self.engram_inputs[: positions.shape[0]]
         pending = None
         for layer in self.layers:
