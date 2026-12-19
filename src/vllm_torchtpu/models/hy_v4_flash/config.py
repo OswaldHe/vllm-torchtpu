@@ -21,7 +21,6 @@ vision tower, which this TPU port does not serve.
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Any
 
 from transformers import PretrainedConfig
@@ -150,6 +149,7 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
       caching could share, so prefix caching is turned off.
     - Only tensor parallelism (with or without expert parallelism) on one
       host is supported.
+    - The Hy4-Flash kernels need the TensorCore sparse-MLA cache layout.
     """
 
     @staticmethod
@@ -163,9 +163,12 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
             raise ValueError("Hy4-Flash on TPU does not support pipeline parallelism")
         if parallel.data_parallel_size != 1:
             raise ValueError("Hy4-Flash on TPU does not support data parallelism")
-        for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
-            if getattr(parallel, name, 1) != 1:
-                raise ValueError(f"Hy4-Flash on TPU requires {name}=1")
+        if parallel.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "Hy4-Flash on TPU requires prefill_context_parallel_size=1"
+            )
+        if parallel.decode_context_parallel_size != 1:
+            raise ValueError("Hy4-Flash on TPU requires decode_context_parallel_size=1")
         if vllm_config.speculative_config is not None:
             raise ValueError("Hy4-Flash on TPU does not support speculative decoding")
         text = vllm_config.model_config.hf_text_config
@@ -176,63 +179,47 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
         heads = (text.engram_max_ngram_size - 1) * text.engram_n_head_per_ngram
         if text.engram_layer_ids and tp > heads:
             raise ValueError("Engram needs at least one hash head per TP rank")
-        _default_sparse_mla_layout()
-        _default_onehot_moe_permute(
-            vllm_config.scheduler_config.max_num_seqs * text.num_experts_per_tok
-        )
-        _default_skip_padded_moe_tokens()
-        _default_tensorcore_only()
+        _check_cache_layout()
+        _warn_on_slower_moe_settings()
         # Each worker's threads run on its chip's NUMA node after warmup, next
         # to its Engram tables (`engram.node_local_buffer`). A default only:
         # `tpu_cpu_pinning: false` still turns it off.
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
 
 
-def _default_onehot_moe_permute(decode_routes: int) -> None:
-    """Permute and combine the routed tokens of decode-only steps with one-hot
-    matmuls on the TensorCore instead of SparseCore gathers: up to
-    `max_num_seqs * top_k` routed rows, they cost less (1k/1k at concurrency
-    1: 7.58 instead of 8.05 ms per output token). Larger prefill steps keep
-    the gathers. Runs before the engine processes start, so they inherit it.
-    """
-    os.environ.setdefault("ONEHOT_MOE_PERMUTE_THRESHOLD", str(decode_routes))
-
-
-def _default_skip_padded_moe_tokens() -> None:
-    """Drop the routes of the step's padding rows from the routed experts.
-
-    A decode step pads its tokens to the next bucket (16 rows at concurrency
-    1), and the padding rows otherwise route to real experts, whose FP8
-    weights the grouped matmul then reads (1k/1k at concurrency 1: 6.91
-    instead of 7.17 ms per output token). Runs before the engine processes
-    start, so they inherit it.
-    """
-    os.environ.setdefault("TPU_MOE_SKIP_PADDED_TOKENS", "1")
-
-
-def _default_tensorcore_only() -> None:
-    """Move the prefill MoE steps' routed rows with the TensorCore blockwise
-    one-hot kernels instead of SparseCore gathers (`USE_MOE_SPARSE_CORE=0`,
-    see `fused_moe_gmm`); on a v6e they are also faster. Runs before the
-    engine processes start, so they inherit the variable; an explicit setting
-    wins.
-    """
-    os.environ.setdefault("USE_MOE_SPARSE_CORE", "0")
-
-
-def _default_sparse_mla_layout() -> None:
-    """Allocate the sparse-MLA caches in the TensorCore layout, which the
-    Hy4-Flash kernels (`kernels/hy_v4_flash`) read and write.
-
-    Runs before the engine processes start, so they inherit the variables.
-    """
+def _check_cache_layout() -> None:
+    """The Hy4-Flash kernels (`kernels/hy_v4_flash`) read and write the
+    sparse-MLA caches in the TensorCore layout only."""
     from vllm_torchtpu import envs
 
-    for name in ("TPU_SPARSE_MLA_NOPE_LAYOUT", "TPU_SPARSE_MLA_ROPE_LAYOUT"):
-        os.environ.setdefault(name, "tensorcore")
     layouts = (envs.TPU_SPARSE_MLA_NOPE_LAYOUT, envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
     if layouts != ("tensorcore", "tensorcore"):
         raise ValueError(
-            "Hy4-Flash needs the tensorcore sparse-MLA cache layouts, got "
-            f"TPU_SPARSE_MLA_NOPE_LAYOUT/ROPE_LAYOUT={layouts}"
+            "Hy4-Flash on TPU needs the TensorCore sparse-MLA cache layout: set "
+            "TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore and "
+            f"TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore (got {layouts})."
+        )
+
+
+def _warn_on_slower_moe_settings() -> None:
+    """Name the MoE settings that the routed experts are faster with.
+
+    Without them the experts still compute the same result: the padding rows
+    of a decode step route to real experts, whose FP8 weights the grouped
+    matmul then reads, and EP moves the routed rows with SparseCore gathers.
+    """
+    from vllm_torchtpu import envs
+
+    missing = []
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        missing.append("TPU_MOE_SKIP_PADDED_TOKENS=1 (skips the padding rows' routes)")
+    if envs.USE_MOE_SPARSE_CORE:
+        missing.append(
+            "USE_MOE_SPARSE_CORE=0 (moves the routed rows on the TensorCore, "
+            "faster on v6e)"
+        )
+    if missing:
+        logger.warning_once(
+            "Hy4-Flash: the routed experts run slower without %s.",
+            " and ".join(missing),
         )

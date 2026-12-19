@@ -16,6 +16,7 @@
 Start the server first, for example Hy4-Flash on a TPU v6e-8:
 
     TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore \\
+    USE_MOE_SPARSE_CORE=0 TPU_MOE_SKIP_PADDED_TOKENS=1 \\
     vllm serve tencent/Hy4-flash-FP8 \\
         --tensor-parallel-size 8 --enable-expert-parallel \\
         --kv-cache-dtype fp8 --no-enable-prefix-caching \\

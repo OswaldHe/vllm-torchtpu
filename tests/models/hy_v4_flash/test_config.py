@@ -11,20 +11,59 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash config hook: the environment defaults it sets."""
+"""Hy4-Flash config hook: the settings it checks and the ones it names."""
 
-import os
+import pytest
 
 from vllm_torchtpu.models.hy_v4_flash import config
 
 
-def test_moe_runs_without_sparse_core_by_default(monkeypatch):
-    monkeypatch.delenv("USE_MOE_SPARSE_CORE", raising=False)
-    config._default_tensorcore_only()
-    assert os.environ["USE_MOE_SPARSE_CORE"] == "0"
+@pytest.mark.parametrize(
+    ("nope", "rope"),
+    [("sparsecore", "tensorcore"), ("tensorcore", "sparsecore"), (None, None)],
+)
+def test_rejects_a_cache_layout_the_kernels_cannot_read(monkeypatch, nope, rope):
+    for name, value in (
+        ("TPU_SPARSE_MLA_NOPE_LAYOUT", nope),
+        ("TPU_SPARSE_MLA_ROPE_LAYOUT", rope),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match="TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore"):
+        config._check_cache_layout()
 
 
-def test_explicit_sparse_core_setting_wins(monkeypatch):
-    monkeypatch.setenv("USE_MOE_SPARSE_CORE", "1")
-    config._default_tensorcore_only()
-    assert os.environ["USE_MOE_SPARSE_CORE"] == "1"
+def test_accepts_the_tensorcore_cache_layout(monkeypatch):
+    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
+    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
+    config._check_cache_layout()
+
+
+@pytest.mark.parametrize(
+    ("skip", "sparse_core", "named"),
+    [
+        (None, None, ["TPU_MOE_SKIP_PADDED_TOKENS=1", "USE_MOE_SPARSE_CORE=0"]),
+        ("1", "1", ["USE_MOE_SPARSE_CORE=0"]),
+        ("0", "0", ["TPU_MOE_SKIP_PADDED_TOKENS=1"]),
+        ("1", "0", []),
+    ],
+)
+def test_names_the_missing_moe_settings(monkeypatch, skip, sparse_core, named):
+    for name, value in (
+        ("TPU_MOE_SKIP_PADDED_TOKENS", skip),
+        ("USE_MOE_SPARSE_CORE", sparse_core),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    warnings = []
+    monkeypatch.setattr(
+        config.logger, "warning_once", lambda msg, *a: warnings.append(msg % a)
+    )
+    config._warn_on_slower_moe_settings()
+    assert len(warnings) == (1 if named else 0)
+    for setting in named:
+        assert setting in warnings[0]

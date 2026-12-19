@@ -14,11 +14,9 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
 - `config.py`: `HYV4FlashConfig` (the checkpoint's top-level config; vLLM
   0.34 has no `hy_v4_flash` config) and `TPUHYV4FlashConfig`, which turns off
   prefix caching, rejects unsupported parallelism, pins each worker's threads
-  to its chip's NUMA node (`tpu_cpu_pinning`), and sets environment defaults
-  for the kernels below: the TensorCore sparse-MLA cache layout, one-hot MoE
-  permutation for decode-sized steps, TensorCore route moves for larger MoE
-  steps (`USE_MOE_SPARSE_CORE=0`), and padded-token skipping in the routed
-  experts.
+  to its chip's NUMA node (`tpu_cpu_pinning`), requires the TensorCore
+  sparse-MLA cache layout the kernels below read, and warns when the routed
+  experts run without the faster MoE settings of the serving command.
 - `attention.py`: gated MLA with learnable sinks on every layer.
   Sliding-window layers attend to their last 512 positions, DSA layers to the
   positions IndexPool selects (top-511 groups of 4 plus the unfinished tail).
@@ -54,18 +52,27 @@ The Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 The MoE layers use shared Pallas kernels: `gmm_v2` for the FP8 routed
 experts, `kernels/router_topk.py` for the top-16 selection (it also reads the
 selected experts' weights), and `kernels/megablox/moe_onehot_permute.py` to
-move the routed rows of prefill-sized steps. Nothing runs on the SparseCores.
+move the routed rows of prefill-sized steps. With the serving command below
+nothing runs on the SparseCores.
 
 ## Serving
 
 On a TPU v6e-8:
 
 ```bash
+TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore \
+USE_MOE_SPARSE_CORE=0 TPU_MOE_SKIP_PADDED_TOKENS=1 \
 vllm serve tencent/Hy4-flash-FP8 \
   --tensor-parallel-size 8 --enable-expert-parallel --enable-ep-weight-filter \
   --kv-cache-dtype fp8 --no-enable-prefix-caching \
   --max-model-len 10240 --max-num-batched-tokens 1024 --max-num-seqs 64
 ```
+
+The two layout variables are required: the Hy4-Flash kernels read and write
+the sparse-MLA caches in the TensorCore layout only. The other two are faster:
+`TPU_MOE_SKIP_PADDED_TOKENS=1` drops the routes of a step's padding rows from
+the routed experts, and `USE_MOE_SPARSE_CORE=0` moves the routed rows of EP
+steps with the TensorCore kernels instead of SparseCore gathers.
 
 `examples/hy4_flash_chat.py` is an interactive chat client for the server
 (`/think` toggles `reasoning_effort` between `no_think` and `high`).
