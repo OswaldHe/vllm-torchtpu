@@ -287,7 +287,7 @@ class HyFlashMLA(VllmTPUMLAAttention):
         mask_words: torch.Tensor | None,
         sinks: torch.Tensor,
     ) -> torch.Tensor:
-        """`[T, heads * v_head_dim]` attention output.
+        """`[T, heads, kv_lora_rank]` latent attention output.
 
         Args:
             ql_nope: `[T, heads, kv_lora_rank]` absorbed queries.
@@ -299,14 +299,9 @@ class HyFlashMLA(VllmTPUMLAAttention):
             sinks: `[heads]` f32 sink logits.
         """
         attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
-        num_tokens = ql_nope.shape[0]
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
             # Memory probe before the cache is bound.
-            template = ql_nope.flatten(1)[:, :1].expand(
-                -1, self.num_heads * self.v_head_dim
-            )
-            return torch.ones_like(template)
-        input_dtype = ql_nope.dtype
+            return torch.ones_like(ql_nope)
         op = self.__dict__["_flash_op"]
         nope_cache, rope_cache = kv_cache
         args = [
@@ -327,10 +322,16 @@ class HyFlashMLA(VllmTPUMLAAttention):
         new_nope, new_rope, out = op(*args)
         nope_cache.copy_(new_nope)
         rope_cache.copy_(new_rope)
+        return out
+
+    def up_project(self, out: torch.Tensor) -> torch.Tensor:
+        """`[T, heads * v_head_dim]` from the latent `[T, heads, kv_lora_rank]`
+        attention output."""
+        input_dtype = out.dtype
         out = torch.bmm(out.transpose(0, 1), self.W_UV.to(input_dtype))
         if hasattr(self, "W_UV_scale"):
             out = out * self.W_UV_scale
-        return out.transpose(0, 1).to(input_dtype).reshape(num_tokens, -1)
+        return out.transpose(0, 1).to(input_dtype).flatten(1)
 
 
 def _load_sink(param: torch.Tensor, loaded: torch.Tensor) -> None:
@@ -707,6 +708,7 @@ class HyFlashAttention(nn.Module):
         out = self.mla_attn.forward_with_sinks(
             ql_nope, q_pe, kv_c, k_pe, words, self.learnable_sink_param
         )
+        out = self.mla_attn.up_project(out)
         gate = self.linear_gate(hidden_states)[0]
         out = (out.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))).to(
             hidden_states.dtype
