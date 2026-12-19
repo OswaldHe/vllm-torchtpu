@@ -79,15 +79,28 @@ for oneshot, rows, cols in cases:
 # Its layouts: [32, 2048] in 16 column blocks of 2 row pieces, [32, 8192] in
 # 16 column blocks of 4 column pieces, [64, 1536] in 4 x 4 blocks and
 # [256, 384] in 16 row blocks, unsplit.
+# With a 400 KiB VMEM budget, [64, 2048] is reduced in 2 row chunks and
+# [64, 4096] in 4, one ring pass each.
 ring = (0, 2, 4, 6, 7, 5, 3, 1)
-ring_cases = ((32, 2048), (32, 8192), (64, 1536), (256, 384))
-assert [all_reduce.ring_layout(r, c, n) for r, c in ring_cases] == [
+budget = all_reduce.RING_VMEM_BUDGET
+small = 400 * 1024
+ring_cases = (
+    (32, 2048, budget),
+    (32, 8192, budget),
+    (64, 1536, budget),
+    (256, 384, budget),
+    (64, 2048, small),
+    (64, 4096, small),
+)
+assert [all_reduce.ring_layout(r, c, n) for r, c, _ in ring_cases[:4]] == [
     (1, 16, 16, 128, 2),
     (1, 16, 32, 128, 4),
     (4, 4, 16, 384, 1),
     (16, 1, 16, 384, 1),
 ]
-for rows, cols in ring_cases:
+chunks = [all_reduce.ring_chunks(r, c, n, 2, b) for r, c, b in ring_cases]
+assert chunks == [1, 1, 1, 1, 2, 4], chunks
+for rows, cols, vmem_budget in ring_cases:
     x = jax.random.normal(jax.random.key(rows), (n * rows, cols), jnp.float32)
     x = x.astype(jnp.bfloat16)
     want = np.asarray(x.astype(jnp.float32).reshape(n, rows, cols).sum(0))
@@ -97,6 +110,7 @@ for rows, cols in ring_cases:
         num_devices=n,
         ring=ring,
         collective_id=0,
+        vmem_budget=vmem_budget,
         interpret=True,
     )
     run = jax.jit(

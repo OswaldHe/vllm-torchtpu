@@ -40,7 +40,11 @@ the ring into every device's output. Each block moves in up to 8 pieces, each
 forwarded as soon as it arrives and is summed, so the hops overlap. The
 running sums travel as the input dtype (bf16), rounded at each hop as XLA's
 ring all-reduce rounds them; the all-gather copies one device's result to
-all, so all get the same result.
+all, so all get the same result. The buffers take 2.75 times the tensor in
+VMEM. A tensor over the VMEM budget is reduced in row chunks, one ring pass
+each: it stays in HBM, the first hop of a pass sends from there, and the
+pieces a device adds are loaded into VMEM in the order the steps use them,
+so the loads overlap the hops.
 """
 
 from __future__ import annotations
@@ -58,9 +62,12 @@ from vllm_torchtpu.kernels.collectives import util
 _LANES = 128
 # bf16 rows of one (16, 128) tile: a two-shot block starts on one.
 _ROW_TILE = 16
-# Pieces per ring block. 8 needs 2 * 2 * 7 * 8 receive semaphores at 8
-# devices, which with the rest fits the chip's 512.
+# Pieces per ring block. 8 needs 2 * 2 * 7 * 8 receive and 2 * 7 * 8 load
+# semaphores at 8 devices, which with the rest fits the chip's 512.
 _MAX_RING_PIECES = 8
+# VMEM for the ring's buffers (2.75 times the rows reduced at once).
+RING_VMEM_BUDGET = 48 * 1024 * 1024
+_MAX_RING_CHUNKS = 16
 _HBM = pl.BlockSpec(memory_space=pltpu.HBM)
 _MESH = pl.DeviceIdType.MESH
 
@@ -245,22 +252,35 @@ def ring_layout(rows: int, cols: int, n: int) -> tuple[int, ...] | None:
     return row_splits, col_splits, height, width, 1
 
 
-def _ring_kernel(
-    x_ref,
-    o_hbm,
-    recv,
-    acc,
-    recv_sems,
-    send_sems,
-    local_sems,
-    *,
-    axis_name,
-    n,
-    ring,
-    layout,
-):
+def ring_chunks(
+    rows: int, cols: int, n: int, itemsize: int, budget: int = RING_VMEM_BUDGET
+) -> int | None:
+    """The fewest row chunks (a power of two) whose ring buffers fit in
+    `budget` bytes of VMEM and that each have a `ring_layout`; None if no
+    count up to 16 does."""
+    chunks = 1
+    while chunks <= _MAX_RING_CHUNKS:
+        if rows % chunks == 0:
+            part = rows // chunks
+            buffers = part * cols * itemsize * (1 + 2 * (n - 1) / n)
+            if buffers <= budget and ring_layout(part, cols, n) is not None:
+                return chunks
+        chunks *= 2
+    return None
+
+
+def _ring_kernel(x_in, o_hbm, *scratch, axis_name, n, ring, layout, chunks):
+    # One pass reads the whole input from VMEM. In row chunks the input
+    # stays in HBM and each pass stages the pieces it adds in `x_ref`.
+    staged = chunks > 1
+    if staged:
+        x_ref, recv, acc, recv_sems, send_sems, local_sems, load_sems = scratch
+    else:
+        recv, acc, recv_sems, send_sems, local_sems = scratch
+        x_ref, load_sems = x_in, None
     row_splits, col_splits, piece_h, piece_w, pieces = layout
-    block_h = x_ref.shape[0] // row_splits
+    chunk_rows = x_ref.shape[0]
+    block_h = chunk_rows // row_splits
     block_w = x_ref.shape[1] // col_splits
     me = lax.axis_index(axis_name)
     position = {device: k for k, device in enumerate(ring)}
@@ -268,13 +288,12 @@ def _ring_kernel(
     right = _lookup(pos, tuple(ring[(k + 1) % n] for k in range(n)))
     left = _lookup(pos, tuple(ring[(k - 1) % n] for k in range(n)))
     peers = (right, left)
-    # Only the neighbours write into this device's buffers.
-    util.local_barrier(left, right, double_barrier=True)
 
-    def piece(ref, d, c, k):
-        """Piece `k` of the block of ring direction `d` and chunk `c`."""
+    def piece(ref, d, c, k, row=0):
+        """Piece `k` of the block of ring direction `d` and chunk `c`, rows
+        counted from `row`."""
         b = d * n + c
-        row = (b // col_splits) * block_h
+        row = row + (b // col_splits) * block_h
         col = lax.rem(b, col_splits) * block_w
         if piece_h != block_h:
             row = row + k * piece_h
@@ -305,47 +324,79 @@ def _ring_kernel(
             device_id_type=_MESH,
         )
 
-    def ag_send(d, s, k):
-        out = piece(o_hbm, d, ag(d, s), k)
-        remote(acc.at[d, n - 2, k] if s == 0 else out, out, d, 1, s, k).start()
-
-    def reduced(d, k):
-        """This device's reduced piece into its own output."""
+    def mine(d, s, k, first_row):
+        """This device's piece of step `s` into VMEM, for the sum."""
+        assert load_sems is not None
+        c = rs(d, s + 1)
         return pltpu.make_async_copy(
-            acc.at[d, n - 2, k], piece(o_hbm, d, ag(d, 0), k), local_sems.at[d]
+            piece(x_in, d, c, k, first_row),
+            piece(x_ref, d, c, k),
+            load_sems.at[d, s, k],
         )
 
-    for d in (0, 1):
-        for k in range(pieces):
-            remote(piece(x_ref, d, rs(d, 0), k), recv.at[d, 0, k], d, 0, 0, k).start()
-    for s in range(n - 1):
-        for k in range(pieces):
-            for d in (0, 1):
-                remote(recv.at[d, s, k], recv.at[d, s, k], d, 0, s, k).wait_recv()
-                mine = piece(x_ref, d, rs(d, s + 1), k)[...].astype(jnp.float32)
-                total = recv[d, s, k].astype(jnp.float32) + mine
-                acc[d, s, k] = total.astype(acc.dtype)
-                if s < n - 2:
-                    remote(
-                        acc.at[d, s, k], recv.at[d, s + 1, k], d, 0, s + 1, k
-                    ).start()
-                else:
-                    reduced(d, k).start()
-                    ag_send(d, 0, k)
-    for s in range(n - 1):
-        for k in range(pieces):
-            for d in (0, 1):
-                out = piece(o_hbm, d, ag(d, s + 1), k)
-                remote(out, out, d, 1, s, k).wait_recv()
-                if s < n - 2:
-                    ag_send(d, s + 1, k)
-    for d in (0, 1):
-        for k in range(pieces):
-            reduced(d, k).wait()
+    def output(d, c, k, first_row):
+        return piece(o_hbm, d, c, k, first_row)
+
+    def ag_send(d, s, k, first_row):
+        out = output(d, ag(d, s), k, first_row)
+        src = acc.at[d, n - 2, k] if s == 0 else out
+        remote(src, out, d, 1, s, k).start()
+
+    def reduced(d, k, first_row):
+        """This device's reduced piece into its own output."""
+        return pltpu.make_async_copy(
+            acc.at[d, n - 2, k], output(d, ag(d, 0), k, first_row), local_sems.at[d]
+        )
+
+    for chunk in range(chunks):
+        first_row = chunk * chunk_rows
+        # Staged, the pieces to add load in the order the steps use them
+        # while the first hop goes out straight from HBM; the previous pass
+        # has finished reading the VMEM copy.
+        if staged:
             for s in range(n - 1):
-                remote(recv.at[d, s, k], recv.at[d, s, k], d, 0, s, k).wait_send()
-                out = piece(o_hbm, d, ag(d, s), k)
-                remote(out, out, d, 1, s, k).wait_send()
+                for k in range(pieces):
+                    for d in (0, 1):
+                        mine(d, s, k, first_row).start()
+        if chunk == 0:
+            # Only the neighbours write into this device's buffers. A later
+            # pass needs no barrier: the previous one ended with every piece
+            # gathered, so both neighbours had read what was sent to them.
+            util.local_barrier(left, right, double_barrier=True)
+        for d in (0, 1):
+            for k in range(pieces):
+                first = piece(x_in, d, rs(d, 0), k, first_row)
+                remote(first, recv.at[d, 0, k], d, 0, 0, k).start()
+        for s in range(n - 1):
+            for k in range(pieces):
+                for d in (0, 1):
+                    remote(recv.at[d, s, k], recv.at[d, s, k], d, 0, s, k).wait_recv()
+                    if staged:
+                        mine(d, s, k, first_row).wait()
+                    own = piece(x_ref, d, rs(d, s + 1), k)[...].astype(jnp.float32)
+                    total = recv[d, s, k].astype(jnp.float32) + own
+                    acc[d, s, k] = total.astype(acc.dtype)
+                    if s < n - 2:
+                        remote(
+                            acc.at[d, s, k], recv.at[d, s + 1, k], d, 0, s + 1, k
+                        ).start()
+                    else:
+                        reduced(d, k, first_row).start()
+                        ag_send(d, 0, k, first_row)
+        for s in range(n - 1):
+            for k in range(pieces):
+                for d in (0, 1):
+                    out = output(d, ag(d, s + 1), k, first_row)
+                    remote(out, out, d, 1, s, k).wait_recv()
+                    if s < n - 2:
+                        ag_send(d, s + 1, k, first_row)
+        for d in (0, 1):
+            for k in range(pieces):
+                reduced(d, k, first_row).wait()
+                for s in range(n - 1):
+                    remote(recv.at[d, s, k], recv.at[d, s, k], d, 0, s, k).wait_send()
+                    out = output(d, ag(d, s), k, first_row)
+                    remote(out, out, d, 1, s, k).wait_send()
 
 
 def all_reduce_ring_shard(
@@ -355,38 +406,50 @@ def all_reduce_ring_shard(
     *,
     ring: tuple[int, ...],
     collective_id: int,
+    vmem_budget: int = RING_VMEM_BUDGET,
     interpret: bool = False,
 ) -> jax.Array:
     """Inside `shard_map`: `x` `[T, D]` summed over the `num_devices` of the
     mesh axis `axis_name` by a bidirectional ring all-reduce.
 
     `ring` lists the mesh indices in ring order, best with each neighbour one
-    link away. Needs a `ring_layout` of `x`. `collective_id` picks the
-    barrier semaphore: kernels that can run in one program need distinct ids.
+    link away. Needs `ring_chunks` of `x` within `vmem_budget`.
+    `collective_id` picks the barrier semaphore: kernels that can run in one
+    program need distinct ids.
     """
     n = num_devices
     assert sorted(ring) == list(range(n)), ring
     rows, cols = x.shape
-    layout = ring_layout(rows, cols, n)
-    if layout is None:
+    chunks = ring_chunks(rows, cols, n, x.dtype.itemsize, vmem_budget)
+    if chunks is None:
         raise ValueError(f"ring all-reduce cannot split {x.shape} {2 * n} ways")
+    layout = ring_layout(rows // chunks, cols, n)
+    assert layout is not None
+    staged = chunks > 1
     _, _, piece_h, piece_w, pieces = layout
     return pl.pallas_call(
         functools.partial(
-            _ring_kernel, axis_name=axis_name, n=n, ring=tuple(ring), layout=layout
+            _ring_kernel,
+            axis_name=axis_name,
+            n=n,
+            ring=tuple(ring),
+            layout=layout,
+            chunks=chunks,
         ),
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(1,),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            in_specs=[_HBM if staged else pl.BlockSpec(memory_space=pltpu.VMEM)],
             out_specs=_HBM,
             scratch_shapes=[
+                *([pltpu.VMEM((rows // chunks, cols), x.dtype)] if staged else []),
                 pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
                 pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
                 pltpu.SemaphoreType.DMA((2, 2, n - 1, pieces)),
                 pltpu.SemaphoreType.DMA((2, 2)),
                 pltpu.SemaphoreType.DMA((2,)),
+                *([pltpu.SemaphoreType.DMA((2, n - 1, pieces))] if staged else []),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
