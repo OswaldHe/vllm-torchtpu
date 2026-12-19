@@ -99,3 +99,50 @@ def test_hc_mix_matches_reference(add, out_norm):
     np.testing.assert_allclose(new_hidden, want[0], rtol=1 / 128, atol=0)
     np.testing.assert_allclose(new_post, want[2], rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(x, want[1], rtol=2 / 128, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("add", "out_norm"),
+    [(False, False), (True, False), (True, True)],
+    ids=["mix", "add_mix", "norm_add_mix"],
+)
+def test_one_stream_matches_its_repeated_streams(add, out_norm):
+    """One stream `[T, d]` stands for `hc` equal streams, bit for bit."""
+    rng = np.random.default_rng(1)
+    stream = jnp.asarray(rng.standard_normal((TOKENS, DIM)), jnp.bfloat16)
+    out = jnp.asarray(rng.standard_normal((TOKENS, DIM)) * 3, jnp.bfloat16)
+    post = jnp.asarray(rng.uniform(0.0, 2.0, (TOKENS, HC)), jnp.float32)
+    hc_fn = jnp.asarray(rng.standard_normal((2 * HC, HC * DIM)) * 0.02, jnp.float32)
+    scale = jnp.asarray([0.7, 1.3], jnp.float32)
+    base = jnp.asarray(rng.standard_normal(2 * HC), jnp.float32)
+    weight = jnp.asarray(rng.uniform(0.5, 1.5, DIM), jnp.bfloat16)
+    out_weight = jnp.asarray(rng.uniform(0.5, 1.5, DIM), jnp.bfloat16)
+
+    def mix(hidden):
+        return hc.hc_mix(
+            hidden,
+            out if add else None,
+            post if add else None,
+            hc_fn,
+            scale,
+            base,
+            weight,
+            hc_rms_eps=EPS,
+            hc_eps=HC_EPS,
+            magnitude=MAGNITUDE,
+            norm_eps=EPS,
+            out_norm_weight=out_weight if out_norm else None,
+            out_norm_eps=EPS,
+            block_tokens=16,
+            interpret=jax.default_backend() != "tpu",
+        )
+
+    one = [np.asarray(v, np.float32) for v in jax.jit(mix)(stream)]
+    repeated = jnp.tile(stream, (1, HC))
+    want = [np.asarray(v, np.float32) for v in jax.jit(mix)(repeated)]
+    # Without `out` the streams come back as given.
+    np.testing.assert_array_equal(
+        one[0], want[0] if add else np.asarray(stream, np.float32)
+    )
+    np.testing.assert_array_equal(one[1], want[1])
+    np.testing.assert_array_equal(one[2], want[2])
