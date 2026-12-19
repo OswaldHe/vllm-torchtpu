@@ -553,21 +553,11 @@ def _select_kernel(
     cu_ref,  # [S + 1]
     segment_ref,  # [2]: first request, end request
     q_hbm,  # [T, H, 128] bf16
-    weights_ref,  # [T + pad, H] f32 (VMEM)
+    head_weights_ref,  # [T, H] bf16 or f32 (VMEM)
     inv_ref,  # [1, 128]
     signs_ref,  # [128, 128] bf16
     pool_hbm,  # [pages, page_size // 4, 128] bf16
-    words_in,  # aliased
-    words_hbm,  # [T, 1, W] int32
-    q_buf,  # [rows, H, 128] bf16
-    q8_buf,  # [rows * H, 128] bf16
-    w_buf,  # [rows * H, 1] f32
-    key_buf,  # [NBUF, groups_per_page, 128] bf16
-    scores,  # [rows, G] f32
-    out_buf,  # [rows, 1, W] int32
-    items,  # SMEM [2, max_items]: score row, page index within the request
-    sems,  # DMA [2 + NBUF]
-    *,
+    *refs,
     decode: bool,
     rows: int,
     budget: int,
@@ -576,10 +566,37 @@ def _select_kernel(
     """Score and select a block of `rows` tokens.
 
     Decode (`decode=True`, one grid step): every decode request's token, one
-    score row each. Prefill (one grid step per request): the request's
-    tokens in blocks of `rows`, sharing the request's keys.
+    score row each; it makes the `[T, 1, W]` words, writing only those rows.
+    Prefill (one grid step per request): the request's tokens in blocks of
+    `rows`, sharing the request's keys, into the decode call's words (taken
+    aliased, as the first of `refs`).
     """
-    del words_in
+    if not decode:
+        refs = refs[1:]
+    (
+        words_hbm,  # [T, 1, W] int32
+        q_buf,  # [rows, H, 128] bf16
+        q8_buf,  # [rows * H, 128] bf16
+        w_buf,  # [rows * H, 1] f32
+        key_buf,  # [NBUF, groups_per_page, 128] bf16
+        scores,  # [rows, G] f32
+        out_buf,  # [rows, 1, W] int32
+        items,  # SMEM [2, max_items]: score row, page index within the request
+        sems,  # DMA [2 + NBUF]
+        weights_ref,  # [T + pad, H] f32: the head weights, zeros past T
+    ) = refs
+    num_tokens = head_weights_ref.shape[0]
+
+    # Blocks read up to `pad` rows past the last token. The prefill grid
+    # runs in order, so its first step fills the scratch for the rest.
+    @pl.when(pl.program_id(0) == 0)
+    def _():
+        weights_ref[pl.ds(0, num_tokens), :] = head_weights_ref[...].astype(jnp.float32)
+        pad = weights_ref.shape[0] - num_tokens
+        weights_ref[pl.ds(num_tokens, pad), :] = jnp.zeros(
+            (pad, weights_ref.shape[1]), jnp.float32
+        )
+
     num_slots = seq_lens_ref.shape[0]
     pages_per_seq = tables_ref.shape[0] // num_slots
     groups_per_page = pool_hbm.shape[1]
@@ -802,7 +819,8 @@ def select_groups(
     num_bufs: int = 4,
     interpret: bool = False,
 ) -> jax.Array:
-    """`[T, 1, W]` int32 group bits of each token's attended groups.
+    """`[T, 1, W]` int32 group bits of each token's attended groups (rows
+    past the scheduled tokens are left unwritten).
 
     Args:
         query: `[T, H, 128]` bf16 `query_projection(q_c)`.
@@ -845,8 +863,8 @@ def select_groups(
     if prefill_rows % DECODE_ROWS:
         raise ValueError(f"prefill_rows must be a multiple of {DECODE_ROWS}")
     pad = max(prefill_rows, decode_rows)
-    head_weights = jnp.pad(head_weights.astype(jnp.float32), ((0, pad), (0, 0)))
-    words = jnp.zeros((tokens, 1, width), jnp.int32)
+    # The decode call makes the words in HBM, where the MLA kernel reads them.
+    words = None
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     decode_end = distribution[0]
@@ -872,6 +890,7 @@ def select_groups(
             pages_per_seq,
         ),
     ):
+        aliased = () if words is None else (words,)
         words = pl.pallas_call(
             functools.partial(
                 _select_kernel,
@@ -883,7 +902,7 @@ def select_groups(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
                 grid=(grid,),
-                in_specs=[hbm, vmem, vmem, vmem, hbm, hbm],
+                in_specs=[hbm, vmem, vmem, vmem, hbm] + [hbm] * len(aliased),
                 out_specs=hbm,
                 scratch_shapes=[
                     pltpu.VMEM((rows, heads, DIM), jnp.bfloat16),
@@ -894,10 +913,11 @@ def select_groups(
                     pltpu.VMEM((rows, 1, width), jnp.int32),
                     pltpu.SMEM((2, max_items), jnp.int32),
                     pltpu.SemaphoreType.DMA((2 + num_bufs,)),
+                    pltpu.VMEM((tokens + pad, heads), jnp.float32),
                 ],
             ),
-            out_shape=jax.ShapeDtypeStruct(words.shape, jnp.int32),
-            input_output_aliases={9: 0},
+            out_shape=pltpu.HBM((tokens, 1, width), jnp.int32),
+            input_output_aliases={9: 0} if aliased else {},
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
                 vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
@@ -912,6 +932,6 @@ def select_groups(
             query,
             head_weights,
             *common,
-            words,
+            *aliased,
         )
     return words
