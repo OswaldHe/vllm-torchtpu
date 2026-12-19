@@ -35,7 +35,13 @@ An expert sees its tokens one of two ways:
   token count, so it is the choice for up to 64 tokens.
 - gathered: each token's rank among the expert's routes comes from prefix
   counts (matmuls on the 0/1 route matrix), and one-hot bf16 matmuls move
-  the expert's tokens into tiles of 64 rows and its outputs back, exactly.
+  the expert's tokens into tiles of 128 rows and its outputs back, exactly.
+  Moving a tile's outputs back writes every token's row of the f32 sum, so
+  it costs the same whatever the tile's height: with taller tiles an expert
+  with many routes pays it fewer times. At 64 rows a rank whose experts were
+  popular spent most of its time there, and the other ranks waited for it in
+  the all-reduce; at 256 rows the expert matmuls outgrow the weight DMAs
+  they hide behind when the routes are spread evenly.
 
 Either way there is no sort, permutation or combine to do and only the
 result goes to HBM. `kernels/experimental/moe_dense_expert.py` is the dense
@@ -58,8 +64,10 @@ _DMAS_PER_EXPERT = 4
 # Tokens per block of the route-rank prefix counts.
 _RANK_BLOCK = 512
 # Above this many tokens the gathered way is faster at Hy4-Flash's shapes on
-# a v6e (they tie at 64); also its tile height.
+# a v6e (they tie at 64).
 GATHER_ROWS = 64
+# Rows of one gathered tile.
+GATHER_TILE = 128
 # The tokens, gathered tokens and f32 sum stay in VMEM: 26 MiB at 2048 tokens
 # of 1536.
 MAX_TOKENS = 2048
@@ -319,7 +327,7 @@ def dense_expert_moe_w8(
     cols = _block_cols(hidden, inter)
     if gather is None:
         gather = tokens > GATHER_ROWS
-    tile = GATHER_ROWS if gather else None
+    tile = GATHER_TILE if gather else None
     padded_experts = pl.cdiv(experts, _LANES) * _LANES
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)

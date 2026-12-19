@@ -78,8 +78,8 @@ def _inputs(tokens, rank, ranks, seed=0):
 
 
 # 136 and 600 rows are more than one gather tile, and with the CPU shapes'
-# 8 experts more than one tile of one expert's routes; 600 rows are more than
-# one block of the rank prefix counts.
+# 8 experts 600 rows are more than one tile of one expert's routes and more
+# than one block of the rank prefix counts.
 @pytest.mark.parametrize(
     "tokens,live_tokens,gather",
     [
@@ -146,15 +146,16 @@ def test_gathered_matches_dense_exactly():
     np.testing.assert_array_equal(np.asarray(gathered), np.asarray(dense))
 
 
-def test_gathered_fills_whole_tiles():
-    # Every local expert gets exactly one tile of routes, so a route counted
-    # one row late would fall off the last tile.
-    from vllm_torchtpu.kernels.moe_dense_expert_w8 import GATHER_ROWS
+@pytest.mark.parametrize("tiles", [1, 3])
+def test_gathered_fills_whole_tiles(tiles):
+    # Every local expert gets exactly `tiles` tiles of routes, so a route
+    # counted one row late would fall off the last tile.
+    from vllm_torchtpu.kernels.moe_dense_expert_w8 import GATHER_TILE
 
     ranks = 1 if _interpret() else 8
     hidden, inter, experts, topk = _shapes()
     groups = experts // topk
-    tokens = GATHER_ROWS * groups
+    tokens = GATHER_TILE * groups * tiles
     x, _, weights, start, w1, w2, s1, s2 = _inputs(tokens, rank=1 % ranks, ranks=ranks)
     t = jnp.arange(tokens)[:, None]
     ids = (start + (t % groups) * topk + jnp.arange(topk)[None, :]).astype(jnp.int32)
