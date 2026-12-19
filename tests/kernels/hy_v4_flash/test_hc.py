@@ -26,6 +26,9 @@ from vllm_torchtpu.kernels.hy_v4_flash import hc
 
 HC, DIM, TOKENS = 4, 384, 40
 EPS, HC_EPS, MAGNITUDE = 1e-6, 1e-6, 2.0
+# The layer's entries in stacks of 21 layers' copies: its norm weight in the
+# last, partial tile of 16 bf16 rows.
+LAYERS, SCALE_AT, BASE_AT, NORM_AT, OUT_NORM_AT = 21, 5, 2, 18, 3
 
 
 def _bf16(x):
@@ -34,6 +37,16 @@ def _bf16(x):
 
 def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
+
+
+def _stack(entry, index, rng, num=LAYERS, columns=False):
+    """`entry` as entry `index` of a stack of `num` others like it: rows
+    `[num, d]`, or columns `[d, num]`."""
+    stack = (rng.standard_normal((num, len(entry))) + entry.mean()).astype(np.float32)
+    if entry.dtype == ml_dtypes.bfloat16:
+        stack = stack.astype(ml_dtypes.bfloat16)
+    stack[index] = entry
+    return stack.T.copy() if columns else stack
 
 
 def _rms_norm(x, weight):
@@ -73,15 +86,27 @@ def test_hc_mix_matches_reference(add, out_norm):
     base = rng.standard_normal(2 * HC).astype(np.float32)
     weight = _bf16(rng.uniform(0.5, 1.5, DIM))
     out_weight = _bf16(rng.uniform(0.5, 1.5, DIM)) if out_norm else None
+    stacks = [
+        jnp.asarray(_stack(scale, SCALE_AT, rng, columns=True)),
+        jnp.asarray(_stack(base, BASE_AT, rng, columns=True)),
+        jnp.asarray(_stack(weight.astype(ml_dtypes.bfloat16), NORM_AT, rng)),
+    ]
+    indices = [SCALE_AT, BASE_AT, NORM_AT]
+    if out_norm:
+        assert out_weight is not None
+        stacks.append(
+            jnp.asarray(_stack(out_weight.astype(ml_dtypes.bfloat16), OUT_NORM_AT, rng))
+        )
+        indices.append(OUT_NORM_AT)
 
     got = jax.jit(
         lambda *a: hc.hc_mix(
-            *a[:7],
+            *a[:8],
             hc_rms_eps=EPS,
             hc_eps=HC_EPS,
             magnitude=MAGNITUDE,
             norm_eps=EPS,
-            out_norm_weight=None if out_weight is None else a[-1],
+            out_norm_weight=a[8] if out_norm else None,
             out_norm_eps=EPS,
             block_tokens=16,
             interpret=jax.default_backend() != "tpu",
@@ -91,10 +116,9 @@ def test_hc_mix_matches_reference(add, out_norm):
         None if out is None else jnp.asarray(out, jnp.bfloat16),
         None if post is None else jnp.asarray(post),
         jnp.asarray(hc_fn),
-        jnp.asarray(scale),
-        jnp.asarray(base),
-        jnp.asarray(weight, jnp.bfloat16),
-        *([] if out_weight is None else [jnp.asarray(out_weight, jnp.bfloat16)]),
+        *stacks[:3],
+        jnp.asarray(indices, jnp.int32),
+        *stacks[3:],
     )
     want = _reference(hidden, out, post, hc_fn, scale, base, weight, out_weight)
     new_hidden, x, new_post = (np.asarray(v, np.float32) for v in got)
@@ -116,10 +140,12 @@ def test_one_stream_matches_its_repeated_streams(add, out_norm):
     out = jnp.asarray(rng.standard_normal((TOKENS, DIM)) * 3, jnp.bfloat16)
     post = jnp.asarray(rng.uniform(0.0, 2.0, (TOKENS, HC)), jnp.float32)
     hc_fn = jnp.asarray(rng.standard_normal((2 * HC, HC * DIM)) * 0.02, jnp.float32)
-    scale = jnp.asarray([0.7, 1.3], jnp.float32)
-    base = jnp.asarray(rng.standard_normal(2 * HC), jnp.float32)
-    weight = jnp.asarray(rng.uniform(0.5, 1.5, DIM), jnp.bfloat16)
-    out_weight = jnp.asarray(rng.uniform(0.5, 1.5, DIM), jnp.bfloat16)
+    # Stacks of one layer's entries.
+    scale = jnp.asarray([[0.7], [1.3]], jnp.float32)
+    base = jnp.asarray(rng.standard_normal((2 * HC, 1)), jnp.float32)
+    weight = jnp.asarray(rng.uniform(0.5, 1.5, (1, DIM)), jnp.bfloat16)
+    out_weight = jnp.asarray(rng.uniform(0.5, 1.5, (1, DIM)), jnp.bfloat16)
+    indices = jnp.zeros(4 if out_norm else 3, jnp.int32)
 
     def mix(hidden):
         return hc.hc_mix(
@@ -130,6 +156,7 @@ def test_one_stream_matches_its_repeated_streams(add, out_norm):
             scale,
             base,
             weight,
+            indices,
             hc_rms_eps=EPS,
             hc_eps=HC_EPS,
             magnitude=MAGNITUDE,
@@ -152,33 +179,53 @@ def test_one_stream_matches_its_repeated_streams(add, out_norm):
 
 
 @pytest.mark.parametrize("add", [False, True], ids=["mix", "add_mix"])
-def test_gate_scalars_go_straight_to_the_kernel(add):
-    """`hc_scale` and `hc_base` reach the Mosaic call as they are (SMEM
-    scalars), not reshaped or repeated by XLA ops around every call."""
-    f32, bf16 = jnp.float32, jnp.bfloat16
+def test_stacks_go_straight_to_the_kernel(add):
+    """The stacks of scales, biases and norm weights, and the indices,
+    reach the Mosaic call as they are: no XLA op slices the layer's entries
+    out of them around every call."""
+    f32, bf16, i32 = jnp.float32, jnp.bfloat16, jnp.int32
     spec = jax.ShapeDtypeStruct
-    gates = (spec((2 * HC, HC * DIM), f32), spec((2,), f32), spec((2 * HC,), f32))
+    gates = (
+        spec((2 * HC, HC * DIM), f32),
+        spec((2, LAYERS), f32),
+        spec((2 * HC, LAYERS), f32),
+        spec((LAYERS, DIM), bf16),
+        spec((4 if add else 3,), i32),
+    )
     kw = dict(hc_rms_eps=EPS, hc_eps=HC_EPS, magnitude=MAGNITUDE, norm_eps=EPS)
     if add:
         args = (spec((TOKENS, HC * DIM), bf16), spec((TOKENS, DIM), bf16))
-        args += (spec((TOKENS, HC), f32), *gates, spec((DIM,), bf16))
+        args += (spec((TOKENS, HC), f32), *gates, spec((LAYERS, DIM), bf16))
 
-        def fn(hidden, out, post, hc_fn, scale, base, weight):
-            return hc.hc_mix(hidden, out, post, hc_fn, scale, base, weight, **kw)
+        def fn(hidden, out, post, hc_fn, scale, base, weight, indices, out_weight):
+            return hc.hc_mix(
+                hidden,
+                out,
+                post,
+                hc_fn,
+                scale,
+                base,
+                weight,
+                indices,
+                out_norm_weight=out_weight,
+                **kw,
+            )
 
-        scale_arg, base_arg = 4, 5
+        stack_args = (4, 5, 6, 7, 8)
     else:
-        args = (spec((TOKENS, HC * DIM), bf16), *gates, spec((DIM,), bf16))
+        args = (spec((TOKENS, HC * DIM), bf16), *gates)
 
-        def fn(hidden, hc_fn, scale, base, weight):  # type: ignore[misc]
-            return hc.hc_mix(hidden, None, None, hc_fn, scale, base, weight, **kw)
+        def fn(hidden, hc_fn, scale, base, weight, indices):  # type: ignore[misc]
+            return hc.hc_mix(
+                hidden, None, None, hc_fn, scale, base, weight, indices, **kw
+            )
 
-        scale_arg, base_arg = 2, 3
+        stack_args = (2, 3, 4, 5)
     mesh = AbstractMesh(
         (), (), (), abstract_device=AbstractDevice("TPU v6 lite", 1, "tpu")
     )
     with use_abstract_mesh(mesh):
         text = jax.jit(fn).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
     (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", text)
-    assert f"%arg{scale_arg}" in operands.split(", "), operands
-    assert f"%arg{base_arg}" in operands.split(", "), operands
+    for arg in stack_args:
+        assert f"%arg{arg}" in operands.split(", "), (arg, operands)
