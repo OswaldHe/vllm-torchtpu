@@ -181,6 +181,7 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
             vllm_config.scheduler_config.max_num_seqs * text.num_experts_per_tok
         )
         _default_skip_padded_moe_tokens()
+        _default_tensorcore_only()
         # Each worker's threads run on its chip's NUMA node after warmup, next
         # to its Engram tables (`engram.node_local_buffer`). A default only:
         # `tpu_cpu_pinning: false` still turns it off.
@@ -207,6 +208,16 @@ def _default_skip_padded_moe_tokens() -> None:
     start, so they inherit it.
     """
     os.environ.setdefault("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+
+
+def _default_tensorcore_only() -> None:
+    """Move the prefill MoE steps' routed rows with the TensorCore blockwise
+    one-hot kernels instead of SparseCore gathers (`USE_MOE_SPARSE_CORE=0`,
+    see `fused_moe_gmm`); on a v6e they are also faster. Runs before the
+    engine processes start, so they inherit the variable; an explicit setting
+    wins.
+    """
+    os.environ.setdefault("USE_MOE_SPARSE_CORE", "0")
 
 
 def _default_sparse_mla_layout() -> None:
