@@ -24,8 +24,9 @@ call (XLA's all-reduce in parentheses):
 - the MoE's `[16, 1536]`, which no two-shot grid splits, the one-shot: 8.9
   (7.1 to 8.5).
 
-Shapes no kernel can split, and tensors over 16 MiB (whose ring buffers
-would not fit in VMEM), keep vLLM's all-reduce.
+The ring reduces tensors whose buffers would not fit in VMEM in row chunks:
+the Engram projection `[1024, 15360]` (30 MiB) in 2, 325.8 (320.1). Shapes
+no kernel can split keep vLLM's all-reduce.
 """
 
 from __future__ import annotations
@@ -51,9 +52,6 @@ TWO_SHOT_MAX_BYTES = 768 * 1024
 # The largest tensor the one-shot reduces: it sends the whole tensor to
 # every device.
 ONE_SHOT_MAX_BYTES = 64 * 1024
-# The largest tensor the ring reduces: it holds the input and two buffers
-# of 7/8 of it each in VMEM.
-RING_MAX_BYTES = 16 * 1024 * 1024
 # Barrier semaphore ids: one step can run all three kernels (the attention
 # and MoE outputs differ in width), and no other kernel in the Hy4-Flash
 # program uses a barrier.
@@ -101,9 +99,7 @@ def kernel_for(rows: int, cols: int, num_devices: int) -> str | None:
         return "two-shot"
     if size <= ONE_SHOT_MAX_BYTES:
         return "one-shot"
-    if size <= RING_MAX_BYTES and all_reduce_kernel.ring_layout(
-        rows, cols, num_devices
-    ):
+    if all_reduce_kernel.ring_chunks(rows, cols, num_devices, 2) is not None:
         return "ring"
     return None
 
