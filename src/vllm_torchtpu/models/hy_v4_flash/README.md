@@ -102,14 +102,14 @@ sizing), with `--ignore-eos`. TTFT, TPOT and E2E are medians. At concurrency
 
 | Input / output | Concurrency | Requests | Output tok/s | Total tok/s | TTFT (ms) | TPOT (ms) | E2E (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1k / 1k | 1 | 6 | 112 | 223 | 68 | 8.9 | 9.2 |
-| 1k / 1k | 8 | 32 | 659 | 1317 | 239 | 11.9 | 12.4 |
-| 1k / 1k | 32 | 128 | 1609 | 3218 | 250 | 19.6 | 20.3 |
-| 1k / 1k | 64 | 256 | 2374 | 4749 | 261 | 26.4 | 27.3 |
-| 8k / 1k | 1 | 4 | 103 | 926 | 536 | 9.2 | 10.0 |
-| 8k / 1k | 8 | 32 | 496 | 4462 | 849 | 15.3 | 16.3 |
-| 8k / 1k | 16 | 64 | 711 | 6398 | 807 | 21.4 | 22.7 |
-| 8k / 1k | 32 | 96 | 906 | 8150 | 974 | 33.2 | 35.2 |
+| 1k / 1k | 1 | 6 | 111 | 221 | 66 | 9.0 | 9.3 |
+| 1k / 1k | 8 | 32 | 646 | 1292 | 235 | 12.2 | 12.7 |
+| 1k / 1k | 32 | 128 | 1626 | 3252 | 243 | 19.4 | 20.1 |
+| 1k / 1k | 64 | 256 | 2413 | 4825 | 255 | 26.0 | 26.9 |
+| 8k / 1k | 1 | 4 | 102 | 918 | 527 | 9.3 | 10.1 |
+| 8k / 1k | 8 | 32 | 485 | 4364 | 831 | 15.6 | 16.8 |
+| 8k / 1k | 16 | 64 | 701 | 6305 | 788 | 21.8 | 23.0 |
+| 8k / 1k | 32 | 96 | 907 | 8165 | 962 | 33.1 | 35.3 |
 
 The first port ran IndexPool and the iHC mix as XLA ops, attended with the
 shared sparse MLA kernel (its keys gathered on the SparseCores) and moved the
@@ -118,14 +118,14 @@ async scheduling), it reached these output tok/s:
 
 | Input / output | Concurrency | First port | Now | Speedup |
 | :--- | ---: | ---: | ---: | ---: |
-| 1k / 1k | 1 | 72 | 112 | 1.56x |
-| 1k / 1k | 8 | 442 | 659 | 1.49x |
-| 1k / 1k | 32 | 1019 | 1609 | 1.58x |
-| 1k / 1k | 64 | 1387 | 2374 | 1.71x |
-| 8k / 1k | 1 | 58 | 103 | 1.78x |
-| 8k / 1k | 8 | 240 | 496 | 2.07x |
-| 8k / 1k | 16 | 321 | 711 | 2.21x |
-| 8k / 1k | 32 | 368 | 906 | 2.46x |
+| 1k / 1k | 1 | 72 | 111 | 1.54x |
+| 1k / 1k | 8 | 442 | 646 | 1.46x |
+| 1k / 1k | 32 | 1019 | 1626 | 1.60x |
+| 1k / 1k | 64 | 1387 | 2413 | 1.74x |
+| 8k / 1k | 1 | 58 | 102 | 1.76x |
+| 8k / 1k | 8 | 240 | 485 | 2.02x |
+| 8k / 1k | 16 | 321 | 701 | 2.18x |
+| 8k / 1k | 32 | 368 | 907 | 2.46x |
 
 Its median TTFT was 228 ms at 1k / 1k and 1,837 ms at 8k / 1k (concurrency 1).
 
@@ -133,14 +133,14 @@ Its median TTFT was 228 ms at 1k / 1k and 1,837 ms at 8k / 1k (concurrency 1).
 
 | Benchmark | Protocol | Score | Model card (Base) |
 | :--- | :--- | ---: | ---: |
-| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.8 / 83.3 | 71.1 (5-shot) |
-| ARC-Challenge | 1,172 questions, 0-shot | 97.1 | 95.0 (0-shot) |
-| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 80.2 | 69.8 (5-shot) |
+| MMLU-Pro | 12,032 questions, 5-shot CoT, macro / micro | 82.7 / 83.2 | 71.1 (5-shot) |
+| ARC-Challenge | 1,172 questions, 0-shot | 96.9 | 95.0 (0-shot) |
+| U-MATH | 900 text problems, 0-shot CoT, judged by the served model | 80.1 | 69.8 (5-shot) |
 
 The model card reports these benchmarks for the Base model only, so the
 instruct checkpoint scoring above them is expected; a broken port scores far
 below. The U-MATH judge saw every `\boxed{}` answer and the problem; an
-earlier judge pass that saw only the last box gave 76.1. The first port, before
+earlier judge pass that saw only the last box gave 75.4. The first port, before
 the Pallas kernels, scored 82.4 / 82.9, 96.8 and 80.3.
 
 ## Limitations
