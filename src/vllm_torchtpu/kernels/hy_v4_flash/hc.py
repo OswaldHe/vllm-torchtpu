@@ -27,7 +27,10 @@ attention and MLP block it
    block's RMSNorm: `x = bf16(y * rsqrt(mean(y^2) + eps) * weight)` in f32.
 
 `hc_mix` returns the updated streams, `x` and `post`, for a grid over
-token blocks.
+token blocks. `hidden` may also be one stream `[T, d]` standing for `hc`
+equal streams (the token embeddings entering the first layer): the kernel
+reads it for every stream, so the streams are never materialized before the
+first block output is added.
 """
 
 from __future__ import annotations
@@ -92,10 +95,18 @@ def _mix(
     x_ref[...] = _rms_norm(y, w_ref[...], norm_eps).astype(x_ref.dtype)
 
 
-def _mix_kernel(h_ref, *refs, hc, **kw):
-    dim = h_ref.shape[1] // hc
-    streams = [h_ref[:, pl.ds(i * dim, dim)].astype(jnp.float32) for i in range(hc)]
-    _mix(streams, *refs, **kw)
+def _stream(h_ref, i, dim):
+    """Stream `i` of `[bt, hc * d]` streams, or the one stream `[bt, d]`
+    that stands for all of them."""
+    if h_ref.shape[1] == dim:
+        return h_ref[...]
+    return h_ref[:, pl.ds(i * dim, dim)]
+
+
+def _mix_kernel(h_ref, fn_ref, *refs, hc, **kw):
+    dim = fn_ref.shape[1] // hc
+    streams = [_stream(h_ref, i, dim).astype(jnp.float32) for i in range(hc)]
+    _mix(streams, fn_ref, *refs, **kw)
 
 
 def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
@@ -104,7 +115,7 @@ def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
         fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
     else:
         out_w_ref, fn_ref, scale_ref, base_ref, w_ref, h_out_ref, x_ref, post_ref = refs
-    dim = h_ref.shape[1] // hc
+    dim = out_ref.shape[1]
     out = out_ref[...].astype(jnp.float32)
     if out_w_ref is not None:
         out = _rms_norm(out, out_w_ref[...], out_norm_eps)
@@ -112,7 +123,7 @@ def _add_mix_kernel(h_ref, out_ref, post_in_ref, *refs, hc, out_norm_eps, **kw):
     gate = post_in_ref[...]
     streams = []
     for i in range(hc):
-        h = h_ref[:, pl.ds(i * dim, dim)]
+        h = _stream(h_ref, i, dim)
         h = (gate[:, i : i + 1] * out + h.astype(jnp.float32)).astype(h.dtype)
         h_out_ref[:, pl.ds(i * dim, dim)] = h
         streams.append(h.astype(jnp.float32))
@@ -140,7 +151,8 @@ def hc_mix(
     """Add the previous block's output (if any), gate and reduce the streams.
 
     Args:
-        hidden: `[T, hc * d]` bf16 residual streams.
+        hidden: `[T, hc * d]` bf16 residual streams, or `[T, d]` for `hc`
+            equal streams.
         out: `[T, d]` previous block output, or None to skip step 1.
         post: `[T, hc]` f32 post gates for `out`.
         hc_fn: `[2 * hc, hc * d]` f32 gate projection.
@@ -156,11 +168,11 @@ def hc_mix(
         (streams `[T, hc * d]` (`hidden` itself without `out`), normalized
         reduction `x` `[T, d]`, post gates `[T, hc]` f32).
     """
-    tokens, width = hidden.shape
-    two_hc = hc_fn.shape[0]
+    tokens, in_width = hidden.shape
+    two_hc, width = hc_fn.shape
     hc = two_hc // 2
     dim = width // hc
-    if hc_fn.shape[1] != width or norm_weight.shape != (dim,):
+    if in_width not in (dim, width) or norm_weight.shape != (dim,):
         raise ValueError("hc_fn / norm_weight do not match the streams")
     bt = min(block_tokens, tokens)
     grid = (pl.cdiv(tokens, bt),)
@@ -205,7 +217,7 @@ def hc_mix(
             functools.partial(_add_mix_kernel, out_norm_eps=out_eps, **kw),
             grid=grid,
             in_specs=[
-                rows(width),
+                rows(in_width),
                 rows(dim),
                 rows(hc),
                 *(whole((1, dim)) for _ in out_params),
@@ -213,7 +225,7 @@ def hc_mix(
             ],
             out_specs=[rows(width), rows(dim), rows(hc)],
             out_shape=[
-                jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
+                jax.ShapeDtypeStruct((tokens, width), hidden.dtype),
                 x_shape,
                 post_shape,
             ],
@@ -234,7 +246,7 @@ def hc_mix(
     x, new_post = pl.pallas_call(
         functools.partial(_mix_kernel, **kw),
         grid=grid,
-        in_specs=[rows(width), *params],
+        in_specs=[rows(in_width), *params],
         out_specs=[rows(dim), rows(hc)],
         out_shape=[x_shape, post_shape],
         compiler_params=compiler_params,
