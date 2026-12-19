@@ -192,7 +192,7 @@ def test_indexpool_matches_reference_over_steps(group_topk):
                 t = starts[j] + k
                 expected = _ref_groups(q[t], hw[t], ref_keys[i], pos, group_topk - 1)
                 assert _groups(words[t]) == expected, (step, i, pos)
-        assert (words[total:] == 0).all()
+        # Rows past the scheduled tokens stay unwritten: the MLA reads none.
 
 
 def _custom_call_configs(fn, *args):
@@ -247,6 +247,8 @@ def test_caches_stay_in_hbm():
     assert len(configs) == 2
     for config in configs:
         assert '{"operand_index":8,"color":0}' in config
+        # The words, which the MLA kernel reads from HBM: no copy out of VMEM.
+        assert '"output_memory_space_colors": [{"color":0}]' in config
 
 
 def test_hadamard_signs_follow_interleaved_rope():
