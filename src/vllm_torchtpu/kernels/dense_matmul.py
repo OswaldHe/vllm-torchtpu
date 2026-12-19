@@ -13,10 +13,12 @@
 # limitations under the License.
 """A bf16 linear without bias, `out = x @ w.T`, in one TensorCore kernel.
 
-The weight is a whole VMEM operand in vLLM's `[out, in]` layout, so XLA can
-prefetch it while earlier ops run; token blocks reuse it. The product
-accumulates in f32 and is cast once to the output dtype (f32 for a router's
-logits).
+`dense_matmul` keeps the weight a whole VMEM operand in vLLM's `[out, in]`
+layout, so XLA can prefetch it while earlier ops run; token blocks reuse it.
+`streamed_dense_matmul` is for a weight too large for VMEM (an lm_head): the
+tokens stay whole in VMEM and the weight streams through in row blocks. The
+product accumulates in f32 and is cast once to the output dtype (f32 for a
+router's logits).
 """
 
 from __future__ import annotations
@@ -86,4 +88,50 @@ def dense_matmul(
             vmem_limit_bytes=vmem_capacity * 3 // 8,
         ),
         name="dense_matmul",
+    )(x, w)
+
+
+@functools.partial(jax.jit, static_argnames=("out_dtype", "block_tokens", "block_rows"))
+def streamed_dense_matmul(
+    x: jax.Array,
+    w: jax.Array,
+    *,
+    out_dtype: jnp.dtype = jnp.bfloat16,
+    block_tokens: int = 512,
+    block_rows: int = 1024,
+) -> jax.Array:
+    """`x @ w.T`, reading `w` once per `block_tokens` tokens, in row blocks.
+
+    Args:
+        x: `[T, K]` bf16 (a decode or sampling batch is one token block).
+        w: `[N, K]` bf16.
+        out_dtype: The output dtype.
+        block_tokens: tokens per block, a multiple of 8.
+        block_rows: weight rows per grid step, a multiple of 128.
+
+    Returns:
+        `[T, N]` in `out_dtype`.
+    """
+    num_tokens, k = x.shape
+    n = w.shape[0]
+    assert x.dtype == w.dtype == jnp.bfloat16, (x.dtype, w.dtype)
+    assert w.shape == (n, k), (w.shape, k)
+    assert block_tokens % 8 == 0 and block_rows % 128 == 0
+    tokens, rows = min(block_tokens, num_tokens), min(block_rows, n)
+    return pl.pallas_call(
+        _kernel,
+        grid=(pl.cdiv(num_tokens, tokens), pl.cdiv(n, rows)),
+        in_specs=[
+            pl.BlockSpec((tokens, k), lambda i, j: (i, 0)),
+            pl.BlockSpec((rows, k), lambda i, j: (j, 0)),
+        ],
+        out_specs=pl.BlockSpec((tokens, rows), lambda i, j: (i, j)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens, n), out_dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary", "arbitrary"),
+            # Double-buffered token, weight and output blocks: 23 MiB at
+            # K = 3072 with f32 output.
+            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes // 2,
+        ),
+        name="streamed_dense_matmul",
     )(x, w)
