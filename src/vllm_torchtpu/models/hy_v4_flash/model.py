@@ -57,6 +57,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -677,6 +678,50 @@ class HYV4FlashModel(nn.Module):
         ]
 
 
+@functools.cache
+def _streamed_matmul_op():
+    """The lm_head's logits op (`kernels/dense_matmul.py`)."""
+
+    def run(x: jax.Array, w: jax.Array) -> jax.Array:
+        return dense_matmul_kernel.streamed_dense_matmul(x, w)
+
+    op = pallas.jax_op("pallas::streamed_dense_matmul", run)
+    op.register_fake(lambda x, w: x.new_empty((x.shape[0], w.shape[0])))
+    return op
+
+
+class StreamedLogitsMethod(UnquantizedEmbeddingMethod):
+    """vLLM's unquantized lm_head method with the logits as one Pallas kernel
+    that streams the `[vocab, hidden]` weight shard through VMEM."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op = _streamed_matmul_op()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert bias is None and x.dim() == 2, (bias is None, x.shape)
+        return self._op(x, layer.weight)
+
+
+def use_streamed_logits(head: nn.Module) -> bool:
+    """Computes a bias-free bf16 lm_head that has vLLM's plain unquantized
+    method with the streamed matmul kernel. Returns whether it does."""
+    if not (
+        type(getattr(head, "quant_method", None)) is UnquantizedEmbeddingMethod
+        and getattr(head, "bias", None) is None
+        and head.weight.dtype == torch.bfloat16
+    ):
+        return False
+    # pyrefly: ignore[bad-assignment]
+    head.quant_method = StreamedLogitsMethod()
+    return True
+
+
 class HYV4FlashForCausalLM(nn.Module):
     """Hy4-Flash causal LM (text only) on TPU."""
 
@@ -693,6 +738,7 @@ class HYV4FlashForCausalLM(nn.Module):
             config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        use_streamed_logits(self.lm_head)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
