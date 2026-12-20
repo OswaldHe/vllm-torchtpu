@@ -662,7 +662,15 @@ class HyFlashIndexer(nn.Module):
 
 class HyFlashAttention(nn.Module):
     """Gated MLA with a learnable sink, sandwich post-norm and per-type
-    top-k selection (window or IndexPool)."""
+    top-k selection (window or IndexPool).
+
+    Without `indexer`, a DSA layer takes its selection from the caller
+    (`forward`'s `words`), as the DFly draft layers do.
+    """
+
+    # `[rows, 1, W]` int32 buffer that keeps the selection of every token of
+    # the last forward (`keep_selections`), or None.
+    selection_snapshot: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -671,6 +679,7 @@ class HyFlashAttention(nn.Module):
         layer_idx: int,
         quant_for: functools.partial | Any,
         prefix: str,
+        indexer: bool = True,
     ) -> None:
         super().__init__()
         self.is_window = config.is_window_layer(layer_idx)
@@ -757,7 +766,7 @@ class HyFlashAttention(nn.Module):
         )
         self.compressed_indexer = (
             None
-            if self.is_window
+            if self.is_window or not indexer
             else HyFlashIndexer(
                 vllm_config, config, layer_idx, f"{prefix}.compressed_indexer"
             )
@@ -819,13 +828,40 @@ class HyFlashAttention(nn.Module):
         )
         return q_c, ql_nope, q_pe, kv_c, k_pe
 
+    def keep_selections(self, rows: int, width: int) -> None:
+        """Keep each forward's `[T, 1, W]` selection in `selection_snapshot`
+        (`[rows, 1, width]`, `rows >= T` and `width >= W`): row `t`, words
+        `:W` hold token `t`'s groups."""
+        assert self.compressed_indexer is not None, "only an IndexPool layer"
+        self.register_buffer(
+            "selection_snapshot",
+            torch.zeros(
+                (rows, 1, width), dtype=torch.int32, device=self.inv_freq.device
+            ),
+            persistent=False,
+        )
+
+    def _select(self, hidden_states: torch.Tensor, q_c: torch.Tensor) -> torch.Tensor:
+        """The IndexPool's selection, kept in `selection_snapshot` if set."""
+        assert self.compressed_indexer is not None
+        attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
+        words = self.compressed_indexer(hidden_states, q_c, attn_metadata)
+        snapshot = self.selection_snapshot
+        if snapshot is not None:
+            snapshot[: words.shape[0], :, : words.shape[2]].copy_(words)
+        return words
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         normalize: bool = True,
+        words: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """The block output, after `post_proj_norm` unless not `normalize`."""
+        """The block output, after `post_proj_norm` unless not `normalize`.
+
+        `words` is a DSA layer's `[T, 1, W]` selection when it has no
+        IndexPool of its own."""
         if self.fused_prologue:
             stacks, indices = stacked_entries(
                 hidden_states.device,
@@ -845,10 +881,10 @@ class HyFlashAttention(nn.Module):
             )
         else:
             q_c, ql_nope, q_pe, kv_c, k_pe = self._prologue(positions, hidden_states)
-        words = None
         if self.compressed_indexer is not None:
-            attn_metadata, _, _, _ = get_attention_context(self.mla_attn.layer_name)
-            words = self.compressed_indexer(hidden_states, q_c, attn_metadata)
+            assert words is None, "an IndexPool layer selects its own groups"
+            words = self._select(hidden_states, q_c)
+        assert (words is None) == self.is_window, "a DSA layer needs a selection"
         (sinks,), sink_col = stacked_entries(
             hidden_states.device, (self, "learnable_sink_param")
         )
