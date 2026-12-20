@@ -6,8 +6,12 @@ Self-contained TPU model directory for the text backbone of
 from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
 
 - **Support tier**: `Experimental`
-- **Modalities**: text only. The vision tower (`vit.*`) and the DFly draft
-  layers (`model.dfly_layers.*`) in the checkpoint are skipped.
+- **Modalities**: text only. The vision tower (`vit.*`) in the checkpoint is
+  skipped.
+- **Speculative decoding**: the checkpoint's DFly draft layers
+  (`model.dfly_layers.*`), served with the model card's
+  `--speculative-config '{"num_speculative_tokens": 5, "method": "dfly"}'`
+  ([Speculative decoding](#speculative-decoding-dfly)).
 
 ## Directory Layout
 
@@ -34,8 +38,13 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   layer hands its MLP output and post gates to the next layer's iHC mix.
 - `all_reduce.py`: the model's TP all-reduce: every bf16 all-reduce runs a
   Pallas kernel picked by size (two-shot, one-shot or ring).
-- `hooks.py`: runner hooks (`ModelHooks`): Engram host inputs, IndexPool
-  cache allocation, and the parameter banks.
+- `hooks.py`: runner hooks (`ModelHooks`): Engram host inputs (and, under
+  async scheduling with drafts, the ids before each chunk that only the
+  device knows), IndexPool cache allocation, and the parameter banks.
+- `dfly_config.py`, `dfly.py`, `dfly_proposer.py`: the DFly drafter: its
+  settings from the target's `config.json` (a `DFlashSpeculatorConfig`), its
+  five decoder layers, and the proposer that runs them on the target's
+  caches ([Speculative decoding](#speculative-decoding-dfly)).
 - `param_bank.py`: after loading, stacks each small per-layer tensor (norm
   weights, gates, sinks, routing biases) into one buffer per name, so the
   compiled forward takes 939 instead of 1,587 inputs. The kernels take the
@@ -220,14 +229,110 @@ checkpoint scoring above them is expected; a broken port scores far below.
 The U-MATH judge saw every `\boxed{}` answer and the problem; a judge pass
 that saw only the last box gave 75.7 for the Pallas build.
 
+## Speculative decoding (DFly)
+
+The checkpoint carries a DFly drafter: five decoder layers (Hy4-Flash's
+MLA with sinks and a dense SwiGLU) that share the target's embedding and LM
+head. Serve it with the serving command above plus the model card's
+speculative config:
+
+```bash
+vllm serve tencent/Hy4-flash-FP8 ... \
+  --speculative-config '{"num_speculative_tokens": 5, "method": "dfly"}'
+```
+
+`num_speculative_tokens` is `dfly_block_size - 1` = 5, or left out. Each
+step:
+
+- The target verifies each request's last sampled token and its five
+  drafts in one forward, and the rejection sampler keeps the drafts before
+  the first one it rejects, plus one token of its own.
+- The drafter runs one forward over a six-token block per request: that
+  sampled token, its embedding fused with the target's final hidden state,
+  then five mask tokens. Draft layer `i` keeps no cache of its own: it
+  writes its block's latent KV into the cache of target layer
+  `dfly_target_kv_layers[i]` (sparse layers 25, 29, 33, 37 and 41) and
+  attends to the groups the target's IndexPool selected for the last
+  accepted token, plus its own block.
+  The draft program is compiled per token bucket, so its all-reduces run
+  the Pallas kernels of `all_reduce.py`.
+- It then reads the drafts one at a time: draft `k` is the greedy token of
+  the target's LM head at slot `k + 1`'s hidden state, corrected with the
+  embedding of the token before it. Each rank takes the argmax of its
+  vocabulary shard, and only those are gathered.
+- Async scheduling stays on. The host stages a step before the last one's
+  verification is known, so for a request whose chunk follows a verify
+  window the ids just before it are taken on the device
+  (`kernels/hy_v4_flash/engram_hash.py`, `engram_carry`).
+
+Drafts are greedy for every request, and the rejection sampler treats
+them so (they come without probabilities): sampled outputs still follow
+the target's distribution. The checkpoint's confidence head, which scores
+drafts for adaptive verification, is not loaded.
+
+### Performance (v6e-8)
+
+Measured on 2026-12-20 at commit `939699f0`, one server start each: the
+serving command above (with `TPU_EXPERT_PLACEMENT` set to a calibrated
+expert placement), with and without the speculative config. Spec-Bench is
+its 480 natural prompts (13 categories), greedy, `no_think`, up to 512
+output tokens. The random rows use the benchmark of the speed table above,
+which sets no temperature, so the server samples with the checkpoint's
+`generation_config.json` (temperature 0.9). TTFT and TPOT are medians.
+
+| Workload | Concurrency | Output tok/s (plain / DFly) | Speedup | TTFT ms (plain / DFly) | TPOT ms (plain / DFly) | Acceptance length |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Spec-Bench | 1 | 224 / 420 | 1.88x | 22 / 25 | 4.41 / 2.24 | 2.89 |
+| Spec-Bench | 8 | 1087 / 1628 | 1.50x | 29 / 45 | 7.16 / 4.48 | 2.89 |
+| Spec-Bench | 32 | 2400 / 3692 | 1.54x | 44 / 81 | 13.02 / 7.72 | 2.90 |
+| Spec-Bench | 64 | 3510 / 5139 | 1.46x | 68 / 106 | 17.38 / 10.67 | 2.91 |
+| random 1k / 1k | 1 | 218 / 587 | 2.70x | 46 / 46 | 4.50 / 1.58 | 4.24 |
+| random 1k / 1k | 8 | 1135 / 2293 | 2.02x | 137 / 78 | 6.93 / 3.14 | 4.55 |
+| random 1k / 1k | 32 | 2580 / 4614 | 1.79x | 138 / 130 | 12.27 / 5.77 | 4.29 |
+| random 1k / 1k | 64 | 3675 / 6199 | 1.69x | 147 / 221 | 17.10 / 8.69 | 4.22 |
+| random 8k / 1k | 1 | 202 / 180 | 0.89x | 329 / 334 | 4.65 / 5.64 | 1.38 |
+| random 8k / 1k | 8 | 811 / 649 | 0.80x | 539 / 433 | 9.29 / 9.05 | 1.79 |
+| random 8k / 1k | 16 | 1105 / 834 | 0.75x | 521 / 523 | 13.73 / 15.10 | 1.80 |
+| random 8k / 1k | 32 | 1392 / 1035 | 0.74x | 599 / 1099 | 21.59 / 23.06 | 1.87 |
+
+The acceptance length is the mean number of tokens a verify step keeps per
+request, the bonus token included (at most 6). DFly is faster where drafts
+are accepted: natural text (2.9) and the short random prompts (4.2 to 4.6),
+1.5x to 1.9x on Spec-Bench and up to 2.7x at concurrency 1. A verify forward
+costs more than a plain decode forward (at concurrency 1, 5.65 ms against
+4.84 ms, mostly MoE layers loading more experts for six tokens than for
+one), so DFly loses where few drafts are accepted: on the random 8k
+prompts, sampled at temperature 0.9, a step keeps 1.4 to 1.9 tokens and
+DFly is 11 to 26 % slower than plain decoding.
+
+That loss comes from what is sampled, not from the context length: the
+same random 8k / 1k benchmark at concurrency 1 with `--temperature 0`
+keeps 5.2 tokens a step and gives 594 output tok/s (1.29 ms TPOT). On
+natural text, a greedy chat request over 6.6k tokens of Spec-Bench
+questions keeps 4.0 tokens a step when asked to summarize them and 1.9
+when asked to answer one of them in detail, as the same question alone
+does (1.8). DFly's TTFT is also higher at high concurrency: each running
+request takes six of a step's 1,024 batched tokens instead of one, which
+leaves less room for prefill chunks.
+
+With DFly on, `TPU_GREEDY_TOP_TOKENS=1` (greedy verify steps take the
+vocabulary-parallel argmax instead of gathering logits) changed Spec-Bench
+throughput by -7 % to +4 % across these concurrencies, so the serving
+command leaves it unset.
+
+Accuracy with DFly at commit `939699f0` (the harness of the accuracy table
+above): ARC-Challenge 96.8, U-MATH 75.2 (80.3 rejudged), MMLU-Pro 83.1
+micro / 82.7 macro, against 96.8, 76.2 (80.7) and 83.1 micro without
+speculation at commit `fb3a7a39`. Across those evals the drafts averaged
+3.7 tokens a step.
+
 ## Limitations
 
-- Prefix caching is off. Engram hashes each token's n-grams on the host, so
-  under async scheduling every step first waits for the previous step's
-  sampled tokens: the host round trip (token copy, hashing, row copy and the
-  forward's launch) leaves the chips idle for about 3.3 ms per decode step.
-- No pipeline, data or context parallelism, and no speculative decoding (the
-  checkpoint's DFly draft is not loaded).
+- Prefix caching is off: the compressed indexer and Engram keep no per-block
+  state that it could share.
+- No pipeline, data or context parallelism. DFly is the only speculative
+  method, its drafts are greedy, and its confidence head (adaptive
+  verification) is not run.
 - No reasoning parser: in `reasoning_effort=high` mode the reasoning and its
   closing `</think:opensource>` tag arrive in `content`.
 - The IndexPool caches live outside the MLA KV cache spec; the

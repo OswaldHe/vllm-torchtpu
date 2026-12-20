@@ -55,10 +55,7 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
       caching could share, so prefix caching is turned off.
     - Only tensor parallelism (with or without expert parallelism) on one
       host is supported.
-    - The only speculative decoding is the checkpoint's DFly drafter, with
-      async scheduling off: the Engram hashes each token's predecessors from
-      the host's token history, which holds the drafts only once the
-      scheduler has them.
+    - The only speculative decoding is the checkpoint's DFly drafter.
     - The Hy4-Flash kernels need the TensorCore sparse-MLA cache layout.
     """
 
