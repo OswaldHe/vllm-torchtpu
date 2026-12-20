@@ -158,16 +158,52 @@ def test_matmul_all_reduce_runs_where_the_two_shot_would(monkeypatch):
     assert run(16)[1] is None
 
 
-def test_matmul_all_reduce_needs_the_pallas_all_reduce_installed(monkeypatch):
+def test_gated_output_all_reduce_runs_where_the_two_shot_would(monkeypatch):
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
+
+    impl = PallasAllReduce()
+    impl.size = 8
+    impl._ops = {"gated-output-two-shot": lambda *args: args}
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    bf16 = torch.bfloat16
+    heads, latent, v_dim = 8, 512, 256
+    weights = (
+        torch.empty(heads, latent, v_dim, dtype=bf16),
+        torch.empty(heads * v_dim, 3072, dtype=bf16),
+        torch.empty(3072, heads * v_dim, dtype=bf16),
+    )
+
+    def run(tokens, dtype=bf16):
+        attn = torch.empty(tokens, heads, latent, dtype=dtype)
+        x = torch.empty(tokens, 3072, dtype=bf16)
+        return impl.gated_output_all_reduce(attn, x, *weights)
+
+    got = run(16)
+    assert got is not None and got[2:] == weights
+    assert run(128) is not None
+    # The ring's sizes, a split no kernel takes, f32 attention.
+    assert run(256) is None
+    assert run(24) is None
+    assert run(16, dtype=torch.float32) is None
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: False)
+    assert run(16) is None
+
+
+def test_fused_all_reduces_need_the_pallas_all_reduce_installed(monkeypatch):
     from vllm_torchtpu.models.hy_v4_flash import all_reduce
 
     impl = all_reduce.PallasAllReduce()
-    monkeypatch.setattr(impl, "matmul_all_reduce", lambda x, w, addend: "fused")
-    args = (torch.empty(16, 1536), torch.empty(3072, 1536), torch.empty(16, 3072))
+    monkeypatch.setattr(impl, "matmul_all_reduce", lambda *args: "matmul")
+    monkeypatch.setattr(impl, "gated_output_all_reduce", lambda *args: "output")
+    matmul_args = (torch.empty(16, 1536),) * 3
+    output_args = (torch.empty(16, 8, 512),) * 5
     monkeypatch.setattr(all_reduce, "installed_model_all_reduce", lambda: impl)
-    assert all_reduce.matmul_all_reduce(*args) == "fused"
+    assert all_reduce.matmul_all_reduce(*matmul_args) == "matmul"
+    assert all_reduce.gated_output_all_reduce(*output_args) == "output"
     for other in (None, object()):
         monkeypatch.setattr(
             all_reduce, "installed_model_all_reduce", lambda other=other: other
         )
-        assert all_reduce.matmul_all_reduce(*args) is None
+        assert all_reduce.matmul_all_reduce(*matmul_args) is None
+        assert all_reduce.gated_output_all_reduce(*output_args) is None

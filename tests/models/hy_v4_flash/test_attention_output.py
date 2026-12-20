@@ -79,3 +79,54 @@ def test_fused_paths_take_only_unquantized_linears():
     fp8 = SimpleNamespace(quant_method=object())
     assert keeps_unquantized_weights(bf16, bf16)
     assert not keeps_unquantized_weights(bf16, fp8)
+
+
+@pytest.mark.parametrize(
+    "reduce_results, fused, want_calls, want",
+    [
+        # The Pallas all-reduce runs the output and the all-reduce together.
+        (True, "both", ["fused"], "both"),
+        # It declines: the fused output kernel, then the all-reduce.
+        (True, None, ["fused", "output", "all_reduce"], "reduced"),
+        # o_proj does not reduce: the output kernel only.
+        (False, "both", ["output"], "partial"),
+    ],
+)
+def test_fused_output_reduces_in_one_kernel_where_it_can(
+    monkeypatch, reduce_results, fused, want_calls, want
+):
+    from vllm_torchtpu.models.hy_v4_flash import attention
+
+    calls = []
+    weights = (torch.zeros(1), torch.zeros(2), torch.zeros(3))
+
+    def gated_output_all_reduce(out, x, *got):
+        assert all(a is b for a, b in zip(got, weights, strict=True))
+        calls.append("fused")
+        return fused
+
+    def output_op(out, x, *got):
+        assert all(a is b for a, b in zip(got, weights, strict=True))
+        calls.append("output")
+        return "partial"
+
+    def all_reduce(t):
+        assert t == "partial"
+        calls.append("all_reduce")
+        return "reduced"
+
+    monkeypatch.setattr(attention, "gated_output_all_reduce", gated_output_all_reduce)
+    monkeypatch.setattr(attention, "tensor_model_parallel_all_reduce", all_reduce)
+    layer = SimpleNamespace(
+        mla_attn=SimpleNamespace(W_UV=weights[0]),
+        linear_gate=SimpleNamespace(weight=weights[1]),
+        o_proj=SimpleNamespace(
+            weight=weights[2], reduce_results=reduce_results, tp_size=8
+        ),
+        _output_op=output_op,
+    )
+
+    got = attention.HyFlashAttention._fused_gated_output(layer, "attn", "x")
+
+    assert calls == want_calls
+    assert got == want

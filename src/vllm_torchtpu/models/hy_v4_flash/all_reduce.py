@@ -24,10 +24,11 @@ call (XLA's all-reduce in parentheses):
 - the MoE's `[16, 1536]`, which no two-shot grid splits, the one-shot: 8.9
   (7.1 to 8.5).
 
-The latent MoE's up projection, which adds the shared expert's output,
-runs with its two-shot in one kernel (`matmul_all_reduce`) where the two-shot
-reduces the sum, so the barrier overlaps the matmul: `[16, 3072]` 10.7 us
-for both instead of 12.9.
+Where the two-shot reduces them, the two all-reduces of each layer run in
+the kernel that computes their input, so the barrier overlaps the
+computation: the gated attention output (`gated_output_all_reduce`) and the
+latent MoE's up projection, which adds the shared expert's output
+(`matmul_all_reduce`; `[16, 3072]` 10.7 us for both instead of 12.9).
 
 The ring reduces tensors whose buffers would not fit in VMEM in row chunks:
 the Engram projection `[1024, 15360]` (30 MiB) in 2, 325.8 (320.1). Shapes
@@ -49,6 +50,7 @@ from torch.tpu import pallas
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.tpu_communicator import installed_model_all_reduce
 from vllm_torchtpu.kernels.collectives import all_reduce as all_reduce_kernel
+from vllm_torchtpu.kernels.mla import gated_output as mla_gated_output
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -61,7 +63,13 @@ ONE_SHOT_MAX_BYTES = 64 * 1024
 # Barrier semaphore ids: one step can run all three kernels (the attention
 # and MoE outputs differ in width), and no other kernel in the Hy4-Flash
 # program uses a barrier.
-_COLLECTIVE_IDS = {"two-shot": 0, "ring": 1, "one-shot": 2, "matmul-two-shot": 3}
+_COLLECTIVE_IDS = {
+    "two-shot": 0,
+    "ring": 1,
+    "one-shot": 2,
+    "matmul-two-shot": 3,
+    "gated-output-two-shot": 4,
+}
 
 
 def ring_order(coords: Sequence[Sequence[int] | None]) -> tuple[int, ...]:
@@ -160,16 +168,44 @@ class PallasAllReduce:
     ) -> torch.Tensor | None:
         """`x @ w.T + addend` all-reduced in one kernel where the two-shot
         would reduce the sum, else None."""
-        if not self._ops or any(
-            t.dtype != torch.bfloat16 or t.dim() != 2 for t in (x, w, addend)
-        ):
+        if any(t.dim() != 2 for t in (x, w, addend)):
             return None
+        return self._fused("matmul-two-shot", addend.shape, x, w, addend)
+
+    def gated_output_all_reduce(
+        self,
+        attn: torch.Tensor,
+        x: torch.Tensor,
+        w_uv: torch.Tensor,
+        w_gate: torch.Tensor,
+        w_o: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """The gated MLA output of this rank's heads all-reduced in one
+        kernel where the two-shot would reduce it, else None."""
+        out_shape = (attn.shape[0], w_o.shape[0])
+        return self._fused(
+            "gated-output-two-shot", out_shape, attn, x, w_uv, w_gate, w_o
+        )
+
+    def _fused(
+        self, kind: str, out_shape: Sequence[int], *tensors: torch.Tensor
+    ) -> torch.Tensor | None:
+        if not self._ops or any(t.dtype != torch.bfloat16 for t in tensors):
+            return None
+        # A branch on the token count, as in `all_reduce`.
         if not shape_variants.can_branch_on_token_count():
             return None
-        rows, cols = addend.shape
+        rows, cols = out_shape
         if kernel_for(rows, cols, self.size) != "two-shot":
             return None
-        return self._ops["matmul-two-shot"](x, w, addend)
+        return self._ops[kind](*tensors)
+
+
+def _installed() -> PallasAllReduce | None:
+    """The Pallas all-reduce if it is the model all-reduce in use, so every
+    rank runs its kernels."""
+    impl = installed_model_all_reduce()
+    return impl if isinstance(impl, PallasAllReduce) else None
 
 
 def matmul_all_reduce(
@@ -177,10 +213,23 @@ def matmul_all_reduce(
 ) -> torch.Tensor | None:
     """`PallasAllReduce.matmul_all_reduce` over the TP group, if the model's
     Pallas all-reduce is the one in use."""
-    impl = installed_model_all_reduce()
-    if not isinstance(impl, PallasAllReduce):
+    impl = _installed()
+    return None if impl is None else impl.matmul_all_reduce(x, w, addend)
+
+
+def gated_output_all_reduce(
+    attn: torch.Tensor,
+    x: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_o: torch.Tensor,
+) -> torch.Tensor | None:
+    """`PallasAllReduce.gated_output_all_reduce` over the TP group, if the
+    model's Pallas all-reduce is the one in use."""
+    impl = _installed()
+    if impl is None:
         return None
-    return impl.matmul_all_reduce(x, w, addend)
+    return impl.gated_output_all_reduce(attn, x, w_uv, w_gate, w_o)
 
 
 def _chip_coords() -> dict[int, Sequence[int] | None]:
@@ -200,6 +249,8 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
     )
     if kind == "matmul-two-shot":
         return _build_matmul_op(mesh, common)
+    if kind == "gated-output-two-shot":
+        return _build_gated_output_op(mesh, common)
     if kind == "ring":
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_ring_shard, ring=ring, **common
@@ -248,4 +299,39 @@ def _build_matmul_op(mesh, common: dict[str, Any]) -> Any:
         output_partition_specs=spec,
     )
     op.register_fake(lambda x, w, addend: torch.empty_like(addend))
+    return op
+
+
+def _build_gated_output_op(mesh, common: dict[str, Any]) -> Any:
+    spec = P(mesh.axis_names[0])
+    specs = (spec,) * 5  # every rank's own heads, weights and hidden states
+    kernel = functools.partial(
+        mla_gated_output.mla_gated_output_all_reduce_shard, **common
+    )
+
+    def run(
+        attn: jax.Array,
+        x: jax.Array,
+        w_uv: jax.Array,
+        w_gate: jax.Array,
+        w_o: jax.Array,
+    ) -> jax.Array:
+        args = tuple(
+            jax.device_put(a, NamedSharding(mesh, spec))
+            for a in (attn, x, w_uv, w_gate, w_o)
+        )
+        return jax.shard_map(
+            kernel, mesh=mesh, in_specs=specs, out_specs=spec, check_vma=False
+        )(*args)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_gated_output_all_reduce_two_shot_{mesh.size}",
+        run,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=spec,
+    )
+    op.register_fake(
+        lambda attn, x, w_uv, w_gate, w_o: x.new_empty(x.shape[0], w_o.shape[0])
+    )
     return op

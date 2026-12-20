@@ -68,6 +68,7 @@ from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     should_quantize_on_load,
 )
+from vllm_torchtpu.models.hy_v4_flash.all_reduce import gated_output_all_reduce
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -847,15 +848,7 @@ class HyFlashAttention(nn.Module):
             ql_nope, q_pe, kv_c, k_pe, words, sinks, sink_col
         )
         if self.fused_output:
-            out = self._output_op(
-                out,
-                hidden_states,
-                self.mla_attn.W_UV,
-                self.linear_gate.weight,
-                self.o_proj.weight,
-            )
-            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
-                out = tensor_model_parallel_all_reduce(out)
+            out = self._fused_gated_output(out, hidden_states)
         else:
             out = self.mla_attn.up_project(out)
             gate = self.linear_gate(hidden_states)[0]
@@ -864,6 +857,22 @@ class HyFlashAttention(nn.Module):
             )
             out = self.o_proj(out)[0]
         return self.post_proj_norm(out) if normalize else out
+
+    def _fused_gated_output(
+        self, out: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """`o_proj(up_project(out) * sigmoid(linear_gate(x)))` by the fused
+        kernel, all-reduced if `o_proj` reduces: in the same kernel where the
+        Pallas all-reduce's two-shot would reduce it."""
+        weights = (self.mla_attn.W_UV, self.linear_gate.weight, self.o_proj.weight)
+        if not (self.o_proj.reduce_results and self.o_proj.tp_size > 1):
+            return self._output_op(out, hidden_states, *weights)
+        reduced = gated_output_all_reduce(out, hidden_states, *weights)
+        if reduced is not None:
+            return reduced
+        return tensor_model_parallel_all_reduce(
+            self._output_op(out, hidden_states, *weights)
+        )
 
 
 def quant_or_none(
