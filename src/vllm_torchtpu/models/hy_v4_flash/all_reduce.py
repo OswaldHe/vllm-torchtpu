@@ -24,6 +24,11 @@ call (XLA's all-reduce in parentheses):
 - the MoE's `[16, 1536]`, which no two-shot grid splits, the one-shot: 8.9
   (7.1 to 8.5).
 
+The latent MoE's up projection, which adds the shared expert's output,
+runs with its two-shot in one kernel (`matmul_all_reduce`) where the two-shot
+reduces the sum, so the barrier overlaps the matmul: `[16, 3072]` 10.7 us
+for both instead of 12.9.
+
 The ring reduces tensors whose buffers would not fit in VMEM in row chunks:
 the Engram projection `[1024, 15360]` (30 MiB) in 2, 325.8 (320.1). Shapes
 no kernel can split keep vLLM's all-reduce.
@@ -42,6 +47,7 @@ from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
 
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.distributed.tpu_communicator import installed_model_all_reduce
 from vllm_torchtpu.kernels.collectives import all_reduce as all_reduce_kernel
 from vllm_torchtpu.logger import init_logger
 
@@ -55,7 +61,7 @@ ONE_SHOT_MAX_BYTES = 64 * 1024
 # Barrier semaphore ids: one step can run all three kernels (the attention
 # and MoE outputs differ in width), and no other kernel in the Hy4-Flash
 # program uses a barrier.
-_COLLECTIVE_IDS = {"two-shot": 0, "ring": 1, "one-shot": 2}
+_COLLECTIVE_IDS = {"two-shot": 0, "ring": 1, "one-shot": 2, "matmul-two-shot": 3}
 
 
 def ring_order(coords: Sequence[Sequence[int] | None]) -> tuple[int, ...]:
@@ -149,6 +155,33 @@ class PallasAllReduce:
         kind = kernel_for(rows, cols, self.size)
         return None if kind is None else self._ops[kind](x)
 
+    def matmul_all_reduce(
+        self, x: torch.Tensor, w: torch.Tensor, addend: torch.Tensor
+    ) -> torch.Tensor | None:
+        """`x @ w.T + addend` all-reduced in one kernel where the two-shot
+        would reduce the sum, else None."""
+        if not self._ops or any(
+            t.dtype != torch.bfloat16 or t.dim() != 2 for t in (x, w, addend)
+        ):
+            return None
+        if not shape_variants.can_branch_on_token_count():
+            return None
+        rows, cols = addend.shape
+        if kernel_for(rows, cols, self.size) != "two-shot":
+            return None
+        return self._ops["matmul-two-shot"](x, w, addend)
+
+
+def matmul_all_reduce(
+    x: torch.Tensor, w: torch.Tensor, addend: torch.Tensor
+) -> torch.Tensor | None:
+    """`PallasAllReduce.matmul_all_reduce` over the TP group, if the model's
+    Pallas all-reduce is the one in use."""
+    impl = installed_model_all_reduce()
+    if not isinstance(impl, PallasAllReduce):
+        return None
+    return impl.matmul_all_reduce(x, w, addend)
+
 
 def _chip_coords() -> dict[int, Sequence[int] | None]:
     """Each TPU device's chip coordinates by global device id, from the PJRT
@@ -165,6 +198,8 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
     common = dict(
         axis_name=axis, num_devices=mesh.size, collective_id=_COLLECTIVE_IDS[kind]
     )
+    if kind == "matmul-two-shot":
+        return _build_matmul_op(mesh, common)
     if kind == "ring":
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_ring_shard, ring=ring, **common
@@ -188,4 +223,29 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
         output_partition_specs=spec,
     )
     op.register_fake(lambda x: torch.empty_like(x))
+    return op
+
+
+def _build_matmul_op(mesh, common: dict[str, Any]) -> Any:
+    spec = P(mesh.axis_names[0])
+    specs = (spec, P(), spec)  # each rank's x and addend, the shared weight
+    kernel = functools.partial(all_reduce_kernel.matmul_all_reduce_shard, **common)
+
+    def run(x: jax.Array, w: jax.Array, addend: jax.Array) -> jax.Array:
+        x, w, addend = (
+            jax.device_put(a, NamedSharding(mesh, s))
+            for a, s in zip((x, w, addend), specs, strict=True)
+        )
+        return jax.shard_map(
+            kernel, mesh=mesh, in_specs=specs, out_specs=spec, check_vma=False
+        )(x, w, addend)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_matmul_all_reduce_two_shot_{mesh.size}",
+        run,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x, w, addend: torch.empty_like(addend))
     return op

@@ -126,6 +126,36 @@ def test_combine_adds_the_shared_output_and_reduces_once(
         torch.testing.assert_close(fused[0][2], shared, rtol=0, atol=0)
 
 
+def test_combine_reduces_in_the_up_projection_where_one_kernel_can(
+    tensor_parallel_group, monkeypatch
+):
+    """Where the Pallas all-reduce runs the up projection, the shared output's
+    add and the all-reduce as one kernel, nothing else runs."""
+    from vllm_torchtpu.models.hy_v4_flash import model
+
+    monkeypatch.setattr(model, "_dense_matmul_add_op", lambda: None)
+    up_proj = _linear(8, 32)
+    assert model.use_dense_matmul(up_proj, torch.bfloat16)
+    moe = _latent_moe(up_proj)
+    x = torch.randn(4, 16).bfloat16()
+    latent = torch.randn(4, 8).bfloat16()
+    calls = []
+    monkeypatch.setattr(
+        model, "matmul_all_reduce", lambda *args: calls.append(args) or "reduced"
+    )
+
+    def must_not_run(*args):
+        pytest.fail("the up projection or all-reduce ran on its own")
+
+    monkeypatch.setattr(up_proj.quant_method, "apply_with_addend", must_not_run)
+    monkeypatch.setattr(model, "tensor_model_parallel_all_reduce", must_not_run)
+
+    assert model.combine_latent_moe(moe, x, latent) == "reduced"
+    ((got_latent, got_weight, got_shared),) = calls
+    assert got_latent is latent and got_weight is up_proj.weight
+    torch.testing.assert_close(got_shared, moe.shared_experts(x), rtol=0, atol=0)
+
+
 @pytest.mark.tpu_test
 def test_up_projection_adds_the_shared_output_as_a_bf16_add(tensor_parallel_group):
     from vllm_torchtpu.models.hy_v4_flash import model

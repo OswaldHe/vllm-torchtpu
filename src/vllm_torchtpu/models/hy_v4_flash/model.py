@@ -91,7 +91,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
+from vllm_torchtpu.models.hy_v4_flash.all_reduce import (
+    PallasAllReduce,
+    matmul_all_reduce,
+)
 from vllm_torchtpu.models.hy_v4_flash.attention import (
     HyFlashAttention,
     keeps_unquantized_weights,
@@ -759,12 +762,16 @@ def combine_latent_moe(
     """What vLLM's MoE runner does after the routed experts of a latent MoE
     built with `caller_combines`: the up projection of their unreduced latent
     output, plus the shared expert's output, all-reduced once. With the dense
-    matmul kernel the up projection adds the shared output itself."""
+    matmul kernel the up projection adds the shared output itself, and in
+    steps the two-shot reduces, the all-reduce runs in the same kernel."""
     up_proj = moe.routed_expert_up_proj
     assert moe.shared_experts is not None and up_proj is not None
     shared = moe.shared_experts(x)
     method = up_proj.quant_method
     if isinstance(method, DenseMatmulLinearMethod) and method.out_dtype == shared.dtype:
+        reduced = matmul_all_reduce(latent, up_proj.weight, shared)
+        if reduced is not None:
+            return reduced
         out = method.apply_with_addend(up_proj, latent, shared)
     else:
         out = up_proj(latent)[0] + shared

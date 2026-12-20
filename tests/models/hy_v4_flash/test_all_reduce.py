@@ -129,3 +129,45 @@ def test_all_reduce_runs_the_picked_kernel(monkeypatch):
     assert impl.all_reduce((), torch.empty(2, 16, 3072, dtype=bf16)) is None
     monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: False)
     assert impl.all_reduce((), torch.empty(16, 3072, dtype=bf16)) is None
+
+
+def test_matmul_all_reduce_runs_where_the_two_shot_would(monkeypatch):
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
+
+    impl = PallasAllReduce()
+    impl.size = 8
+    impl._ops = {"matmul-two-shot": lambda x, w, addend: (x, w, addend)}
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    bf16 = torch.bfloat16
+    w = torch.empty(3072, 1536, dtype=bf16)
+
+    def run(rows, cols=3072, dtype=bf16):
+        x = torch.empty(rows, w.shape[1], dtype=dtype)
+        return x, impl.matmul_all_reduce(x, w, torch.empty(rows, cols, dtype=bf16))
+
+    x, got = run(16)
+    assert got is not None and got[0] is x and got[1] is w
+    assert run(128)[1] is not None
+    # The ring's and the one-shot's sizes, a split no kernel takes, f32.
+    assert run(256)[1] is None
+    assert run(16, cols=1536)[1] is None
+    assert run(24)[1] is None
+    assert run(16, dtype=torch.float32)[1] is None
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: False)
+    assert run(16)[1] is None
+
+
+def test_matmul_all_reduce_needs_the_pallas_all_reduce_installed(monkeypatch):
+    from vllm_torchtpu.models.hy_v4_flash import all_reduce
+
+    impl = all_reduce.PallasAllReduce()
+    monkeypatch.setattr(impl, "matmul_all_reduce", lambda x, w, addend: "fused")
+    args = (torch.empty(16, 1536), torch.empty(3072, 1536), torch.empty(16, 3072))
+    monkeypatch.setattr(all_reduce, "installed_model_all_reduce", lambda: impl)
+    assert all_reduce.matmul_all_reduce(*args) == "fused"
+    for other in (None, object()):
+        monkeypatch.setattr(
+            all_reduce, "installed_model_all_reduce", lambda other=other: other
+        )
+        assert all_reduce.matmul_all_reduce(*args) is None
