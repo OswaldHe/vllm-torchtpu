@@ -30,7 +30,10 @@ sink logit `s` joins the softmax denominator, so the output is
 The work runs as two calls. The decode call (one query per request) walks a
 flat list of KV items, two at a time with a deep DMA queue, since a few
 heads leave the MXU idle on any single item. The other call loops over its
-requests with a double-buffered pipeline of query and KV blocks.
+requests with a double-buffered pipeline of query and KV blocks. Under
+speculative decoding, a third call between them runs the full verify
+windows (`1 + K` queries each) in query blocks of a few rows, where the
+prefill blocks of 128 would multiply every window's MXU work.
 
 The caches' (4, 128) u8 tiles load as u32 rows, and the FP8 bytes become bf16
 with integer ops (`_raw_rope`, `_raw_nope`): this rescales every value by a
@@ -177,9 +180,10 @@ def _kernel(
     sm_scale: float,
     k_scale: float,
     use_words: bool,
+    zero_tail: bool,
 ):
-    """The requests `first..end` of `segment_ref`, then zeros in the rows past
-    the scheduled tokens."""
+    """The requests `first..end` of `segment_ref`, then, with `zero_tail`,
+    zeros in the rows past the scheduled tokens."""
     del out_in_hbm
     num_pages, page_size = nope_hbm.shape[:2]
     num_seqs = seq_lens_ref.shape[0]
@@ -405,8 +409,10 @@ def _kernel(
 
     # One grid step: an empty call (no prefill requests) costs no grid steps.
     lax.fori_loop(first, end, request, None)
+    if not zero_tail:
+        return
 
-    # The rows past the scheduled tokens, which neither call wrote.
+    # The rows past the scheduled tokens, which no call wrote.
     num_tokens = out_hbm.shape[0]
     pad_start = cu_q_ref[end]
 
@@ -866,6 +872,8 @@ def _call(
     sm_scale: float,
     k_scale: float,
     vmem_limit_bytes: int | None,
+    zero_tail: bool = True,
+    max_q_len: int | None = None,
 ):
     _, heads, _ = q_nope.shape
     page_size = cache_nope.shape[1]
@@ -878,11 +886,13 @@ def _call(
     use_words = window is None
     rows = bq * heads
     width = words.shape[-1]
-    # Upper bounds: the tokens past one per request, each block of `bq`
-    # reading its window and the block (sliding-window layers) or the whole
-    # context (DSA).
+    # Upper bounds: the tokens past one per request (at most `max_q_len` per
+    # request), each block of `bq` reading its window and the block
+    # (sliding-window layers) or the whole context (DSA).
     num_tokens, num_seqs = q_nope.shape[0], seq_lens.shape[0]
     queries = num_tokens - min(num_seqs, num_tokens)
+    if max_q_len is not None:
+        queries = min(queries, num_seqs * max_q_len)
     span = _context(cache_nope, block_tables, num_seqs, words, use_words)
     if not use_words:
         assert window is not None
@@ -906,6 +916,7 @@ def _call(
         sm_scale=sm_scale,
         k_scale=k_scale,
         use_words=use_words,
+        zero_tail=zero_tail,
     )
     name = f"hy4_flash_mla-{'swa' if window else 'dsa'}-bq{bq}-bkv{bkv}-h{heads}"
     return pl.pallas_call(
@@ -975,6 +986,7 @@ def hy4_flash_mla(
     window_chunk: int = 256,
     decode_bufs: int = 6,
     prefill_bkv: int = 512,
+    verify_bq: int | None = None,
 ) -> jax.Array:
     """Latent MLA attention with sinks over the paged caches.
 
@@ -987,8 +999,9 @@ def hy4_flash_mla(
         seq_lens: `[S]` KV lengths including this step's tokens.
         block_tables: `[S * pages_per_seq]` page table.
         query_start_loc: `[S + 1]`.
-        distribution: `[3]` (decode end, prefill end, request count); requests
-            before the decode end have one query each.
+        distribution: `[3]` (decode end, verify end, request count); requests
+            before the decode end have one query each, and with `verify_bq`
+            the requests from there to the verify end at most `verify_bq`.
         sinks: `[H, L]` f32 stack of the layers' sink logits (columns).
         sink_col: `[1]` int32: this layer's column of `sinks`.
         mask_words: `[T, 1, W]` int32 group bits (DSA), or None with `window`.
@@ -1002,6 +1015,8 @@ def hy4_flash_mla(
             which spans the window in such pieces.
         decode_bufs: KV block buffers of the decode call, even (two in use,
             the rest in flight).
+        verify_bq: Query tokens per block of the speculative verify windows,
+            or None to run them with the prefill blocks.
 
     Returns:
         `[T, H, 512]` bf16; rows past the scheduled tokens are zero.
@@ -1032,11 +1047,25 @@ def hy4_flash_mla(
         num_bufs=decode_bufs,
         **common,
     )
+    prefill_start = decode_end
+    if verify_bq is not None:
+        prefill_start = distribution[1]
+        out = _call(
+            *args,
+            out,
+            *meta,
+            jnp.stack([decode_end, prefill_start]).astype(jnp.int32),
+            bq=verify_bq,
+            bkv=prefill_bkv,
+            zero_tail=False,
+            max_q_len=verify_bq,
+            **common,
+        )
     return _call(
         *args,
         out,
         *meta,
-        jnp.stack([decode_end, distribution[2]]).astype(jnp.int32),
+        jnp.stack([prefill_start, distribution[2]]).astype(jnp.int32),
         bq=prefill_bq,
         bkv=prefill_bkv,
         **common,

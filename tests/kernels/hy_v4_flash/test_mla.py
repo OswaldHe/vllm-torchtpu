@@ -38,6 +38,9 @@ SLOTS = 8
 # (kv_len, q_len): two decodes, then prefill chunks (one starts mid-page and
 # mid-rope-tile, one is a whole first chunk).
 REQUESTS = [(700, 1), (1801, 1), (1500, 300), (1290, 515), (5, 5)]
+# Two decodes, two verify windows of 1 + 5 tokens (one across the page at
+# 1024, one the first tokens of its request), then a prefill chunk.
+VERIFY_REQUESTS = [(700, 1), (1801, 1), (1027, 6), (6, 6), (1500, 300)]
 NUM_TOKENS = 1152
 SCALE = 256**-0.5
 
@@ -53,42 +56,45 @@ def _fp8_values(u8):
 
 
 class _Batch:
-    def __init__(self, seed):
+    def __init__(self, seed, requests=REQUESTS, verify_end=None):
+        """`requests` with two decodes first; with `verify_end`, the requests
+        from there to `verify_end` are verify windows."""
         rng = np.random.default_rng(seed)
         self.rng = rng
+        self.requests = requests
         self.seq_lens = np.zeros(SLOTS, np.int32)
         self.starts = np.zeros(SLOTS + 1, np.int32)
-        for i, (kv, q) in enumerate(REQUESTS):
+        for i, (kv, q) in enumerate(requests):
             self.seq_lens[i] = kv
             self.starts[i + 1] = self.starts[i] + q
-        self.starts[len(REQUESTS) + 1 :] = self.starts[len(REQUESTS)]
-        self.total = int(self.starts[len(REQUESTS)])
+        self.starts[len(requests) + 1 :] = self.starts[len(requests)]
+        self.total = int(self.starts[len(requests)])
         perm = rng.permutation(PAGES - 1)
         self.tables = np.zeros((SLOTS, PAGES_PER_SEQ), np.int32)
-        for i in range(len(REQUESTS)):
+        for i in range(len(requests)):
             self.tables[i] = perm[i * PAGES_PER_SEQ : (i + 1) * PAGES_PER_SEQ]
         self.meta = [
             jnp.asarray(self.seq_lens),
             jnp.asarray(self.tables.reshape(-1)),
             jnp.asarray(self.starts),
-            jnp.asarray([2, len(REQUESTS), len(REQUESTS)], jnp.int32),
+            jnp.asarray([2, verify_end or len(requests), len(requests)], jnp.int32),
         ]
         # Latents of every position; earlier positions are already cached.
         self.latent = [
             (rng.standard_normal((kv, 512)) * 2).astype(np.float32)
-            for kv, _ in REQUESTS
+            for kv, _ in requests
         ]
         self.pe = [
-            rng.standard_normal((kv, 64)).astype(np.float32) for kv, _ in REQUESTS
+            rng.standard_normal((kv, 64)).astype(np.float32) for kv, _ in requests
         ]
         self.nope = rng.integers(0, 256, (PAGES, PAGE, 512)).astype(np.uint8)
         self.rope = rng.integers(0, 256, (PAGES, PAGE, 128)).astype(np.uint8)
-        for i, (kv, q) in enumerate(REQUESTS):
+        for i, (kv, q) in enumerate(requests):
             for pos in range(kv - q):
                 self._store(i, pos, self.latent[i][pos], self.pe[i][pos])
         self.kv_c = np.zeros((NUM_TOKENS, 512), np.float32)
         self.k_pe = np.zeros((NUM_TOKENS, 64), np.float32)
-        for i, (kv, q) in enumerate(REQUESTS):
+        for i, (kv, q) in enumerate(requests):
             self.kv_c[self.starts[i] : self.starts[i + 1]] = self.latent[i][kv - q :]
             self.k_pe[self.starts[i] : self.starts[i + 1]] = self.pe[i][kv - q :]
 
@@ -115,7 +121,7 @@ def _write(batch):
     nope, rope = write(*batch.caches(), kv_c, k_pe, *batch.meta)
     # The expected caches: this step's (bf16-rounded) latents stored.
     kv_c, k_pe = np.asarray(kv_c, np.float32), np.asarray(k_pe, np.float32)
-    for i, (kv, q) in enumerate(REQUESTS):
+    for i, (kv, q) in enumerate(batch.requests):
         for j, pos in enumerate(range(kv - q, kv)):
             t = batch.starts[i] + j
             batch._store(i, pos, kv_c[t], k_pe[t])
@@ -132,7 +138,7 @@ def _sink_stack(sinks, rng, col=3, layers=5):
 
 def _reference(batch, q_nope, q_pe, sinks, visible, k_scale=1.0):
     out = np.zeros(q_nope.shape, np.float32)
-    for i, (kv, q) in enumerate(REQUESTS):
+    for i, (kv, q) in enumerate(batch.requests):
         keys = np.arange(kv)
         pages, slots = batch.tables[i, keys // PAGE], keys % PAGE
         k_nope = _fp8_values(batch.nope[pages, slots]) * k_scale
@@ -156,7 +162,15 @@ CONFIGS = [{}, {"window_chunk": 128, "decode_bufs": 4, "k_scale": 0.5}]
 @pytest.mark.parametrize("config", CONFIGS, ids=["default", "chunk128"])
 @pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
 def test_mla_matches_reference(dsa, config):
-    batch = _Batch(1)
+    _check_reference(_Batch(1), dsa, config)
+
+
+@pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
+def test_mla_runs_verify_windows_in_small_query_blocks(dsa):
+    _check_reference(_Batch(3, VERIFY_REQUESTS, verify_end=4), dsa, {"verify_bq": 8})
+
+
+def _check_reference(batch, dsa, config):
     nope, rope = _write(batch)
     heads = 4 if dsa else 8
     rng = batch.rng
@@ -173,7 +187,7 @@ def test_mla_matches_reference(dsa, config):
         # Random groups before each token's own, plus its own (the tail).
         groups = {}
         bits = np.zeros((NUM_TOKENS, 1, 128), np.uint32)
-        for i, (kv, q) in enumerate(REQUESTS):
+        for i, (kv, q) in enumerate(batch.requests):
             for j in range(q):
                 t, pos = batch.starts[i] + j, kv - q + j
                 g = np.arange(pos // 4)
@@ -325,3 +339,38 @@ def test_mla_estimates_bound_each_calls_queries_and_reads(dsa):
         assert est["flops"] == 2 * queries * span * heads * (2 * 512 + 64)
         assert est["transcendentals"] == queries * span * heads
         assert est["bytes_accessed"] == reads * (512 + 128) + queries * row
+
+
+def test_mla_verify_estimate_bounds_its_queries_by_the_window():
+    heads = 4
+    rng = np.random.default_rng(0)
+    q_nope = jnp.zeros((NUM_TOKENS, heads, 512), jnp.bfloat16)
+    q_pe = jnp.zeros((NUM_TOKENS, heads, 64), jnp.bfloat16)
+    nope = jnp.zeros((PAGES, PAGE, 4, 128), jnp.uint8)
+    rope = jnp.zeros((PAGES, PAGE // 4, 4, 128), jnp.uint8)
+    words = jnp.zeros((NUM_TOKENS, 1, 128), jnp.int32)
+    got = kernel_cost_estimates(
+        lambda *a: mla.hy4_flash_mla(
+            *a,
+            window=None,
+            sm_scale=SCALE,
+            decode_bkv=PAGE,
+            prefill_bkv=PAGE,
+            verify_bq=8,
+        ),
+        q_nope,
+        q_pe,
+        nope,
+        rope,
+        *_Batch(3, VERIFY_REQUESTS, verify_end=4).meta,
+        *_sink_stack(np.zeros(heads, np.float32), rng),
+        words,
+    )
+    (verify,) = (v for k, v in got.items() if k.startswith("hy4_flash_mla-dsa-bq8-"))
+    (prefill,) = (v for k, v in got.items() if k.startswith("hy4_flash_mla-dsa-bq128-"))
+    # A block of 8 queries per request slot, each reading the whole context.
+    context = PAGES_PER_SEQ * PAGE
+    assert verify["flops"] == 2 * SLOTS * 8 * context * heads * (2 * 512 + 64)
+    assert prefill["flops"] == (
+        2 * (NUM_TOKENS - SLOTS) * context * heads * (2 * 512 + 64)
+    )
