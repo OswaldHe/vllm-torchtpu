@@ -41,6 +41,7 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import torch
 from torch import nn
 from torch.tpu import pallas
@@ -310,6 +311,27 @@ class HCPre(nn.Module):
 Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
 # `HYV4FlashModel._engram_inputs`: newest-token terms, partial hashes, live.
 EngramInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def pack_token_terms(terms: np.ndarray) -> torch.Tensor:
+    """`EngramHasher.token_terms` (`[L, V]` int64) as the int32 rows `[V, 2L]`
+    that `gather_token_terms` reads: each layer's term as its low word, then
+    its high word."""
+    return torch.from_numpy(np.ascontiguousarray(terms.T).view("<i4").copy())
+
+
+def gather_token_terms(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """The `[L, T]` int64 terms of `ids` from a `pack_token_terms` table.
+
+    The TPU splits int64 into 32-bit halves: an int64 table would be split
+    whole (and relaid out) every step, 160 us for the 4 x 120832 terms, to
+    gather a few columns. Gathering int32 rows and joining the words of those
+    costs next to nothing.
+    """
+    rows = table[ids].to(torch.int64)
+    low = rows[:, 0::2] & 0xFFFFFFFF
+    # The sign-extended high word shifted past bit 31: its two's complement.
+    return ((rows[:, 1::2] << 32) | low).T
 
 
 class HCLayer(nn.Module):
@@ -956,10 +978,11 @@ class HYV4FlashModel(nn.Module):
             torch.zeros((max_tokens, engram_layers * orders + 1), dtype=torch.int64),
             persistent=False,
         )
-        # `EngramHasher.token_terms`, set once the token map loads.
+        # `pack_token_terms(EngramHasher.token_terms())`, set once the token
+        # map loads.
         self.register_buffer(
             "engram_token_terms",
-            torch.zeros((engram_layers, config.vocab_size), dtype=torch.int64),
+            torch.zeros((config.vocab_size, 2 * engram_layers), dtype=torch.int32),
             persistent=False,
         )
         self.hc_head = HCHead(config)
@@ -1030,7 +1053,7 @@ class HYV4FlashModel(nn.Module):
             & (own < vocab)
             & (own != self.hasher.pad_token_id)
         )
-        terms = self.engram_token_terms[:, own.clamp(0, vocab - 1)]
+        terms = gather_token_terms(self.engram_token_terms, own.clamp(0, vocab - 1))
         return terms, inputs[:, :-1], live
 
     def engram_layers(self) -> list[FlashEngram]:
@@ -1184,7 +1207,7 @@ class HYV4FlashForCausalLM(nn.Module):
                     hasher = self.model.hasher
                     hasher.load_lookup(value.numpy())
                     self.model.engram_token_terms.copy_(
-                        torch.from_numpy(hasher.token_terms())
+                        pack_token_terms(hasher.token_terms())
                     )
                 elif layer.engram_layer.load_weight(leaf, value):
                     loaded.add(f"{head}.engram_layer.{leaf}")

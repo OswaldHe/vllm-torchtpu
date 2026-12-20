@@ -566,3 +566,29 @@ def test_gated_update_matches_reference():
     )
     # The kernels sum in another order: a value or a gate a bf16 step apart.
     torch.testing.assert_close(out.float(), expected.float(), rtol=2 / 128, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
+)
+def test_token_terms_gather_as_int32_rows(device):
+    """`gather_token_terms` of a `pack_token_terms` table is the int64 terms
+    of the ids, signs and extreme values included (on the TPU, compiled: it
+    emulates int64)."""
+    from vllm_torchtpu.models.hy_v4_flash.model import (
+        gather_token_terms,
+        pack_token_terms,
+    )
+
+    rng = np.random.default_rng(3)
+    terms = rng.integers(-(2**63), 2**63 - 1, size=(4, 50), dtype=np.int64)
+    terms[0, :4] = [-1, 0, -(2**63), 2**63 - 1]
+    terms[1, :4] = [2**32 - 1, -(2**32), 2**31, -(2**31) - 1]
+    table = pack_token_terms(terms)
+    assert table.dtype == torch.int32 and tuple(table.shape) == (50, 8)
+    ids = torch.tensor([0, 1, 2, 3, 49, 7, 3])
+    gather = gather_token_terms
+    if device == "tpu":
+        gather = torch.compile(gather_token_terms, backend="tpu", dynamic=False)
+    got = gather(table.to(device), ids.to(device)).cpu()
+    np.testing.assert_array_equal(got.numpy(), terms[:, ids.numpy()])
