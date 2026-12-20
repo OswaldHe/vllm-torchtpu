@@ -115,8 +115,19 @@ def two_shot_split(rows: int, cols: int, n: int) -> tuple[int, int] | None:
     return None
 
 
-def _kernel(
-    x_hbm,
+def _signal_barrier(me: jax.Array, n: int) -> jax.Array:
+    """Tells every other device that this one has entered the kernel and
+    returns the barrier semaphore their signals count on."""
+    barrier = pltpu.get_barrier_semaphore()
+    for k in range(1, n):
+        pl.semaphore_signal(
+            barrier, 1, device_id=(lax.rem(me + k, n),), device_id_type=_MESH
+        )
+    return barrier
+
+
+def _exchange(
+    src,
     o_hbm,
     buf,
     acc_out,
@@ -124,15 +135,15 @@ def _kernel(
     send_sem,
     recv_sem,
     *,
-    axis_name,
+    barrier,
+    me,
     n,
     oneshot,
     split,
 ):
-    # The device index from Mosaic: an XLA `partition-id` outside the kernel
-    # is not partitionable, and an index operand would be a per-rank input.
-    me = lax.axis_index(axis_name)
-    rows, cols = x_hbm.shape
+    """The all-reduce of `src` (in HBM or VMEM) into `o_hbm`, once this
+    device has signalled `barrier` (`_signal_barrier`)."""
+    rows, cols = src.shape
     row_splits, col_splits = split
     height, width = rows // row_splits, cols // col_splits
 
@@ -155,19 +166,14 @@ def _kernel(
         ).start()
 
     # Own contribution, while the barrier waits.
-    own = pltpu.make_async_copy(part(x_hbm, me), buf.at[me], local_sem)
+    own = pltpu.make_async_copy(part(src, me), buf.at[me], local_sem)
     own.start()
-    barrier = pltpu.get_barrier_semaphore()
-    for k in range(1, n):
-        pl.semaphore_signal(
-            barrier, 1, device_id=(lax.rem(me + k, n),), device_id_type=_MESH
-        )
     pl.semaphore_wait(barrier, n - 1)
 
     # Device p's contribution (its slice `me` in two-shot) lands in buf[p].
     for k in range(1, n):
         peer = lax.rem(me + k, n)
-        send(part(x_hbm, peer), buf.at[me], 0, peer)
+        send(part(src, peer), buf.at[me], 0, peer)
     own.wait()
     for _ in range(n - 1):
         _wait(buf.at[0], recv_sem.at[0])
@@ -188,6 +194,23 @@ def _kernel(
     for _ in range(n - 1):
         _wait(buf.at[0], send_sem.at[0])
     out.wait()
+
+
+def _kernel(x_hbm, o_hbm, *scratch, axis_name, n, oneshot, split):
+    # The device index from Mosaic: an XLA `partition-id` outside the kernel
+    # is not partitionable, and an index operand would be a per-rank input.
+    me = lax.axis_index(axis_name)
+    barrier = _signal_barrier(me, n)
+    _exchange(
+        x_hbm,
+        o_hbm,
+        *scratch,
+        barrier=barrier,
+        me=me,
+        n=n,
+        oneshot=oneshot,
+        split=split,
+    )
 
 
 def all_reduce_shard(
