@@ -587,9 +587,10 @@ def use_routing_kernel(experts: nn.Module) -> bool:
 
 
 @functools.cache
-def _dense_moe_op(swiglu_limit: float | None):
-    """The dense-expert MoE op (`kernels/moe_dense_expert_w8.py`)."""
-    key = "pallas::dense_expert_moe_w8"
+def _dense_moe_op(swiglu_limit: float | None, global_experts: int):
+    """The dense-expert MoE op (`kernels/moe_dense_expert_w8.py`) for a model
+    of `global_experts` routed experts."""
+    key = f"pallas::dense_expert_moe_w8_n{global_experts}"
     if swiglu_limit is not None:
         key += f"_l{swiglu_limit:g}".replace(".", "p").replace("-", "m")
 
@@ -615,6 +616,7 @@ def _dense_moe_op(swiglu_limit: float | None):
             s1,
             s2,
             swiglu_limit=swiglu_limit,
+            global_experts=global_experts,
         )
 
     op = pallas.jax_op(key, run)
@@ -630,13 +632,18 @@ class Fp8MoEKernelApply:
     kernel) and runs the FP8 MoE kernel; a larger step, or a layer that
     another TPU MoE path armed, runs the TPU FP8 method's."""
 
-    def __init__(self, method: VllmFp8MoEMethodTPU, swiglu_limit: float | None):
+    def __init__(
+        self,
+        method: VllmFp8MoEMethodTPU,
+        swiglu_limit: float | None,
+        global_experts: int,
+    ):
         self._method = method
         self._inner = method.apply_monolithic
         self._activation = (
             "silu" if swiglu_limit is None else clamped_silu_activation(swiglu_limit)
         )
-        self._op = _dense_moe_op(swiglu_limit)
+        self._op = _dense_moe_op(swiglu_limit, global_experts)
 
     def _takes(self, layer: nn.Module, x: torch.Tensor) -> bool:
         method = self._method
@@ -711,7 +718,9 @@ def use_fp8_moe_kernel(experts: nn.Module, swiglu_limit: float | None) -> bool:
     if not isinstance(method, VllmFp8MoEMethodTPU):
         return False
     # pyrefly: ignore[bad-assignment]
-    method.apply_monolithic = Fp8MoEKernelApply(method, swiglu_limit)
+    method.apply_monolithic = Fp8MoEKernelApply(
+        method, swiglu_limit, experts.moe_config.num_experts
+    )
     logger.info_once(
         "Hy4-Flash: MoE steps of up to %d tokens run the FP8 MoE kernel",
         dense_moe_kernel.MAX_TOKENS,

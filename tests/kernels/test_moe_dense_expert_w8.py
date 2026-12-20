@@ -19,7 +19,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.moe_dense_expert_w8 import dense_expert_moe_w8
+from tests.utils.cost_estimates import kernel_cost_estimates
+from vllm_torchtpu.kernels.moe_dense_expert_w8 import (
+    GATHER_TILE,
+    dense_expert_moe_w8,
+)
 
 
 def _interpret() -> bool:
@@ -187,3 +191,49 @@ def test_no_local_routes_gives_zeros(gather):
         interpret=_interpret(),
     )
     np.testing.assert_array_equal(np.asarray(got.astype(jnp.float32)), 0)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "tokens, global_experts, gather",
+    [
+        (8, 512, False),  # decode: 8 * 16 / 512 routes, about 0.25 per expert
+        (64, 64, False),  # one rank: every expert routed to
+        (1024, 512, True),  # prefill: 32 routes per expert, one tile each
+        (2048, 64, True),  # one rank: 512 routes per expert, four tiles
+    ],
+)
+def test_estimates_the_experts_even_routing_reaches(tokens, global_experts, gather):
+    hidden, inter, experts, topk = 1536, 1536, 64, 16
+    *_, start, w1, w2, s1, s2 = _inputs(8, rank=0, ranks=8)
+    x = jnp.zeros((tokens, hidden), jnp.bfloat16)
+    ids = jnp.zeros((tokens, topk), jnp.int32)
+    weights = jnp.zeros((tokens, topk), jnp.float32)
+    live = jnp.ones((tokens,), jnp.int32)
+    got = kernel_cost_estimates(
+        lambda *a: dense_expert_moe_w8(
+            *a, gather=gather, global_experts=None if global_experts == 64 else 512
+        ),
+        x,
+        ids,
+        weights,
+        live,
+        start,
+        w1,
+        w2,
+        s1,
+        s2,
+    )[f"dense_expert_moe_w8_t{tokens}_e{experts}"]
+    active = experts * (1 - (1 - topk / global_experts) ** tokens)
+    if gather:
+        tiles = max(active, tokens * topk * experts / global_experts / GATHER_TILE)
+        rows = tiles * GATHER_TILE
+        moves = 4 * tokens * hidden * rows  # one-hot matmuls in and out
+    else:
+        rows, moves = active * tokens, 0
+    assert got["flops"] == round(6 * rows * hidden * inter + moves)
+    assert got["transcendentals"] == round(rows * inter)
+    expert = 3 * hidden * inter + 4 * (2 * inter + hidden)  # FP8 weights, scales
+    small = 4 + tokens * (2 * hidden + 8 * topk + 4)  # start, x, ids, weights, live
+    want = active * expert + small + 2 * tokens * hidden
+    assert got["bytes_accessed"] == round(want)

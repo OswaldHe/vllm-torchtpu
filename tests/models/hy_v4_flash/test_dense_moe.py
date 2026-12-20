@@ -65,7 +65,7 @@ def test_takes_only_kernel_sized_default_fp8_steps(
     from vllm_torchtpu.models.hy_v4_flash import model
 
     method, inner_calls = _method(**method_fields)
-    apply = model.Fp8MoEKernelApply(method, LIMIT)
+    apply = model.Fp8MoEKernelApply(method, LIMIT, 4 * EXPERTS)
     op_calls = []
     monkeypatch.setattr(apply, "_op", lambda *args: op_calls.append(args) or "dense")
     monkeypatch.setattr(
@@ -95,21 +95,28 @@ def test_takes_only_kernel_sized_default_fp8_steps(
         assert live.tolist() == [1, 1, 1] + [0] * (rows - 3)
 
 
-def test_installs_only_on_the_tpu_fp8_method():
+def test_installs_only_on_the_tpu_fp8_method(monkeypatch):
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+    from vllm_torchtpu.models.hy_v4_flash import model
     from vllm_torchtpu.models.hy_v4_flash.model import (
         Fp8MoEKernelApply,
         use_fp8_moe_kernel,
     )
+
+    monkeypatch.setattr(model, "_dense_moe_op", lambda *args: args)
 
     other = SimpleNamespace(quant_method=SimpleNamespace(apply_monolithic=print))
     assert not use_fp8_moe_kernel(other, LIMIT)
     assert other.quant_method.apply_monolithic is print
 
     method = object.__new__(VllmFp8MoEMethodTPU)
-    fp8 = SimpleNamespace(quant_method=method)
+    fp8 = SimpleNamespace(
+        quant_method=method, moe_config=SimpleNamespace(num_experts=4 * EXPERTS)
+    )
     assert use_fp8_moe_kernel(fp8, LIMIT)
     assert isinstance(method.apply_monolithic, Fp8MoEKernelApply)
+    # The op for the model's expert count, not this rank's.
+    assert method.apply_monolithic._op == (LIMIT, 4 * EXPERTS)
 
 
 def _reference(x, ids, weights, live, start, w1, w2, s1, s2):
@@ -127,12 +134,12 @@ def _reference(x, ids, weights, live, start, w1, w2, s1, s2):
     return out
 
 
-@pytest.mark.tpu_test
-def test_op_matches_reference():
-    from vllm_torchtpu.models.hy_v4_flash.model import _dense_moe_op
+ROWS, LIVE_ROWS, START = 32, 20, 8
 
+
+def _op_args():
     gen = torch.Generator().manual_seed(0)
-    rows, live_rows, start = 32, 20, 8
+    rows, live_rows, start = ROWS, LIVE_ROWS, START
     x = torch.randn(rows, HIDDEN, generator=gen).bfloat16()
     ids = torch.stack(
         [torch.randperm(4 * EXPERTS, generator=gen)[:TOPK] for _ in range(rows)]
@@ -147,12 +154,35 @@ def test_op_matches_reference():
     )
     s1 = torch.rand(EXPERTS, 1, 1, 2 * INTER, generator=gen) / 256
     s2 = torch.rand(EXPERTS, 1, 1, HIDDEN, generator=gen) / 256
-    start_t = torch.tensor(start, dtype=torch.int32)
-    args = (x, ids, weights, live, start_t, w1, w2, s1, s2)
+    return x, ids, weights, live, torch.tensor(start, dtype=torch.int32), w1, w2, s1, s2
 
-    got = _dense_moe_op(LIMIT)(*(t.to("tpu") for t in args)).cpu()
-    want = _reference(x, ids, weights, live, start, w1, w2, s1, s2)
+
+@pytest.mark.tpu_test
+def test_op_matches_reference():
+    from vllm_torchtpu.models.hy_v4_flash.model import _dense_moe_op
+
+    args = _op_args()
+    got = _dense_moe_op(LIMIT, 4 * EXPERTS)(*(t.to("tpu") for t in args)).cpu()
+    want = _reference(*args[:4], START, *args[5:])
 
     assert got.dtype == torch.bfloat16
-    assert (got[live_rows:] == 0).all()
+    assert (got[LIVE_ROWS:] == 0).all()
     torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.tpu_test
+def test_op_gives_the_kernel_the_models_expert_count(monkeypatch):
+    """The kernel's cost estimate counts the experts a step reaches out of
+    the model's, not this rank's."""
+    from vllm_torchtpu.models.hy_v4_flash import model
+
+    kernel, seen = model.dense_moe_kernel.dense_expert_moe_w8, []
+
+    def spy(*args, **kw):
+        seen.append(kw["global_experts"])
+        return kernel(*args, **kw)
+
+    monkeypatch.setattr(model.dense_moe_kernel, "dense_expert_moe_w8", spy)
+    # An expert count no other test uses: the op traces afresh.
+    model._dense_moe_op(LIMIT, 8 * EXPERTS)(*(t.to("tpu") for t in _op_args()))
+    assert seen == [8 * EXPERTS]

@@ -58,6 +58,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
 _LANES = 128
 _SUBLANES = 8
 _DMAS_PER_EXPERT = 4
@@ -268,8 +270,39 @@ def _kernel(
     out_ref[...] = acc_ref[...].astype(out_ref.dtype)
 
 
+def _cost_estimate(
+    small: list[jax.Array],
+    weights: list[jax.Array],
+    out: jax.ShapeDtypeStruct,
+    *,
+    topk: int,
+    global_experts: int,
+    tile: int | None,
+) -> pl.CostEstimate:
+    """The expected cost when the tokens route evenly: each of `T` tokens
+    picks each local expert with chance `K / N`, so `E * (1 - (1 - K / N)**T)`
+    experts are routed to and DMA'd in. Each takes every token the dense way;
+    the gathered way, tiles of its routes and the one-hot matmuls that move
+    them in and out."""
+    tokens, hidden = out.shape
+    experts, inter, _ = weights[1].shape
+    active = experts * (1 - (1 - topk / global_experts) ** tokens)
+    if tile is None:
+        rows, moves = active * tokens, 0.0
+    else:
+        routes = tokens * topk * experts / global_experts
+        rows = max(active, routes / tile) * tile
+        moves = 4 * tokens * hidden * rows
+    return estimate(
+        flops=6 * rows * hidden * inter + moves,
+        transcendentals=rows * inter,  # SiLU's exp
+        bytes_accessed=active * nbytes(*weights) / experts + nbytes(*small, out),
+    )
+
+
 @functools.partial(
-    jax.jit, static_argnames=("swiglu_limit", "slots", "gather", "interpret")
+    jax.jit,
+    static_argnames=("swiglu_limit", "slots", "gather", "global_experts", "interpret"),
 )
 def dense_expert_moe_w8(
     x: jax.Array,
@@ -285,6 +318,7 @@ def dense_expert_moe_w8(
     swiglu_limit: float | None = None,
     slots: int = 3,
     gather: bool | None = None,
+    global_experts: int | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """This rank's routed-expert sum `[T, H]` bf16, before any all-reduce.
@@ -304,6 +338,8 @@ def dense_expert_moe_w8(
         ahead of the one computing.
       gather: the gathered way rather than the dense one; None picks it above
         `GATHER_ROWS` tokens.
+      global_experts: the model's routed expert count `N`, for the cost
+        estimate's expected routed experts; None if `E` are all of them.
     """
     tokens, hidden = x.shape
     topk = topk_ids.shape[1]
@@ -347,9 +383,22 @@ def dense_expert_moe_w8(
     vmem_limit = None
     if not interpret:
         vmem_limit = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+    small = [experts_start, x, topk_ids, topk_weights.astype(jnp.float32)]
+    small.append(live.reshape(tokens, 1))
+    weights = [w1, w2, s1.astype(jnp.float32), s2.astype(jnp.float32)]
+    out_shape = jax.ShapeDtypeStruct((tokens, hidden), x.dtype)
+    cost = _cost_estimate(
+        small,
+        weights,
+        out_shape,
+        topk=topk,
+        global_experts=global_experts or experts,
+        tile=tile,
+    )
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((tokens, hidden), x.dtype),
+        out_shape=out_shape,
+        cost_estimate=cost,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
@@ -377,14 +426,4 @@ def dense_expert_moe_w8(
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit),
         interpret=pltpu.InterpretParams() if interpret else False,
         name=f"dense_expert_moe_w8_t{tokens}_e{experts}",
-    )(
-        experts_start,
-        x,
-        topk_ids,
-        topk_weights.astype(jnp.float32),
-        live.reshape(tokens, 1),
-        w1,
-        w2,
-        s1.astype(jnp.float32),
-        s2.astype(jnp.float32),
-    )
+    )(*small, *weights)
