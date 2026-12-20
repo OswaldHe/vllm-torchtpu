@@ -108,6 +108,37 @@ def test_head_range_covers_heads(tp):
     assert all(a[1] == b[0] and a[0] < a[1] for a, b in zip(ranges, ranges[1:]))
 
 
+def _history(ids):
+    history = np.full((len(ids), 3), -1, dtype=np.int64)
+    for shift in range(3):
+        history[shift:, shift] = ids[: len(ids) - shift]
+    return history
+
+
+def test_newest_token_terms_complete_the_partial_hashes():
+    """The device's `token_terms[l, id_p] ^ partials` modulo each head's
+    prime is `buckets`' row for every token that has buckets."""
+    rng = np.random.default_rng(2)
+    config = _config()
+    hasher = EngramHasher(config)
+    hasher.load_lookup(rng.integers(0, 120, size=VOCAB - 20))
+    ids = rng.integers(0, VOCAB + 10, size=40)
+    ids[[3, 17]] = PAD
+    history = _history(ids)
+    want = hasher.buckets(history)
+    partials = hasher.partials(history[:, 1:]).reshape(len(ids), 2, 2)
+    terms = hasher.token_terms()
+    own = np.clip(ids, 0, VOCAB - 1)
+    live = (ids < VOCAB) & (ids != PAD)
+    assert (want[:, ~live] == -1).all() and (want[:, live] >= 0).all()
+    for layer in range(2):
+        rolling = terms[layer, own][:, None] ^ partials[:, layer]
+        heads = config.engram_n_head_per_ngram
+        for head, prime in enumerate(hasher.sizes[layer]):
+            row = np.mod(rolling[:, head // heads], prime) + hasher.offsets[layer, head]
+            np.testing.assert_array_equal(row[live], want[layer, live, head])
+
+
 def test_table_gather_writes_local_rows(monkeypatch):
     from vllm_torchtpu.models.hy_v4_flash import engram
 

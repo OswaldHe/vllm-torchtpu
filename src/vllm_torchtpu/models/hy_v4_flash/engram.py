@@ -130,6 +130,37 @@ class EngramHasher:
     def ready(self) -> bool:
         return self.token_map is not None
 
+    def token_terms(self) -> np.ndarray:
+        """`[layers, vocab]` int64: each token's own term of every n-gram
+        hash ending at it, `token_map[id] * multiplier[0]` (wrapping)."""
+        assert self.token_map is not None and self.multipliers is not None
+        with np.errstate(over="ignore"):
+            return self.token_map[None, :] * self.multipliers[:, :1]
+
+    def partials(self, history: np.ndarray) -> np.ndarray:
+        """The terms of every n-gram hash but the newest token's, XORed.
+
+        Args:
+            history: `[T, max_ngram - 1]` int64 ids at positions `p-1, p-2,
+                ...`; `-1` where the position is before the sequence start.
+
+        Returns:
+            `[T, layers * orders]` int64; `token_terms()[l, id_p] ^
+            partials[:, l * orders + o]` is `buckets`' rolling hash of order
+            `o + 2` in layer `l`.
+        """
+        assert self.token_map is not None and self.multipliers is not None
+        blocked = np.logical_or.accumulate(
+            (history < 0) | (history >= self.vocab_size), axis=1
+        )
+        source = self.token_map[np.clip(history, 0, self.vocab_size - 1)]
+        value = np.where(blocked, self.pad_id, source)
+        with np.errstate(over="ignore"):
+            rolling = np.bitwise_xor.accumulate(
+                value[None] * self.multipliers[:, None, 1:], axis=2
+            )  # [layers, T, orders]
+        return rolling.transpose(1, 0, 2).reshape(history.shape[0], -1)
+
     def buckets(self, history: np.ndarray) -> np.ndarray:
         """Global buckets of each token's n-grams.
 
