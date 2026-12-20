@@ -18,7 +18,8 @@
 - `try_forward`: before every forward, stages where each token's older
   n-gram ids are (`engram_sources`) and copies that to the device buffer the
   compiled forward hashes from. It always returns None (the stock forward
-  runs).
+  runs). Under async scheduling with speculative decoding, `VerifyWindows`
+  then corrects on the device the lookbacks the host cannot know yet.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks
 
@@ -71,6 +73,7 @@ class HYV4FlashHooks(ModelHooks):
     def __init__(self) -> None:
         # Host copy of the backbone's `engram_inputs`.
         self._staging: np.ndarray | None = None
+        self._windows: VerifyWindows | None = None
 
     def on_load(self, runner: Any) -> None:
         # 648 fewer forward inputs, each costing the host time at every launch
@@ -130,13 +133,6 @@ class HYV4FlashHooks(ModelHooks):
         backbone = _backbone(runner)
         if not backbone.engram_layers():
             return None
-        if runner.speculative_config is not None and (
-            runner.scheduler_config.async_scheduling
-        ):
-            raise NotImplementedError(
-                "Hy4-Flash Engram reads the ids before each chunk from the "
-                "host: speculative decoding needs async scheduling off"
-            )
         num_tokens = int(inputs.positions.shape[-1])
         target = backbone.engram_inputs
         if self._staging is None:
@@ -146,7 +142,35 @@ class HYV4FlashHooks(ModelHooks):
         target.copy_(
             torch.from_numpy(self._staging).to(target.device, non_blocking=True)
         )
+        windows = self._verify_windows(runner, backbone)
+        if windows is not None:
+            assert inputs.input_ids is not None, "Hy4-Flash Engram needs the input ids"
+            windows.step(runner, target, max_tokens, inputs.input_ids)
         return None
+
+    def precompile(self, runner: Any) -> None:
+        backbone = _backbone(runner)
+        windows = self._verify_windows(runner, backbone)
+        if windows is not None:
+            windows.precompile(
+                runner,
+                backbone.engram_inputs,
+                backbone.engram_max_tokens,
+                list(runner.num_tokens_paddings),
+            )
+
+    def _verify_windows(self, runner: Any, backbone: Any) -> VerifyWindows | None:
+        """Speculative decoding under async scheduling only."""
+        spec = runner.speculative_config
+        if (
+            self._windows is None
+            and spec is not None
+            and runner.scheduler_config.async_scheduling
+            and backbone.engram_layers()
+        ):
+            rows = backbone.engram_inputs.shape[0] - backbone.engram_max_tokens
+            self._windows = VerifyWindows(spec.num_speculative_tokens + 1, rows)
+        return self._windows
 
 
 def engram_sources(
@@ -163,8 +187,9 @@ def engram_sources(
     its ids before its chunk, `-1` before the sequence start.
 
     The device reads every id of the chunk itself: under async scheduling
-    the previous step's tokens are still in flight. The lookback is settled:
-    it ends a step before the chunk's newest in-flight token.
+    the previous step's tokens are still in flight. Without drafts the
+    lookback is settled, ending a step before the chunk's newest in-flight
+    token; after a verify window `VerifyWindows` replaces it.
     """
     orders = staging.shape[1] - 1
     staging[:num_tokens] = -1
@@ -198,3 +223,139 @@ def engram_sources(
         source = first - 1 - m
         ids = batch.token_ids_cpu[rows, np.maximum(source, 0)]
         staging[max_tokens + scheduled, m] = np.where(source >= 0, ids, -1)
+
+
+class VerifyWindows:
+    """The Engram lookbacks of requests that continue a verify window under
+    async scheduling, carried on the device.
+
+    When the host stages a step, the previous step's verify windows are in
+    flight: how many drafts each accepted, so where its next chunk starts
+    and which ids precede it, is known on the device only. This keeps each
+    request's ids around its chunk, `orders` before it and its first
+    `width` tokens (`[R, orders + width]`), and at the next step replaces
+    the host's lookback of each request that had a chunk of at most `width`
+    tokens with the ids before its new chunk: the old chunk's first
+    `accepted + 1` tokens, `accepted` its scheduled drafts (its tokens but
+    one) less the runner's rejected count, which is 0 without drafts.
+    After a longer chunk (a prefill) the host's lookback is settled.
+    """
+
+    def __init__(self, width: int, num_rows: int) -> None:
+        self.width = width
+        self._ids: torch.Tensor | None = None
+        # Request id -> (row, tokens) of the last step's chunks.
+        self._rows: dict[str, tuple[int, int]] = {}
+        # Host staging, as `HYV4FlashHooks._staging`.
+        self._first = np.zeros(num_rows, dtype=np.int32)
+        self._carry = np.zeros((4, num_rows), dtype=np.int32)
+
+    def step(
+        self,
+        runner: Any,
+        inputs: torch.Tensor,
+        max_tokens: int,
+        input_ids: torch.Tensor,
+    ) -> None:
+        """Carry the lookbacks into `inputs` (`engram_inputs`, staged), then
+        keep this step's chunks."""
+        batch = runner.input_batch
+        start = runner.chunk_start_index
+        lookback = inputs[max_tokens:, :-1]
+        rows: dict[str, tuple[int, int]] = {}
+        first = self._first
+        first[:] = 0
+        if start is not None and batch.num_reqs > start:
+            if start != 0:
+                raise NotImplementedError(
+                    "Hy4-Flash Engram carries verify windows within one chunk"
+                )
+            num_reqs = min(batch.num_reqs, runner.query_start_loc_np.shape[0] - 1)
+            starts = runner.query_start_loc_np[: num_reqs + 1].astype(np.int64)
+            carry = self._carry
+            carry[0] = 0
+            pre = runner._pre_async_results
+            rejected = None if pre is None else pre.spec_decode_num_rejected_tokens
+            for r in range(num_reqs):
+                count = int(starts[r + 1] - starts[r])
+                req_id = batch.req_ids[r]
+                if count == 0 or req_id is None:
+                    continue
+                first[r] = starts[r]
+                if count <= self.width:
+                    rows[req_id] = (r, count)
+                previous = self._rows.get(req_id)
+                if previous is None or rejected is None:
+                    continue
+                index = pre.req_id_to_index_copy.get(req_id)
+                if index is not None:
+                    carry[:, r] = (1, previous[0], index, previous[1] - 1)
+            if self._ids is not None and rejected is not None and carry[0].any():
+                carried = _carry(
+                    lookback,
+                    self._ids,
+                    rejected,
+                    torch.from_numpy(carry).to(inputs.device, non_blocking=True),
+                )
+                lookback.copy_(carried)
+        self._rows = rows
+        first_device = torch.from_numpy(first).to(inputs.device, non_blocking=True)
+        self._ids = _window_ids(lookback, input_ids, first_device, self.width)
+
+    @torch.no_grad()
+    def precompile(
+        self, runner: Any, inputs: torch.Tensor, max_tokens: int, buckets: list[int]
+    ) -> None:
+        """Warm `_window_ids` at every token bucket and `_carry`: a compile
+        mid-serving allocates HBM scratch next to a full KV cache."""
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        lookback = inputs[max_tokens:, :-1]
+        device = inputs.device
+        first = torch.zeros(lookback.shape[0], dtype=torch.int32, device=device)
+        with runner._precompile_timed("Hy4-Flash Engram verify windows"):
+            ids = lookback
+            for num_tokens in buckets:
+                input_ids = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+                ids = _window_ids(lookback, input_ids, first, self.width)
+                synchronize_tensors([ids])
+            rejected = torch.zeros(
+                runner._async_spec_source_rows(), dtype=torch.int32, device=device
+            )
+            carry = torch.zeros(
+                (4, lookback.shape[0]), dtype=torch.int32, device=device
+            )
+            synchronize_tensors([_carry(lookback, ids, rejected, carry)])
+
+
+@tpu_compile
+def _carry(
+    lookback: torch.Tensor,
+    ids: torch.Tensor,
+    rejected: torch.Tensor,
+    carry: torch.Tensor,
+) -> torch.Tensor:
+    """`[R, orders]` lookbacks: for each request `carry[0]` marks, the ids
+    before the window after its last one (its row `carry[1]` of `ids`,
+    `VerifyWindows`), which accepted `carry[3]` scheduled drafts less
+    `rejected[carry[2]]`; the others' `lookback`."""
+    orders = lookback.shape[1]
+    width = ids.shape[1] - orders
+    marked, row, index, drafts = carry.unbind(0)
+    accepted = (drafts - rejected[index]).clamp(0, width - 1)
+    # The new window starts `accepted + 1` after the old one, which is at
+    # column `orders` of `ids`; lookback slot `m` is `m + 1` before it.
+    column = accepted[:, None] + orders - torch.arange(orders, device=ids.device)
+    carried = ids[row].gather(1, column.long())
+    return torch.where(marked[:, None] != 0, carried, lookback)
+
+
+@tpu_compile
+def _window_ids(
+    lookback: torch.Tensor, input_ids: torch.Tensor, first: torch.Tensor, width: int
+) -> torch.Tensor:
+    """`[R, orders + width]`: each request's lookback, oldest first, then
+    the `width` ids of its chunk from its first token (`first`)."""
+    index = first[:, None] + torch.arange(width, device=first.device)
+    window = input_ids.to(torch.int32)[index.clamp(max=input_ids.shape[0] - 1)]
+    return torch.cat((lookback.flip(1), window), dim=1)

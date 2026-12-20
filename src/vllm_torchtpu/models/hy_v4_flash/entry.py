@@ -108,15 +108,6 @@ def _check_speculative_decoding(vllm_config: VllmConfig) -> None:
             "Hy4-Flash on TPU speculates only with its DFly drafter: "
             """--speculative-config '{"method": "dfly"}'"""
         )
-    scheduler = vllm_config.scheduler_config
-    if scheduler.async_scheduling:
-        raise ValueError(
-            "Hy4-Flash DFly on TPU needs --no-async-scheduling: the Engram "
-            "reads the drafts from the host's token history"
-        )
-    if scheduler.async_scheduling is None:
-        logger.info("Hy4-Flash DFly: turning async scheduling off.")
-        scheduler.async_scheduling = False
 
 
 def _check_cache_layout() -> None:
