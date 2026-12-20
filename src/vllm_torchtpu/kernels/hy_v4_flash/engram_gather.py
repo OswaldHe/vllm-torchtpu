@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash Engram rows read by the TensorCore's DMA engines from host memory.
+"""Hy4-Flash Engram rows read by DMA engines from host memory.
 
 Each chip keeps its hash heads' table rows in pinned host memory, about 2.5
 GiB per head and layer, which does not fit in HBM next to the model. A
@@ -29,9 +29,22 @@ tiles:
   refuses.)
 
 `engram_gather` copies the tile of every requested row into HBM, then picks
-the row out of its tile with XLA gathers. A row costs a 4 KiB read; at about
-28 GB/s per chip that is 0.15 us a row, against a host round trip of
-milliseconds per decode step.
+the row out of its tile with a select and a sum. A row costs a 4 KiB read;
+at about 28 GB/s per chip that is 0.15 us a row, against a host round trip
+of milliseconds per decode step.
+
+With `sparse_core`, where the chip has SparseCores, their scalar subcores
+issue the tile copies of larger chunks (`_sc_gather_kernel`) and the
+TensorCore is free meanwhile. XLA runs a SparseCore call alongside the
+TensorCore's work until its result is needed, given
+`--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true`; without
+that flag it waits for the call right after starting it. The SparseCore's
+host DMAs keep the same 4 KiB granularity (a smaller read gets its offset
+rounded down to the 4 KiB boundary), so the reads take as long as the
+TensorCore's; only the overlap gains. A program with a SparseCore call also
+loads the SparseCore's code at its start, about 10 us before the
+TensorCore's first op on a v6e: more than the overlap gains for a decode
+step's few rows. The vector subcores cannot read host memory at all.
 """
 
 from __future__ import annotations
@@ -44,14 +57,27 @@ import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.cost_estimate import estimate
+from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
+from vllm_torchtpu.kernels.sparse_core import core_map_helper
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 HOST = jax.memory.Space.Host
 TILE_ROWS = 16
 ROW_WORDS = 64
 TILE_BYTES = 8 * 128 * 4
 _INFLIGHT = 32
+_SC_INFLIGHT = 16
+# Chunks from this many tokens copy their tiles on the SparseCores: a layer's
+# 2 heads of 256 tokens take about 75 us on a v6e. A decode step's 64 tokens
+# take about 20 us, too little to repay the SparseCore code load at program
+# start.
+SC_MIN_TOKENS = 256
+# Each scalar subcore's tile indices: a multiple of 128 words, so that its
+# slice of the indices starts on a tile of their HBM layout.
+_SC_INDEX_ALIGN = 128
 
 
 def num_tiles(rows: int) -> int:
@@ -125,12 +151,98 @@ def _gather_tiles(tiles: jax.Array, tables: Sequence[jax.Array]) -> jax.Array:
     )(tiles.reshape(-1), *tables)
 
 
+def _sc_gather_kernel(
+    tiles_hbm, *refs, heads: int, items: int, per_core: int, inflight: int
+):
+    """One scalar subcore's share of the tile copies: items `[start, start +
+    per_core)`, item `i` being token `i // heads`'s tile of table `i % heads`,
+    `inflight` copies in flight."""
+    tables, out_ref, tiles_smem, sems = (
+        refs[:heads],
+        refs[heads],
+        refs[heads + 1],
+        refs[heads + 2],
+    )
+    start = lax.axis_index("core") * per_core
+    count = jnp.clip(items - start, 0, per_core)
+    pltpu.sync_copy(
+        tiles_hbm.at[pl.ds(pl.multiple_of(start, _SC_INDEX_ALIGN), per_core)],
+        tiles_smem,
+    )
+
+    def each(j, act):
+        """`act` on item `start + j`'s copy (its table is a static operand)."""
+        head = mod(start + j, heads)
+        for h in range(heads):
+
+            @pl.when(head == h)
+            def _(h=h):
+                col = pl.multiple_of(tiles_smem[j] * 128, 128)
+                act(
+                    pltpu.make_async_copy(
+                        tables[h].at[:, pl.ds(col, 128)],
+                        out_ref.at[start + j],
+                        sems.at[mod(j, inflight)],
+                    )
+                )
+
+    @pl.loop(0, count)
+    def _(j):
+        @pl.when(j >= inflight)
+        def _():
+            each(j - inflight, lambda copy: copy.wait())
+
+        each(j, lambda copy: copy.start())
+
+    @pl.loop(jnp.maximum(count - inflight, 0), count)
+    def _(j):
+        each(j, lambda copy: copy.wait())
+
+
+def _sc_gather_tiles(
+    tiles: jax.Array, tables: Sequence[jax.Array], num_cores: int
+) -> jax.Array:
+    """`_gather_tiles` with the copies issued by the SparseCores' scalar
+    subcores, the items split evenly between the cores."""
+    tokens, heads = tiles.shape
+    assert len(tables) == heads, (len(tables), heads)
+    items = tokens * heads
+    per_core = -(-items // num_cores)
+    per_core = -(-per_core // _SC_INDEX_ALIGN) * _SC_INDEX_ALIGN
+    flat = jnp.pad(tiles.reshape(-1), (0, per_core * num_cores - items))
+    inflight = min(_SC_INFLIGHT, per_core)
+    out = core_map_helper.kernel(
+        lambda *refs: _sc_gather_kernel(
+            *refs, heads=heads, items=items, per_core=per_core, inflight=inflight
+        ),
+        out_type=jax.ShapeDtypeStruct((items, 8, 128), tables[0].dtype),
+        mesh=plsc.ScalarSubcoreMesh(axis_name="core", num_cores=num_cores),
+        scratch_types=[
+            pltpu.SMEM((per_core,), jnp.int32),
+            pltpu.SemaphoreType.DMA((inflight,)),
+        ],
+        # No cost estimate: XLA would take the bytes at HBM speed, about 10 us
+        # for a 1,024-token chunk's two heads, and wait for the call right
+        # after it starts. Without one it waits where the tiles are used.
+        name="hy4_flash_engram_gather_sc",
+    )(
+        flat,
+        # A `pl.kernel` takes its operands' memory spaces from their types,
+        # which a caller's trace may give as HBM.
+        *(pltpu.with_memory_space_constraint(t, HOST) for t in tables),
+    )
+    return out.reshape(tokens, heads, 8, 128)
+
+
 def engram_gather(
     rows: jax.Array,
     live: jax.Array,
     tables: Sequence[jax.Array],
     *,
     head_dim: int,
+    sparse_core: bool = False,
+    sparse_core_min_tokens: int = SC_MIN_TOKENS,
+    after: jax.Array | None = None,
 ) -> jax.Array:
     """This chip's Engram table rows for a chunk of tokens.
 
@@ -140,6 +252,15 @@ def engram_gather(
         tables: `H` host tables, `[8, tiles * 128]` 32-bit words each
             (`pack_tiles`), in pinned host memory.
         head_dim: bf16 values per row.
+        sparse_core: Copy the tiles with the SparseCores where the chip has
+            them and the chunk has `sparse_core_min_tokens` tokens; else, or
+            if False, with the TensorCore.
+        sparse_core_min_tokens: The fewest tokens copied by the SparseCores.
+        after: An array the SparseCore copies start after, such as the input
+            of a layer shortly before the rows are used. XLA issues the
+            SparseCore calls as soon as their operands exist, one after
+            another since the SparseCores run one call at a time, and then
+            waits for each of them soon after it starts.
 
     Returns:
         `[T, H * head_dim]` bf16.
@@ -149,15 +270,27 @@ def engram_gather(
     assert head_dim % 2 == 0 and words <= ROW_WORDS, head_dim
     live = live != 0
     rows = jnp.where(live[:, None], rows, 0)
-    tiles = _gather_tiles(rows // TILE_ROWS, tables)  # [T, H, 8, 128]
-    slot = rows % TILE_ROWS
-    # The sublane of each row, then its half of the sublane.
-    sublanes = tiles.reshape(tokens * heads * 8, 128)
-    pick = jnp.arange(tokens * heads, dtype=jnp.int32) * 8 + slot.reshape(-1) // 2
-    pair = jnp.take(sublanes, pick, axis=0)  # [T * H, 128]
-    half = jnp.where(
-        (slot.reshape(-1) % 2 == 0)[:, None], pair[:, :ROW_WORDS], pair[:, ROW_WORDS:]
-    )[:, :words]
+    use_sc = sparse_core and tokens >= sparse_core_min_tokens
+    sc_info = get_sparse_core_info() if use_sc else None
+    if sc_info is None:
+        tiles = _gather_tiles(rows // TILE_ROWS, tables)  # [T, H, 8, 128]
+    else:
+        indices = rows // TILE_ROWS
+        if after is not None:
+            indices, _ = lax.optimization_barrier((indices, after))
+        tiles = _sc_gather_tiles(indices, tables, sc_info.num_cores)
+    slot = (rows % TILE_ROWS).reshape(-1, 1, 1)
+    # The sublane of each row, then its half of the sublane: a select and a
+    # sum over the sublanes, not a gather, which XLA would hand to the
+    # SparseCores behind the tile copies.
+    sublane = lax.broadcasted_iota(jnp.int32, (1, 8, 1), 1)
+    pair = jnp.sum(
+        jnp.where(sublane == slot // 2, tiles.reshape(tokens * heads, 8, 128), 0),
+        axis=1,
+    )  # [T * H, 128]
+    half = jnp.where(slot[:, 0] % 2 == 0, pair[:, :ROW_WORDS], pair[:, ROW_WORDS:])[
+        :, :words
+    ]
     values = lax.bitcast_convert_type(half, jnp.bfloat16)  # [T * H, words, 2]
     values = values.reshape(tokens, heads * head_dim)
     return jnp.where(live[:, None], values, jnp.zeros_like(values))

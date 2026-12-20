@@ -52,19 +52,28 @@ def _host_table(rng, count):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("sparse_core", [False, True])
 @pytest.mark.parametrize("tokens", [1, 5, 40, 300])
-def test_gather_returns_each_heads_rows(tokens):
+def test_gather_returns_each_heads_rows(tokens, sparse_core):
     rng = np.random.default_rng(tokens)
     counts = (1000, 777)
     tables = [_host_table(rng, count) for count in counts]
     rows = np.stack([rng.integers(0, n, tokens) for n in counts], axis=1)
     rows[0] = [0, counts[1] - 1]  # The first and the last row.
     live = rng.random(tokens) < 0.8
-    out = jax.jit(engram_gather.engram_gather, static_argnames="head_dim")(
+    out = jax.jit(
+        engram_gather.engram_gather,
+        static_argnames=("head_dim", "sparse_core", "sparse_core_min_tokens"),
+    )(
         jnp.asarray(rows, jnp.int32),
         jnp.asarray(live),
         [table for _, table in tables],
         head_dim=HEAD_DIM,
+        # The SparseCores' copies, where the chip has them, for any chunk,
+        # held back until `after` exists.
+        sparse_core=sparse_core,
+        sparse_core_min_tokens=0,
+        after=jnp.zeros((8, 128), jnp.float32) if sparse_core else None,
     )
     expect = np.concatenate(
         [values[rows[:, h]] for h, (values, _) in enumerate(tables)], axis=1
