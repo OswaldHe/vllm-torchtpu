@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash Engram hash kernel against `EngramHasher.buckets`."""
+"""Hy4-Flash Engram hash and carry kernels against `EngramHasher.buckets`
+and a per-request port of the carry."""
 
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import (
+    CARRY_FIELDS,
     MAX_PRIME,
     MIN_PRIME,
     EngramStaging,
@@ -196,3 +198,68 @@ def test_mod_is_exact_for_signed_64_bit_values():
         jnp.asarray(words[..., 0]), jnp.asarray(words[..., 1]), jnp.asarray(params)
     )
     np.testing.assert_array_equal(np.asarray(got), np.mod(values, primes[:, None]))
+
+
+def _carry_reference(staged, windows, rejected, ids, layout, width):
+    reqs, orders = layout.max_reqs, layout.orders
+    span = orders + width
+    fields = staged[layout.carry :].reshape(CARRY_FIELDS, reqs)
+    firsts = staged[layout.requests : layout.requests + reqs]
+    staged_lookback = staged[layout.lookback : layout.requests].reshape(reqs, orders)
+    windows = windows.reshape(reqs, span)
+    lookback = staged_lookback.copy()
+    out = np.zeros((reqs, span), np.int32)
+    for r in range(reqs):
+        marked, row, index, drafts = fields[:, r]
+        first = firsts[r]
+        if marked:
+            kept = min(max(drafts - rejected[index], 0), width - 1)
+            lookback[r] = [windows[row, kept + orders - m] for m in range(orders)]
+        out[r, :orders] = lookback[r, ::-1]
+        out[r, orders:] = [ids[min(first + i, len(ids) - 1)] for i in range(width)]
+    return lookback.reshape(-1), out.reshape(-1)
+
+
+@pytest.mark.tpu_test
+def test_carry_matches_the_reference():
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import engram_carry
+
+    rng = np.random.default_rng(4)
+    layout = EngramStaging(max_tokens=64, max_reqs=16, orders=2)
+    width = 6
+    staged = rng.integers(-1, 300, size=layout.size).astype(np.int32)
+    fields = staged[layout.carry :].reshape(CARRY_FIELDS, layout.max_reqs)
+    fields[0] = rng.integers(0, 2, size=layout.max_reqs)
+    fields[1] = rng.permutation(layout.max_reqs)
+    fields[2] = rng.permutation(layout.max_reqs)
+    fields[3] = rng.integers(0, width, size=layout.max_reqs)
+    staged[layout.requests : layout.requests + layout.max_reqs] = rng.integers(
+        0, 40, size=layout.max_reqs
+    )
+    num_reqs = 11
+    staged[layout.num_reqs] = num_reqs
+    windows = rng.integers(0, 300, size=layout.max_reqs * (2 + width)).astype(np.int32)
+    rejected = rng.integers(0, width, size=24).astype(np.int32)
+    ids = rng.integers(0, 300, size=48).astype(np.int32)
+
+    lookback, out = engram_carry(
+        jnp.asarray(staged),
+        jnp.asarray(windows),
+        jnp.asarray(rejected),
+        jnp.asarray(ids),
+        layout=layout,
+        width=width,
+    )
+    want_lookback, want_out = _carry_reference(
+        staged, windows, rejected, ids, layout, width
+    )
+    # Requests past the chunk's are not written.
+    np.testing.assert_array_equal(
+        np.asarray(lookback)[: num_reqs * 2], want_lookback[: num_reqs * 2]
+    )
+    span = 2 + width
+    np.testing.assert_array_equal(
+        np.asarray(out)[: num_reqs * span], want_out[: num_reqs * span]
+    )
