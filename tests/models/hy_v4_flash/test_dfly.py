@@ -133,7 +133,7 @@ def test_drafts_chain_each_token_into_the_next_correction():
         embed_input_ids=lambda ids: torch.nn.functional.one_hot(
             (ids + 1) % vocab, vocab
         ).float(),
-        compute_logits=lambda hidden: hidden,
+        top_tokens=lambda hidden: hidden.argmax(-1),
     )
     hidden = torch.zeros(2 * 4 + 1, vocab)  # 2 requests, then a padding row
     hidden[5, 7] = 5.0  # request 1's slot 1 points at token 7
@@ -142,6 +142,41 @@ def test_drafts_chain_each_token_into_the_next_correction():
 
     assert got.tolist() == [[3, 4, 5], [7, 8, 9]]
     assert [e.argmax(-1).tolist() for e in seen] == [[3, 1], [4, 8], [5, 9]]
+
+
+def test_top_tokens_are_the_argmax_of_the_logits():
+    """Drafts take the vocab-parallel argmax (`get_top_tokens`): the logits'
+    argmax, the first index on a tie, without gathering the logits."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    vocab, hidden_size = 50, 8
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randn(vocab, hidden_size, generator=generator)
+    # Tokens 3 and 7 tie, far above the rest along the first axis.
+    weight[3] = weight[7] = 100 * torch.eye(hidden_size)[0]
+    lm_head = SimpleNamespace(
+        tp_size=1,
+        weight=weight,
+        quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: x @ weight.T),
+        shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=0),
+    )
+    with set_current_vllm_config(VllmConfig()):
+        processor = LogitsProcessor(vocab)
+    target = SimpleNamespace(
+        logits_processor=processor,
+        lm_head=lm_head,
+        compute_logits=lambda hidden: processor(lm_head, hidden),
+    )
+    draft = SimpleNamespace(_target=target)
+    hidden = torch.randn(6, hidden_size, generator=generator)
+    hidden[0] = torch.eye(hidden_size)[0]
+
+    got = dfly.HYV4FlashDFlyForCausalLM.top_tokens(draft, hidden)
+    want = dfly.HYV4FlashDFlyForCausalLM.compute_logits(draft, hidden).argmax(-1)
+
+    assert torch.equal(got, want)
+    assert got[0] == 3
 
 
 class _Loader:

@@ -27,7 +27,9 @@ the proposer (`dfly_proposer.py`).
 `HYV4FlashDFlyForCausalLM.draft_tokens` then reads the drafts one at a time:
 draft `k` is the greedy token of the target's LM head at slot `k + 1`'s
 hidden state, corrected with the embedding of the token before it (the
-bonus, then draft `k - 1`; `DFlyHiddenCorrection`).
+bonus, then draft `k - 1`; `DFlyHiddenCorrection`). Each rank takes the
+argmax of its vocabulary shard and only those are gathered
+(`LogitsProcessor.get_top_tokens`), not the logits.
 
 The weights are the checkpoint's `model.dfly_layers.*`; dense FP8 ones load
 dequantized to bf16. The embedding and the LM head are the target's.
@@ -283,6 +285,13 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         assert logits is not None
         return logits
 
+    def top_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
+        """The argmax of `compute_logits(hidden)`, from each rank's best
+        token of its vocabulary shard."""
+        target = self._target
+        assert target is not None, "bind_target first"
+        return target.logits_processor.get_top_tokens(target.lm_head, hidden)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -304,7 +313,7 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
             corrected = self.model.hidden_correction(
                 slots[:, k], self.embed_input_ids(previous)
             )
-            previous = self.compute_logits(corrected).argmax(dim=-1)
+            previous = self.top_tokens(corrected)
             drafts.append(previous)
         return torch.stack(drafts, dim=1)
 
