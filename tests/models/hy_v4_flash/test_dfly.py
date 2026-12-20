@@ -1,0 +1,208 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Host tests of Hy4-Flash's DFly draft model: its blocks' math, the fused
+slot and residual order of its forward, the sequential drafts and the
+weight loading."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_torchtpu.models.hy_v4_flash import dfly
+
+D, WIDTH = 16, 24
+CONFIG = SimpleNamespace(hidden_size=D, rms_norm_eps=1e-6)
+
+
+def _rms(x, weight):
+    x = x.float()
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * weight
+
+
+def _fill(module, gen):
+    for param in module.parameters():
+        param.data.copy_(torch.randn(param.shape, generator=gen))
+
+
+def test_fusion_mixes_the_target_hidden_into_the_bonus_embedding(
+    tensor_parallel_group, vllm_config_context
+):
+    gen = torch.Generator().manual_seed(0)
+    fusion = dfly.DFlyFusion(CONFIG, "mtp_fusion").float()
+    _fill(fusion, gen)
+    anchors, hidden = torch.randn(3, D, generator=gen), torch.randn(3, D, generator=gen)
+
+    got = fusion(anchors, hidden)
+
+    mixed = torch.cat(
+        (_rms(anchors, fusion.enorm.weight), _rms(hidden, fusion.hnorm.weight)), -1
+    )
+    want = anchors + fusion.gate * (mixed @ fusion.eh_proj.weight.T)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_hidden_correction_adds_a_swiglu_of_both_normalized_inputs(
+    tensor_parallel_group, vllm_config_context
+):
+    gen = torch.Generator().manual_seed(1)
+    correction = dfly.DFlyHiddenCorrection(CONFIG, WIDTH, "hidden_correction").float()
+    _fill(correction, gen)
+    hidden, embed = torch.randn(3, D, generator=gen), torch.randn(3, D, generator=gen)
+
+    got = correction(hidden, embed)
+
+    mixed = torch.cat(
+        (
+            _rms(hidden, correction.hidden_norm.weight),
+            _rms(embed, correction.embed_norm.weight),
+        ),
+        -1,
+    )
+    gate, up = (mixed @ correction.gate_up_proj.weight.T).split(WIDTH, -1)
+    want = (
+        hidden + (torch.nn.functional.silu(gate) * up) @ correction.down_proj.weight.T
+    )
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_forward_fuses_slot_zero_and_runs_the_plain_residual():
+    """Each block's slot 0 takes the fusion of its embedding and the target's
+    hidden state at that row; the other slots keep their embeddings; each
+    layer gets its own words and the previous layer's residual; the final
+    norm adds the residual."""
+    calls = []
+
+    def layer(i):
+        def run(positions, hidden, residual, words):
+            calls.append((i, hidden.clone(), residual, words))
+            return hidden * 2, hidden if residual is None else residual + hidden
+
+        return run
+
+    fake = SimpleNamespace(
+        settings=SimpleNamespace(block_size=3),
+        mtp_fusion=lambda anchors, target: anchors + 100 * target,
+        layers=[layer(0), layer(1)],
+        norm=lambda hidden, residual: (hidden + residual, None),
+    )
+    embeds = torch.arange(8.0).unsqueeze(1)  # 2 blocks of 3, then 2 padding rows
+    # Per token: each block's rows carry its request's state, padding zeros.
+    target = torch.tensor([1.0, 1, 1, 2, 2, 2, 0, 0]).unsqueeze(1)
+    words = torch.arange(2 * 8).view(2, 8, 1, 1)
+
+    got = dfly.HYV4FlashDFlyModel.forward(fake, embeds, torch.arange(8), target, words)
+
+    fused = torch.tensor([100.0, 1, 2, 203, 4, 5, 6, 7]).unsqueeze(1)
+    (i0, h0, r0, w0), (i1, h1, r1, w1) = calls
+    assert (i0, i1) == (0, 1) and r0 is None
+    assert torch.equal(h0, fused) and torch.equal(w0, words[0])
+    assert torch.equal(h1, 2 * fused) and torch.equal(r1, fused)
+    assert torch.equal(w1, words[1])
+    torch.testing.assert_close(got, 4 * fused + 3 * fused)
+
+
+def test_drafts_chain_each_token_into_the_next_correction():
+    """Draft k reads slot k + 1 and the embedding of the token before it: the
+    bonus, then draft k - 1."""
+    vocab = 10
+    seen = []
+
+    def correction(hidden, embed):
+        seen.append(embed.clone())
+        return hidden + embed
+
+    model = SimpleNamespace(
+        settings=SimpleNamespace(block_size=4), hidden_correction=correction
+    )
+    fake = SimpleNamespace(
+        model=model,
+        # Token t embeds to one-hot(t + 1): each draft is the previous + 1
+        # unless the slot's hidden state outweighs it.
+        embed_input_ids=lambda ids: torch.nn.functional.one_hot(
+            (ids + 1) % vocab, vocab
+        ).float(),
+        compute_logits=lambda hidden: hidden,
+    )
+    hidden = torch.zeros(2 * 4 + 1, vocab)  # 2 requests, then a padding row
+    hidden[5, 7] = 5.0  # request 1's slot 1 points at token 7
+
+    got = dfly.HYV4FlashDFlyForCausalLM.draft_tokens(fake, hidden, torch.tensor([2, 0]))
+
+    assert got.tolist() == [[3, 4, 5], [7, 8, 9]]
+    assert [e.argmax(-1).tolist() for e in seen] == [[3, 1], [4, 8], [5, 9]]
+
+
+class _Loader:
+    is_unused_checkpoint_weight = staticmethod(
+        dfly.HYV4FlashDFlyForCausalLM.is_unused_checkpoint_weight
+    )
+
+    def __init__(self):
+        self.widths = []
+
+    def _build_mlps(self, width):
+        self.widths.append(width)
+
+    def _block(self):
+        return (2, 2)
+
+
+def test_maps_the_checkpoint_names_and_reads_the_ffn_width():
+    loader = _Loader()
+    tensor = torch.zeros(3, 5)
+    names = [
+        "model.dfly_layers.0.self_attn.q_a_proj.weight",
+        "model.dfly_layers.1.mlp.down_proj.weight",
+        "model.dfly_layers.1.mlp.gate_proj.weight",
+        "model.dfly_layers.final_norm.weight",
+        "model.dfly_layers.mtp_fusion.gate",
+        "model.dfly_layers.hidden_correction.up_proj.weight",
+        "model.dfly_layers.confidence_head.proj.weight",
+        "model.layers.41.self_attn.o_proj.weight",
+        "lm_head.weight",
+    ]
+
+    got = [
+        name
+        for name, _ in dfly.HYV4FlashDFlyForCausalLM._draft_weights(
+            loader, ((name, tensor) for name in names)
+        )
+    ]
+
+    assert got == [
+        "model.layers.0.self_attn.q_a_proj.weight",
+        "model.layers.1.mlp.down_proj.weight",
+        "model.layers.1.mlp.gate_proj.weight",
+        "model.norm.weight",
+        "model.mtp_fusion.gate",
+        "model.hidden_correction.up_proj.weight",
+    ]
+    # down_proj is [hidden, width], gate_proj [width, hidden].
+    assert loader.widths == [5, 3]
+
+
+def test_dequantizes_each_fp8_weight_with_its_block_scales():
+    weight = torch.tensor([[1.0, 2, 3], [4, 5, 6]]).to(torch.float8_e4m3fn)
+    scale = torch.tensor([[2.0, 0.5]]).bfloat16()
+    norm = torch.ones(3).bfloat16()
+    weights = [("a.weight_scale_inv", scale), ("b.weight", norm), ("a.weight", weight)]
+
+    got = dict(dfly.HYV4FlashDFlyForCausalLM._dequantized(_Loader(), weights))
+
+    assert list(got) == ["b.weight", "a.weight"] and got["b.weight"] is norm
+    want = torch.tensor([[2.0, 4, 1.5], [8, 10, 3]]).bfloat16()
+    assert torch.equal(got["a.weight"], want)
+    with pytest.raises(ValueError, match="without scales"):
+        list(dfly.HYV4FlashDFlyForCausalLM._dequantized(_Loader(), weights[2:]))
