@@ -87,3 +87,13 @@ def test_transformers_reads_the_checkpoint_model_type_with_the_tpu_config():
 def test_text_config_keeps_the_swiglu_limit(limit):
     text = {} if limit is None else {"swiglu_limit": limit}
     assert config.HYV4FlashConfig(text_config=text).text_config.swiglu_limit == limit
+
+
+def test_overrides_name_the_model_at_the_top_level():
+    """A draft's (or `--hf-overrides`') architectures replace the model's;
+    other keys the backbone has go to the backbone."""
+    made = config.HYV4FlashConfig(text_config={})
+    made.update({"architectures": ["Draft"], "swiglu_limit": 7.0, "extra": 1})
+    assert made.architectures == ["Draft"]
+    assert made.text_config.swiglu_limit == 7.0
+    assert made.extra == 1

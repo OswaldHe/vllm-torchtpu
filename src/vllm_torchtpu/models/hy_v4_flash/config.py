@@ -103,11 +103,13 @@ class HYV4FlashConfig(PretrainedConfig):
 
     def update(self, config_dict: dict[str, Any]) -> None:
         """Apply overrides (such as `--hf-overrides`) to the text backbone
-        for the keys it has, and to the top level for the rest."""
+        for the keys it has, and to the top level for the rest and for
+        `architectures`, which every config has but only the top level's
+        names the model."""
         text = self.__dict__.get("text_config")
         rest = {}
         for key, value in config_dict.items():
-            if text is not None and hasattr(text, key):
+            if key != "architectures" and text is not None and hasattr(text, key):
                 setattr(text, key, value)
             else:
                 rest[key] = value
