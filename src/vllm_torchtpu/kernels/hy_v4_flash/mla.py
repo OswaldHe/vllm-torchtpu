@@ -48,6 +48,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
 
 MASK_VALUE = -0.7 * float(jnp.finfo(jnp.float32).max)
@@ -691,6 +692,42 @@ def _decode_kernel(
                 out_copy(0, k).wait()
 
 
+def _cost_estimate(
+    queries: int,
+    span: int,
+    kv_reads: int,
+    q_nope: jax.Array,
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    words: jax.Array | None,
+) -> pl.CostEstimate:
+    """`queries` tokens each attending to `span` KV positions, `kv_reads`
+    positions read from the caches in all (a block of queries shares its
+    reads): the score and output matmuls and an exp per head and pair; the
+    queries' rows in and out."""
+    heads = q_nope.shape[1]
+    pairs = queries * span
+    token_bytes = cache_nope.shape[2] * cache_nope.shape[3]
+    token_bytes += cache_rope.shape[2] * cache_rope.shape[3] // GROUP
+    row_bytes = 2 * heads * (2 * LATENT + ROPE_LANES)  # q_nope, q_pe, out
+    if words is not None:
+        row_bytes += words.shape[-1] * words.dtype.itemsize
+    return estimate(
+        flops=2 * pairs * heads * (2 * LATENT + ROPE),
+        transcendentals=pairs * heads,
+        bytes_accessed=kv_reads * token_bytes + queries * row_bytes,
+    )
+
+
+def _context(cache_nope, block_tables, num_seqs, words, use_words) -> int:
+    """The most KV positions a request can attend to: its pages, and with
+    the DSA's mask its words' positions."""
+    context = block_tables.shape[0] // num_seqs * cache_nope.shape[1]
+    if use_words:
+        context = min(context, words.shape[-1] * TOKENS_PER_WORD)
+    return context
+
+
 def _decode_call(
     q_nope,
     q_pe,
@@ -736,6 +773,20 @@ def _decode_call(
         raise ValueError("need an even head count and an even num_bufs >= 4")
     q_rows = min(num_seqs, num_tokens)
     width = words.shape[-1]
+    # Upper bounds: a query per request, reading the window (sliding-window
+    # layers) or the whole context (DSA: the decode walks every block and
+    # masks the unselected groups).
+    span = _context(cache_nope, block_tables, num_seqs, words, use_words)
+    span = span if use_words else bkv
+    cost = _cost_estimate(
+        q_rows,
+        span,
+        q_rows * span,
+        q_nope,
+        cache_nope,
+        cache_rope,
+        words if use_words else None,
+    )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     kernel = functools.partial(
@@ -772,6 +823,7 @@ def _decode_call(
             ],
         ),
         out_shape=jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16),
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,
@@ -824,6 +876,24 @@ def _call(
     use_words = window is None
     rows = bq * heads
     width = words.shape[-1]
+    # Upper bounds: the tokens past one per request, each block of `bq`
+    # reading its window and the block (sliding-window layers) or the whole
+    # context (DSA).
+    num_tokens, num_seqs = q_nope.shape[0], seq_lens.shape[0]
+    queries = num_tokens - min(num_seqs, num_tokens)
+    span = _context(cache_nope, block_tables, num_seqs, words, use_words)
+    if not use_words:
+        assert window is not None
+        span = min(span, window + bq)
+    cost = _cost_estimate(
+        queries,
+        span,
+        pl.cdiv(queries, bq) * span,
+        q_nope,
+        cache_nope,
+        cache_rope,
+        words if use_words else None,
+    )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     kernel = functools.partial(
@@ -860,6 +930,7 @@ def _call(
         ),
         out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
         input_output_aliases={11: 0},
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,

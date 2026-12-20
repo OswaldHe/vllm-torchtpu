@@ -42,8 +42,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
-from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 
 DIM = 128
 ROPE_START = 64
@@ -420,6 +421,29 @@ def update_pool(
             (None, *stack.shape[1:]), lambda i, *refs: (refs[4][slot], 0, 0)
         )
 
+    meta = (seq_lens, block_tables, query_start_loc, distribution[2:3], indices)
+    entries = [
+        nbytes(w.astype(jnp.float32)) // w.shape[0] for w in (key_value, key_gate, ape)
+    ]
+    inv_freq = jnp.asarray(rope_inv_freq(theta))
+    signs = jnp.asarray(hadamard_signs(), jnp.bfloat16)
+    # A tile of 64 token rows per request and per 64 tokens of the step: the
+    # value and gate projections of its rows and an exp per gate, then per
+    # group the norm's rsqrt, a cos and a sin per lane and the Hadamard
+    # matmul. Each tile of the pool is read and written back, each
+    # request's tail rows too.
+    requests = min(num_slots, tokens)
+    tiles = tokens // TILE_TOKENS + requests
+    rows, groups = tiles * TILE_TOKENS, tiles * TILE_GROUPS
+    cost = estimate(
+        flops=4 * rows * DIM * DIM + 2 * groups * DIM * DIM,
+        transcendentals=rows * DIM + groups * (2 * DIM + 1),
+        bytes_accessed=nbytes(*meta, token_keys, inv_freq, signs)
+        + sum(entries)
+        + row_block_bytes(key_norm.astype(jnp.float32))
+        + 2 * tiles * TILE_GROUPS * DIM * pool_cache.dtype.itemsize
+        + 2 * requests * TAIL_ROWS * DIM * tail_cache.dtype.itemsize,
+    )
     return pl.pallas_call(
         functools.partial(_pool_kernel, eps=eps),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -457,6 +481,7 @@ def update_pool(
             pltpu.HBM(pool_cache.shape, pool_cache.dtype),
         ],
         input_output_aliases={12: 0, 13: 1},
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
@@ -464,18 +489,14 @@ def update_pool(
         interpret=pltpu.InterpretParams() if interpret else False,
         name="hy4_flash_indexpool_update",
     )(
-        seq_lens,
-        block_tables,
-        query_start_loc,
-        distribution[2:3],
-        indices,
+        *meta,
         token_keys,
         key_value.astype(jnp.float32),
         key_gate.astype(jnp.float32),
         ape.astype(jnp.float32),
         key_norm.astype(jnp.float32),
-        jnp.asarray(rope_inv_freq(theta)),
-        jnp.asarray(hadamard_signs(), jnp.bfloat16),
+        inv_freq,
+        signs,
         tail_cache,
         pool_cache,
     )
@@ -917,6 +938,23 @@ def select_groups(
         # In HBM, as in `update_pool`: the kernel reads the selected pages.
         pltpu.with_memory_space_constraint(pool_cache, pltpu.HBM),
     )
+
+    def cost(queries: int, pool_reads: int) -> pl.CostEstimate:
+        """Upper bounds: each query scores every group of a request's pages,
+        and each of `pool_reads` queries or blocks of queries reads them;
+        each query's heads are rotated (a cos and a sin per lane) and go
+        through the Hadamard matmul."""
+        per_query = heads * (2 * DIM * DIM + num_groups * (2 * DIM + 3))
+        row_bytes = nbytes(query, head_weights) // tokens + width * 4  # and words
+        return estimate(
+            flops=queries * per_query,
+            transcendentals=queries * heads * 2 * DIM,
+            bytes_accessed=pool_reads * num_groups * DIM * pool_cache.dtype.itemsize
+            + queries * row_bytes
+            + nbytes(seq_lens, block_tables, query_start_loc, *common[:2]),
+        )
+
+    decodes = min(num_slots, tokens)
     for decode, rows, segment, grid, max_items in (
         (
             True,
@@ -966,6 +1004,9 @@ def select_groups(
                 vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
             ),
             interpret=pltpu.InterpretParams() if interpret else False,
+            cost_estimate=cost(decodes, decodes)
+            if decode
+            else cost(tokens - decodes, pl.cdiv(tokens - decodes, rows)),
             name=f"hy4_flash_indexpool_select_{'decode' if decode else 'prefill'}",
         )(
             seq_lens,

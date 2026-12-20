@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 
 pytestmark = pytest.mark.tpu_test
@@ -92,3 +93,24 @@ def test_write_kv_matches_direct_store():
     untouched = np.setdiff1d(np.arange(PAGES), tables[: len(REQUESTS)])
     np.testing.assert_array_equal(got_nope[untouched], nope[untouched])
     np.testing.assert_array_equal(got_rope[untouched], rope[untouched])
+
+
+def test_write_kv_estimates_each_tokens_rows():
+    i32 = jnp.int32
+    got = kernel_cost_estimates(
+        tensorcore_kv_write.write_kv,
+        jnp.zeros((PAGES, PAGE, 4, 128), jnp.uint8),
+        jnp.zeros((PAGES, PAGE // 4, 4, 128), jnp.uint8),
+        jnp.zeros((NUM_TOKENS, 512), jnp.bfloat16),
+        jnp.zeros((NUM_TOKENS, 64), jnp.bfloat16),
+        jnp.zeros((SLOTS,), i32),
+        jnp.zeros((SLOTS * PAGES_PER_SEQ,), i32),
+        jnp.zeros((SLOTS + 1,), i32),
+        jnp.zeros((3,), i32),
+    )["mla_tensorcore_kv_write"]
+    assert got["flops"] == 2 * NUM_TOKENS * (512 + 64)
+    meta = 4 * (SLOTS + SLOTS * PAGES_PER_SEQ + SLOTS + 1 + 1)
+    latents = 2 * NUM_TOKENS * (512 + 64)
+    # 512 nope bytes and a quarter rope tile per token; a tile per request.
+    writes = NUM_TOKENS * (512 + 128) + SLOTS * 512
+    assert got["bytes_accessed"] == meta + latents + writes

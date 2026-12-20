@@ -32,6 +32,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
 FP8_MAX = 448.0
 GROUP = 4
 CHUNK_TILES = 8
@@ -234,6 +236,18 @@ def write_kv(
     max_tiles = tokens // GROUP + max_segments * (CHUNK_TILES + 1)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    meta = (seq_lens, block_tables, query_start_loc, distribution[2:3])
+    nope_row = cache_nope.shape[2] * cache_nope.shape[3]
+    rope_tile = cache_rope.shape[2] * cache_rope.shape[3]
+    # A scale and a clamp per latent value; each token's nope row and its
+    # share of a rope tile written, and a run's first rope tile read back,
+    # about one run per request.
+    cost = estimate(
+        flops=2 * tokens * (kv_c.shape[1] + k_pe.shape[1]),
+        bytes_accessed=nbytes(*meta, kv_c, k_pe)
+        + tokens * (nope_row + rope_tile // GROUP)
+        + min(num_slots, tokens) * rope_tile,
+    )
     return pl.pallas_call(
         functools.partial(_kernel, k_scale=k_scale),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -255,16 +269,14 @@ def write_kv(
             jax.ShapeDtypeStruct(cache_rope.shape, cache_rope.dtype),
         ],
         input_output_aliases={6: 0, 7: 1},
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_vmem_limit(),
         ),
         name="mla_tensorcore_kv_write",
     )(
-        seq_lens,
-        block_tables,
-        query_start_loc,
-        distribution[2:3],
+        *meta,
         kv_c,
         k_pe,
         cache_nope,

@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.hy_v4_flash import mla
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 
@@ -277,3 +278,50 @@ def test_mla_zeroes_the_rows_past_the_scheduled_tokens():
     got = np.asarray(got, np.float32)
     assert np.isfinite(got[: batch.total]).all()
     assert (got[batch.total :] == 0).all()
+
+
+@pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
+def test_mla_estimates_bound_each_calls_queries_and_reads(dsa):
+    heads = 4 if dsa else 8
+    rng = np.random.default_rng(0)
+    q_nope = jnp.zeros((NUM_TOKENS, heads, 512), jnp.bfloat16)
+    q_pe = jnp.zeros((NUM_TOKENS, heads, 64), jnp.bfloat16)
+    nope = jnp.zeros((PAGES, PAGE, 4, 128), jnp.uint8)
+    rope = jnp.zeros((PAGES, PAGE // 4, 4, 128), jnp.uint8)
+    words = jnp.zeros((NUM_TOKENS, 1, 128), jnp.int32) if dsa else None
+    got = kernel_cost_estimates(
+        lambda *a: mla.hy4_flash_mla(
+            *a,
+            window=None if dsa else 512,
+            sm_scale=SCALE,
+            decode_bkv=PAGE,
+            prefill_bkv=PAGE,
+        ),
+        q_nope,
+        q_pe,
+        nope,
+        rope,
+        *_Batch(1).meta,
+        *_sink_stack(np.zeros(heads, np.float32), rng),
+        words,
+    )
+    (decode,) = (v for k, v in got.items() if k.startswith("hy4_flash_mla_decode"))
+    (prefill,) = (v for k, v in got.items() if k.startswith("hy4_flash_mla-"))
+    # A decode query per request slot; the other tokens in blocks of 128.
+    decodes, prefills, blocks = (
+        SLOTS,
+        NUM_TOKENS - SLOTS,
+        -(-(NUM_TOKENS - SLOTS) // 128),
+    )
+    # The whole context of a request's pages (DSA); the decode's window of
+    # three 256-token chunks, the prefill block's window and its own tokens.
+    context = PAGES_PER_SEQ * PAGE
+    decode_span, prefill_span = (context, context) if dsa else (768, 512 + 128)
+    row = 2 * heads * (512 + 128 + 512) + (128 * 4 if dsa else 0)
+    for est, queries, span, reads in (
+        (decode, decodes, decode_span, decodes * decode_span),
+        (prefill, prefills, prefill_span, blocks * prefill_span),
+    ):
+        assert est["flops"] == 2 * queries * span * heads * (2 * 512 + 64)
+        assert est["transcendentals"] == queries * span * heads
+        assert est["bytes_accessed"] == reads * (512 + 128) + queries * row

@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.hy_v4_flash import indexpool
 
 RATIO = 4
@@ -284,3 +285,74 @@ def test_hadamard_signs_follow_interleaved_rope():
     np.testing.assert_allclose(
         interleaved @ indexpool.hadamard_signs(), _fwht(x), rtol=1e-5, atol=1e-5
     )
+
+
+def test_update_pool_estimates_a_tile_per_request_and_per_64_tokens():
+    f32, bf16, i32 = jnp.float32, jnp.bfloat16, jnp.int32
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    meta = (
+        spec((SLOTS,), i32),
+        spec((SLOTS * PAGES_PER_SEQ,), i32),
+        spec((SLOTS + 1,), i32),
+        spec((3,), i32),
+    )
+    tpu = AbstractDevice("TPU v6 lite", 1, "tpu")
+    got = kernel_cost_estimates(
+        functools.partial(indexpool.update_pool, theta=THETA, eps=EPS),
+        spec((PAGES, indexpool.TAIL_ROWS, 128), f32),
+        spec((PAGES, PAGE // RATIO, 128), bf16),
+        spec((64, 128), bf16),
+        *meta,
+        spec((STACK, 128, 128), f32),
+        spec((STACK, 128, 128), f32),
+        spec((STACK, RATIO, 128), f32),
+        spec((STACK, 128), f32),
+        spec((4,), i32),
+        mesh=AbstractMesh((), (), (), abstract_device=tpu),
+    )["hy4_flash_indexpool_update"]
+    tiles = 64 // 64 + SLOTS
+    rows, groups = 64 * tiles, 16 * tiles
+    assert got["flops"] == 4 * rows * 128 * 128 + 2 * groups * 128 * 128
+    assert got["transcendentals"] == rows * 128 + groups * (2 * 128 + 1)
+    meta_bytes = 4 * (SLOTS + SLOTS * PAGES_PER_SEQ + SLOTS + 1 + 1 + 4)
+    inputs = 2 * 64 * 128 + indexpool.rope_inv_freq(THETA).nbytes + 2 * 128 * 128
+    weights = 4 * (2 * 128 * 128 + RATIO * 128) + 4 * 8 * 128  # entries, norm tile
+    caches = 2 * tiles * 16 * 128 * 2 + 2 * SLOTS * 8 * 128 * 4  # pool, tails
+    assert got["bytes_accessed"] == meta_bytes + inputs + weights + caches
+
+
+def test_select_groups_estimates_bound_the_groups_scored():
+    f32, bf16, i32 = jnp.float32, jnp.bfloat16, jnp.int32
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    tpu = AbstractDevice("TPU v6 lite", 1, "tpu")
+    got = kernel_cost_estimates(
+        functools.partial(
+            indexpool.select_groups, theta=THETA, group_topk=8, prefill_rows=16
+        ),
+        spec((64, HEADS, 128), bf16),
+        spec((64, HEADS), f32),
+        spec((PAGES, PAGE // RATIO, 128), bf16),
+        spec((SLOTS,), i32),
+        spec((SLOTS * PAGES_PER_SEQ,), i32),
+        spec((SLOTS + 1,), i32),
+        spec((3,), i32),
+        mesh=AbstractMesh((), (), (), abstract_device=tpu),
+    )
+    groups = PAGES_PER_SEQ * PAGE // RATIO  # every group of a request's pages
+    per_query = HEADS * (2 * 128 * 128 + groups * (2 * 128 + 3))
+    row = HEADS * (2 * 128 + 4) + 128 * 4  # query, head weights, words
+    fixed = 4 * (SLOTS + SLOTS * PAGES_PER_SEQ + SLOTS + 1)
+    fixed += indexpool.rope_inv_freq(THETA).nbytes + 2 * 128 * 128
+    # A decode query per request slot, the other 58 tokens in 4 blocks of 16.
+    for name, queries, reads in (("decode", SLOTS, SLOTS), ("prefill", 58, 4)):
+        est = got[f"hy4_flash_indexpool_select_{name}"]
+        assert est["flops"] == queries * per_query
+        assert est["transcendentals"] == queries * HEADS * 2 * 128
+        pool = reads * groups * 128 * 2
+        assert est["bytes_accessed"] == pool + queries * row + fixed
