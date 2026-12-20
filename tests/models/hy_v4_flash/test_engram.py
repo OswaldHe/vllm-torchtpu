@@ -113,24 +113,55 @@ def _history(ids):
     return history
 
 
-def test_newest_token_terms_complete_the_partial_hashes():
-    """The device's `token_terms[l, id_p] ^ partials` modulo each head's
-    prime is `buckets`' row for every token that has buckets."""
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
+)
+def test_device_terms_complete_the_buckets(device):
+    """The forward's hash (`_engram_inputs`: the newest token's term XOR its
+    older positions' terms, from the packed device tables) modulo each
+    head's prime is `buckets`' row for every token that has buckets (on the
+    TPU, compiled: it emulates int64)."""
+    from vllm_torchtpu.models.hy_v4_flash.model import (
+        engram_older_ids,
+        gather_token_terms,
+        older_partials,
+        pack_token_terms,
+    )
+
     rng = np.random.default_rng(2)
     config = _config()
     hasher = EngramHasher(config)
     hasher.load_lookup(rng.integers(0, 120, size=VOCAB - 20))
     ids = rng.integers(0, VOCAB + 10, size=40)
     ids[[3, 17]] = PAD
-    history = _history(ids)
-    want = hasher.buckets(history)
-    partials = hasher.partials(history[:, 1:]).reshape(len(ids), 2, 2)
-    terms = hasher.token_terms()
-    own = np.clip(ids, 0, VOCAB - 1)
+    want = hasher.buckets(_history(ids))
+    # One request, its whole sequence in the chunk: every older id is an
+    # earlier token, or none.
+    token = np.arange(len(ids))
+    sources = np.stack([np.where(token >= k, token - k, -1) for k in (1, 2)], 1)
+
+    def device_hash(input_ids, sources, lookback, tables, own, own_table):
+        older = engram_older_ids(input_ids, sources, lookback)
+        partials = older_partials(tables, older, PAD, VOCAB)
+        return gather_token_terms(own_table, own), partials
+
+    if device == "tpu":
+        device_hash = torch.compile(device_hash, backend="tpu", dynamic=False)
+    args = (
+        torch.from_numpy(ids).to(torch.int32),
+        torch.from_numpy(sources.astype(np.int32)),
+        torch.full((1, 2), -1, dtype=torch.int32),
+        torch.stack([pack_token_terms(t) for t in hasher.older_terms()]),
+        torch.from_numpy(np.clip(ids, 0, VOCAB - 1)),
+        pack_token_terms(hasher.token_terms()),
+    )
+    terms, partials = device_hash(*(a.to(device) for a in args))
+    terms = terms.cpu().numpy()
+    partials = partials.cpu().numpy().reshape(-1, 2, 2)
     live = (ids < VOCAB) & (ids != PAD)
     assert (want[:, ~live] == -1).all() and (want[:, live] >= 0).all()
     for layer in range(2):
-        rolling = terms[layer, own][:, None] ^ partials[:, layer]
+        rolling = terms[layer][:, None] ^ partials[:, layer]
         heads = config.engram_n_head_per_ngram
         for head, prime in enumerate(hasher.sizes[layer]):
             row = np.mod(rolling[:, head // heads], prime) + hasher.offsets[layer, head]

@@ -15,11 +15,10 @@
 
 - `on_kv_cache_config`: allocates each DSA layer's IndexPool caches, addressed
   by the MLA block table, once the block count is known.
-- `try_forward`: before every forward, hashes the chunk's n-grams on the host,
-  gathers the local Engram rows and copies them to the device buffers that the
-  compiled forward reads. It always returns None (the stock forward runs).
-  Under async scheduling a decode token was sampled by the previous step,
-  still in flight, so the hook first waits for that step's sampled tokens.
+- `try_forward`: before every forward, stages where each token's older
+  n-gram ids are (`engram_sources`) and copies that to the device buffer the
+  compiled forward hashes from. It always returns None (the stock forward
+  runs).
 """
 
 from __future__ import annotations
@@ -135,57 +134,67 @@ class HYV4FlashHooks(ModelHooks):
             runner.scheduler_config.async_scheduling
         ):
             raise NotImplementedError(
-                "Hy4-Flash Engram reads an in-flight token only at the newest "
-                "position: speculative decoding needs async scheduling off"
+                "Hy4-Flash Engram reads the ids before each chunk from the "
+                "host: speculative decoding needs async scheduling off"
             )
         num_tokens = int(inputs.positions.shape[-1])
+        target = backbone.engram_inputs
         if self._staging is None:
-            self._staging = np.zeros(backbone.engram_inputs.shape, dtype=np.int64)
-        staging = self._staging[:num_tokens]
-        hasher = backbone.hasher
-        history, live = self._history(runner, num_tokens, hasher.max_ngram)
-        if history is None:
-            staging[:, -1] = 0
-        else:
-            staging[:, :-1] = hasher.partials(history)
-            staging[:, -1] = live
-        target = backbone.engram_inputs[:num_tokens]
-        target.copy_(torch.from_numpy(staging).to(target.device, non_blocking=True))
+            self._staging = np.zeros(target.shape, dtype=np.int32)
+        max_tokens = backbone.engram_max_tokens
+        engram_sources(runner, num_tokens, max_tokens, self._staging)
+        target.copy_(
+            torch.from_numpy(self._staging).to(target.device, non_blocking=True)
+        )
         return None
 
-    @staticmethod
-    def _history(
-        runner: Any, num_tokens: int, max_ngram: int
-    ) -> tuple[np.ndarray | None, np.ndarray]:
-        """`[num_tokens, max_ngram - 1]` ids at `p-1, p-2, ...` (`-1` before
-        the sequence start, and for padding) and the real tokens, from the
-        host inputs of the chunk that `_prepare_inputs` just built.
 
-        These positions are settled: a request's id at `p` can be the one
-        the in-flight step samples, but its `p-1` was sampled two steps ago.
-        """
-        live = np.zeros(num_tokens, dtype=bool)
-        batch = runner.input_batch
-        start = runner.chunk_start_index
-        if start is None or batch.num_reqs == 0:
-            return None, live
-        max_reqs = min(batch.num_reqs - start, runner.query_start_loc_np.shape[0] - 1)
-        if max_reqs <= 0:
-            return None, live
-        starts = runner.query_start_loc_np[: max_reqs + 1].astype(np.int64)
-        total = int(starts[-1])
-        if total == 0 or total > num_tokens:
-            return None, live
-        counts = np.diff(starts)
-        rows = start + np.repeat(np.arange(max_reqs), counts)
-        positions = runner.positions_np[:total].astype(np.int64)
-        token_ids = batch.token_ids_cpu
-        # A padded row hashes as missing history and is masked by `live`.
-        history = np.full((num_tokens, max_ngram - 1), -1, dtype=np.int64)
-        for shift in range(1, max_ngram):
-            source = positions - shift
-            valid = source >= 0
-            ids = token_ids[rows, np.maximum(source, 0)]
-            history[:total, shift - 1] = np.where(valid, ids, -1)
-        live[:total] = True
-        return history, live
+def engram_sources(
+    runner: Any, num_tokens: int, max_tokens: int, staging: np.ndarray
+) -> None:
+    """Stage the chunk that `_prepare_inputs` just built for
+    `HYV4FlashModel._engram_inputs`, in `staging` (`[max_tokens + R,
+    orders + 1]` int32).
+
+    Token `t`'s row holds, for its positions `p-1, p-2, ...`, the index of
+    that id in `input_ids` (an earlier token of its request's chunk) or
+    else in its request's lookback (`num_tokens + r * orders + m`), `-1` for
+    none; then 1 for real tokens. Request `r`'s row (`max_tokens + r`) holds
+    its ids before its chunk, `-1` before the sequence start.
+
+    The device reads every id of the chunk itself: under async scheduling
+    the previous step's tokens are still in flight. The lookback is settled:
+    it ends a step before the chunk's newest in-flight token.
+    """
+    orders = staging.shape[1] - 1
+    staging[:num_tokens] = -1
+    staging[:num_tokens, orders] = 0
+    staging[max_tokens:, :orders] = -1
+    batch = runner.input_batch
+    start = runner.chunk_start_index
+    if start is None or batch.num_reqs == 0:
+        return
+    max_reqs = min(batch.num_reqs - start, runner.query_start_loc_np.shape[0] - 1)
+    if max_reqs <= 0:
+        return
+    assert max_reqs <= staging.shape[0] - max_tokens, "more requests than rows"
+    starts = runner.query_start_loc_np[: max_reqs + 1].astype(np.int64)
+    total = int(starts[-1])
+    if total == 0 or total > num_tokens:
+        return
+    counts = np.diff(starts)
+    request = np.repeat(np.arange(max_reqs), counts)
+    token = np.arange(total)
+    offset = token - starts[request]
+    for k in range(1, orders + 1):
+        lookback = num_tokens + request * orders + (k - offset - 1)
+        staging[:total, k - 1] = np.where(offset >= k, token - k, lookback)
+    staging[:total, orders] = 1
+    # Each scheduled request's ids before its chunk.
+    scheduled = np.flatnonzero(counts)
+    first = runner.positions_np[starts[scheduled]].astype(np.int64)
+    rows = start + scheduled
+    for m in range(orders):
+        source = first - 1 - m
+        ids = batch.token_ids_cpu[rows, np.maximum(source, 0)]
+        staging[max_tokens + scheduled, m] = np.where(source >= 0, ids, -1)

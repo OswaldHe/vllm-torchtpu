@@ -29,11 +29,12 @@ Upstream vLLM's `hy_v4_flash/common/engram*.py` semantics:
 
 The tables do not fit in HBM, so each TP rank keeps its heads' rows (the
 upstream `head_range` split) in pinned host memory, where the TensorCore's
-DMAs read them (`kernels/hy_v4_flash/engram_gather.py`). The hash is split so
-that no step waits for the token the previous step sampled: before each
-forward the runner hook (`hooks.py`) XORs the terms of the older positions of
-every n-gram on the host (`EngramHasher.partials`), and the forward adds the
-newest token's term from a device table and takes the moduli.
+DMAs read them (`kernels/hy_v4_flash/engram_gather.py`). The forward hashes
+on the device, so no step waits for the tokens earlier steps sampled: each
+token's id, and the ids at its older n-gram positions (earlier tokens of its
+chunk, or its request's lookback before the chunk, which the runner hook
+`hooks.py` stages), index device tables of each position's terms
+(`EngramHasher.token_terms`, `older_terms`).
 """
 
 from __future__ import annotations
@@ -154,29 +155,13 @@ class EngramHasher:
         with np.errstate(over="ignore"):
             return self.token_map[None, :] * self.multipliers[:, :1]
 
-    def partials(self, history: np.ndarray) -> np.ndarray:
-        """The terms of every n-gram hash but the newest token's, XORed.
-
-        Args:
-            history: `[T, max_ngram - 1]` int64 ids at positions `p-1, p-2,
-                ...`; `-1` where the position is before the sequence start.
-
-        Returns:
-            `[T, layers * orders]` int64; `token_terms()[l, id_p] ^
-            partials[:, l * orders + o]` is `buckets`' rolling hash of order
-            `o + 2` in layer `l`.
-        """
+    def older_terms(self) -> np.ndarray:
+        """`[max_ngram - 1, layers, vocab]` int64: a token's term at `k + 1`
+        positions before the newest, `token_map[id] * multiplier[k + 1]`
+        (wrapping). A blocked position (`buckets`) takes `engram_pad_id`'s."""
         assert self.token_map is not None and self.multipliers is not None
-        blocked = np.logical_or.accumulate(
-            (history < 0) | (history >= self.vocab_size), axis=1
-        )
-        source = self.token_map[np.clip(history, 0, self.vocab_size - 1)]
-        value = np.where(blocked, self.pad_id, source)
         with np.errstate(over="ignore"):
-            rolling = np.bitwise_xor.accumulate(
-                value[None] * self.multipliers[:, None, 1:], axis=2
-            )  # [layers, T, orders]
-        return rolling.transpose(1, 0, 2).reshape(history.shape[0], -1)
+            return self.token_map[None, None, :] * self.multipliers.T[1:, :, None]
 
     def buckets(self, history: np.ndarray) -> np.ndarray:
         """Global buckets of each token's n-grams.

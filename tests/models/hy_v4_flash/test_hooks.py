@@ -11,52 +11,64 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash runner hooks: the Engram token history of a chunk and the
-compile cache key."""
+"""Hy4-Flash runner hooks: where each token's older Engram ids are, and
+the compile cache key."""
 
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.hy_v4_flash.hooks import HYV4FlashHooks, register_cache_key
+from vllm_torchtpu.models.hy_v4_flash.hooks import engram_sources, register_cache_key
 
 
-def test_history_maps_chunk_rows_and_positions():
-    # Four requests in the batch; the chunk starts at row 1 and schedules a
-    # 3-token prefill continuation of row 1 (positions 4..6) and a decode of
-    # row 2 (position 1); row 3 is not in this chunk.
+def _runner(token_ids, start, query_start_loc, positions):
+    return SimpleNamespace(
+        input_batch=SimpleNamespace(
+            num_reqs=token_ids.shape[0], token_ids_cpu=token_ids
+        ),
+        chunk_start_index=start,
+        query_start_loc_np=np.array(query_start_loc, dtype=np.int32),
+        positions_np=np.array(positions, dtype=np.int64),
+    )
+
+
+def test_sources_give_each_token_its_older_ids():
+    """Four requests; the chunk starts at row 1: a 3-token prefill
+    continuation of row 1 (positions 4..6), a decode of row 2 (position 1),
+    then row 3 unscheduled and 2 padding tokens. The device ids are those
+    of `input_ids` and of each request's lookback."""
+    from vllm_torchtpu.models.hy_v4_flash.model import engram_older_ids
+
     token_ids = np.arange(4 * 10, dtype=np.int64).reshape(4, 10) + 100
-    runner = SimpleNamespace(
-        input_batch=SimpleNamespace(num_reqs=4, token_ids_cpu=token_ids),
-        chunk_start_index=1,
-        query_start_loc_np=np.array([0, 3, 4, 4, 4], dtype=np.int32),
-        positions_np=np.array([4, 5, 6, 1, 0, 0, 0, 0], dtype=np.int64),
+    runner = _runner(token_ids, 1, [0, 3, 4, 4, 4], [4, 5, 6, 1, 0, 0, 0, 0])
+    max_tokens, num_tokens = 8, 6
+    staging = np.full((max_tokens + 4, 3), 99, dtype=np.int32)
+
+    engram_sources(runner, num_tokens, max_tokens, staging)
+
+    np.testing.assert_array_equal(staging[:num_tokens, 2], [1, 1, 1, 1, 0, 0])
+    input_ids = torch.tensor([114, 115, 116, 121, 0, 0])
+    older = engram_older_ids(
+        input_ids,
+        torch.from_numpy(staging[:num_tokens, :2]),
+        torch.from_numpy(staging[max_tokens:, :2]),
     )
-    # Positions p-1 and p-2: the id at p may still be in flight.
-    history, live = HYV4FlashHooks._history(runner, num_tokens=6, max_ngram=3)
-    assert history is not None
     np.testing.assert_array_equal(
-        history,
-        [
-            [113, 112],
-            [114, 113],
-            [115, 114],
-            [120, -1],
-            [-1, -1],
-            [-1, -1],
-        ],
+        older.numpy(),
+        [[113, 112], [114, 113], [115, 114], [120, -1], [-1, -1], [-1, -1]],
     )
-    np.testing.assert_array_equal(live, [True, True, True, True, False, False])
 
 
-def test_history_without_chunk_is_dead():
-    runner = SimpleNamespace(
-        input_batch=SimpleNamespace(num_reqs=0, token_ids_cpu=np.zeros((1, 1))),
-        chunk_start_index=None,
-    )
-    history, live = HYV4FlashHooks._history(runner, num_tokens=4, max_ngram=3)
-    assert history is None and not live.any()
+def test_sources_without_chunk_are_dead():
+    token_ids = np.zeros((1, 1), dtype=np.int64)
+    runner = _runner(token_ids, None, [0], [])
+    runner.input_batch.num_reqs = 0
+    staging = np.ones((4 + 2, 3), dtype=np.int32)
+    engram_sources(runner, 4, 4, staging)
+    assert not staging[:4, 2].any() and (staging[:4, :2] == -1).all()
+    assert (staging[4:, :2] == -1).all()
 
 
 def test_cache_key_covers_the_parameter_banks(monkeypatch):
