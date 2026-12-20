@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.mla import prologue
 
 pytestmark = pytest.mark.tpu_test
@@ -153,3 +154,27 @@ def test_mla_prologue_takes_the_stacks_as_they_are():
     (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", text)
     for arg in (2, 3, 4, 9):
         assert f"%arg{arg}" in operands.split(", "), (arg, operands)
+
+
+def test_mla_prologue_estimates_its_matmuls_and_rotations():
+    heads = 8
+    args, _ = _inputs(16, heads)
+    got = kernel_cost_estimates(
+        lambda *args: prologue.mla_prologue(*args, eps=EPS), *args
+    )["mla_prologue"]
+    head_dim = NOPE + ROPE
+    projections = HIDDEN * (LATENT + ROPE + Q_LORA) + Q_LORA * heads * head_dim
+    # Plus the heads' absorption and a lane swap for k_pe and each head.
+    assert got["flops"] == 2 * 16 * (
+        projections + heads * NOPE * LATENT + (1 + heads) * ROPE * ROPE
+    )
+    assert got["transcendentals"] == 16 * (2 * ROPE + 2)
+    weights = projections + heads * NOPE * LATENT
+    outputs = 16 * (Q_LORA + heads * (LATENT + ROPE) + LATENT + ROPE)
+    # bf16 x, weights and outputs; the int32 indices and positions, the f32
+    # frequency stack and one 16-row tile of each bf16 norm stack.
+    assert got["bytes_accessed"] == (
+        2 * (16 * HIDDEN + weights + outputs)
+        + 4 * (3 + 16 + ROPE // 2 * LAYERS)
+        + 2 * 16 * (Q_LORA + LATENT)
+    )

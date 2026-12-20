@@ -44,7 +44,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 
@@ -214,6 +215,27 @@ def mla_prologue(
         row_spec(q_norm_weight, lambda i, idx: idx[1]),
         row_spec(kv_norm_weight, lambda i, idx: idx[2]),
     ]
+    out_shape = [
+        jax.ShapeDtypeStruct((num_tokens, q_lora), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, heads, latent), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, heads, q_pe_lanes), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, latent), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, rope_dim), jnp.bfloat16),
+    ]
+    positions = positions.reshape(num_tokens, 1).astype(jnp.int32)
+    inv_freq = inv_freq.astype(jnp.float32)
+    projected = hidden * (latent + rope_dim + q_lora) + q_lora * w_q_b.shape[0]
+    # The projections, the heads' absorption and one lane-swap matmul per
+    # rotation (`k_pe` and each head); a cos, a sin per rotary lane and two
+    # rsqrt per token.
+    cost = estimate(
+        flops=2 * num_tokens * (projected + heads * nope * latent)
+        + 2 * num_tokens * (1 + heads) * rope_dim**2,
+        transcendentals=2 * num_tokens * (rope_dim + 1),
+        bytes_accessed=nbytes(indices, positions, x, inv_freq, *weights, *out_shape)
+        + row_block_bytes(q_norm_weight)
+        + row_block_bytes(kv_norm_weight),
+    )
     return pl.pallas_call(
         functools.partial(_kernel, eps=eps),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -228,13 +250,8 @@ def mla_prologue(
                 rows(rope_dim),
             ],
         ),
-        out_shape=[
-            jax.ShapeDtypeStruct((num_tokens, q_lora), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, heads, latent), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, heads, q_pe_lanes), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, latent), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, rope_dim), jnp.bfloat16),
-        ],
+        out_shape=out_shape,
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_capacity // 2,
@@ -242,9 +259,9 @@ def mla_prologue(
         name="mla_prologue",
     )(
         indices,
-        positions.reshape(num_tokens, 1).astype(jnp.int32),
+        positions,
         x,
-        inv_freq.astype(jnp.float32),
+        inv_freq,
         q_norm_weight,
         kv_norm_weight,
         *weights,

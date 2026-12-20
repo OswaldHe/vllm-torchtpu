@@ -41,6 +41,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 _SUBLANES = 8
 
@@ -130,6 +132,15 @@ def mla_gated_output(
         )
     block = min(block_tokens, num_tokens)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out_shape = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
+    values = num_tokens * heads * v_dim
+    # W_UV twice per head pair, the gate and output projections; a sigmoid
+    # and a multiply per value.
+    cost = estimate(
+        flops=4 * values * latent + 4 * values * hidden + values,
+        transcendentals=values,
+        bytes_accessed=nbytes(attn, x, *weights, out_shape),
+    )
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(num_tokens, block),),
@@ -139,7 +150,8 @@ def mla_gated_output(
         ]
         + [vmem] * len(weights),
         out_specs=pl.BlockSpec((block, hidden), lambda i: (i, 0)),
-        out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),
+        out_shape=out_shape,
+        cost_estimate=cost,
         scratch_shapes=[pltpu.VMEM((block, heads * v_dim), jnp.bfloat16)],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),

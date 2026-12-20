@@ -35,6 +35,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
@@ -111,16 +112,24 @@ def indexer_projections(
         return pl.BlockSpec((block, width), lambda i: (i, 0))
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out_shape = (
+        jax.ShapeDtypeStruct((num_tokens, query_width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, heads), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, dim), jnp.bfloat16),
+    )
+    weights = (w_query, w_head, w_key, key_norm)
+    cost = estimate(
+        flops=2 * num_tokens * (q_lora * query_width + hidden * (heads + dim)),
+        transcendentals=num_tokens,  # the key norm's rsqrt
+        bytes_accessed=nbytes(q_c, x, *weights, *out_shape),
+    )
     return pl.pallas_call(
         functools.partial(_kernel, eps=eps),
         grid=(pl.cdiv(num_tokens, block),),
         in_specs=[rows(q_lora), rows(hidden), vmem, vmem, vmem, vmem],
         out_specs=(rows(query_width), rows(heads), rows(dim)),
-        out_shape=(
-            jax.ShapeDtypeStruct((num_tokens, query_width), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, heads), jnp.bfloat16),
-            jax.ShapeDtypeStruct((num_tokens, dim), jnp.bfloat16),
-        ),
+        out_shape=out_shape,
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),

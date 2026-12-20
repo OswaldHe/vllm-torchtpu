@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.mla import gated_output
 
 pytestmark = pytest.mark.tpu_test
@@ -83,3 +84,25 @@ def test_mla_gated_output_rejects_ragged_token_counts():
     )
     with pytest.raises(NotImplementedError, match="multiple of 8 tokens"):
         gated_output.mla_gated_output(*args)
+
+
+def test_mla_gated_output_estimates_w_uv_twice_per_head_pair():
+    heads, tokens = 8, 16
+    width = heads * V_DIM
+    args = (
+        jnp.zeros((tokens, heads, LATENT), jnp.bfloat16),
+        jnp.zeros((tokens, HIDDEN), jnp.bfloat16),
+        jnp.zeros((heads, LATENT, V_DIM), jnp.bfloat16),
+        jnp.zeros((width, HIDDEN), jnp.bfloat16),
+        jnp.zeros((HIDDEN, width), jnp.bfloat16),
+    )
+    got = kernel_cost_estimates(gated_output.mla_gated_output, *args)
+    values = tokens * width
+    assert got["mla_gated_output"] == {
+        "flops": 2 * 2 * values * LATENT + 2 * 2 * values * HIDDEN + values,
+        "transcendentals": values,
+        "bytes_accessed": 2
+        * (tokens * heads * LATENT + 2 * tokens * HIDDEN + heads * LATENT * V_DIM)
+        + 2 * 2 * width * HIDDEN,
+        "remote_bytes_transferred": 0,
+    }
