@@ -131,10 +131,12 @@ class HYV4FlashHooks(ModelHooks):
         backbone = _backbone(runner)
         if not backbone.engram_layers():
             return None
-        if runner.speculative_config is not None:
+        if runner.speculative_config is not None and (
+            runner.scheduler_config.async_scheduling
+        ):
             raise NotImplementedError(
                 "Hy4-Flash Engram reads an in-flight token only at the newest "
-                "position: speculative decoding is not supported"
+                "position: speculative decoding needs async scheduling off"
             )
         num_tokens = int(inputs.positions.shape[-1])
         if self._staging is None:

@@ -55,6 +55,10 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
       caching could share, so prefix caching is turned off.
     - Only tensor parallelism (with or without expert parallelism) on one
       host is supported.
+    - The only speculative decoding is the checkpoint's DFly drafter, with
+      async scheduling off: the Engram hashes each token's predecessors from
+      the host's token history, which holds the drafts only once the
+      scheduler has them.
     - The Hy4-Flash kernels need the TensorCore sparse-MLA cache layout.
     """
 
@@ -75,8 +79,7 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
             )
         if parallel.decode_context_parallel_size != 1:
             raise ValueError("Hy4-Flash on TPU requires decode_context_parallel_size=1")
-        if vllm_config.speculative_config is not None:
-            raise ValueError("Hy4-Flash on TPU does not support speculative decoding")
+        _check_speculative_decoding(vllm_config)
         text = vllm_config.model_config.hf_text_config
         tp = parallel.tensor_parallel_size
         for name in ("num_attention_heads", "swa_num_attention_heads"):
@@ -91,6 +94,29 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
         # Each worker's threads run on its chip's NUMA node after warmup. A
         # default only: `tpu_cpu_pinning: false` still turns it off.
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
+
+
+def _check_speculative_decoding(vllm_config: VllmConfig) -> None:
+    # Here, not at module load: `register()` imports this module.
+    from vllm_torchtpu.models.hy_v4_flash.dfly_config import METHOD
+
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return
+    if spec.custom_method != METHOD:
+        raise ValueError(
+            "Hy4-Flash on TPU speculates only with its DFly drafter: "
+            """--speculative-config '{"method": "dfly"}'"""
+        )
+    scheduler = vllm_config.scheduler_config
+    if scheduler.async_scheduling:
+        raise ValueError(
+            "Hy4-Flash DFly on TPU needs --no-async-scheduling: the Engram "
+            "reads the drafts from the host's token history"
+        )
+    if scheduler.async_scheduling is None:
+        logger.info("Hy4-Flash DFly: turning async scheduling off.")
+        scheduler.async_scheduling = False
 
 
 def _check_cache_layout() -> None:

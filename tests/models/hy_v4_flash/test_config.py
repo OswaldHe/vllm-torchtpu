@@ -13,6 +13,8 @@
 # limitations under the License.
 """Hy4-Flash configs: the HF config registration and the vLLM config hook."""
 
+from types import SimpleNamespace
+
 import pytest
 from transformers import AutoConfig
 
@@ -97,3 +99,35 @@ def test_overrides_name_the_model_at_the_top_level():
     assert made.architectures == ["Draft"]
     assert made.text_config.swiglu_limit == 7.0
     assert made.extra == 1
+
+
+def _spec_config(custom_method, async_scheduling):
+    spec = None
+    if custom_method is not False:
+        spec = SimpleNamespace(custom_method=custom_method)
+    return SimpleNamespace(
+        speculative_config=spec,
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+    )
+
+
+@pytest.mark.parametrize("method", [None, "dflash"])
+def test_speculates_only_with_the_dfly_drafter(method):
+    with pytest.raises(ValueError, match="only with its DFly drafter"):
+        entry._check_speculative_decoding(_spec_config(method, None))
+
+
+def test_dfly_turns_async_scheduling_off_unless_asked_for():
+    """The Engram reads the drafts from the host's token history."""
+    vllm_config = _spec_config("dfly", None)
+    entry._check_speculative_decoding(vllm_config)
+    assert vllm_config.scheduler_config.async_scheduling is False
+
+    with pytest.raises(ValueError, match="--no-async-scheduling"):
+        entry._check_speculative_decoding(_spec_config("dfly", True))
+
+
+def test_leaves_async_scheduling_alone_without_speculation():
+    vllm_config = _spec_config(False, None)
+    entry._check_speculative_decoding(vllm_config)
+    assert vllm_config.scheduler_config.async_scheduling is None

@@ -20,6 +20,9 @@ which needs transformers, is registered by a `plugin_load` patch
 """
 
 _ARCHITECTURES = ("HYV4FlashForConditionalGeneration", "HYV4FlashForCausalLM")
+# The DFly drafter's model (`dfly.py`); `dfly_config.DRAFT_ARCHITECTURE`, which
+# imports vLLM.
+_DRAFT_ARCHITECTURE = "HYV4FlashDFlyForCausalLM"
 
 
 def register() -> None:
@@ -28,6 +31,7 @@ def register() -> None:
 
     from vllm_torchtpu.models.hy_v4_flash.entry import TPUHYV4FlashConfig
     from vllm_torchtpu.runner.model_adapters import register_model_adapter
+    from vllm_torchtpu.spec_decode.proposer_registry import register_draft_proposer
 
     for architecture in _ARCHITECTURES:
         ModelRegistry.register_model(
@@ -36,6 +40,17 @@ def register() -> None:
         )
         MODELS_CONFIG_MAP[architecture] = TPUHYV4FlashConfig
     register_model_adapter(_ARCHITECTURES, _make_hooks, _setup_runner)
+    ModelRegistry.register_model(
+        _DRAFT_ARCHITECTURE,
+        "vllm_torchtpu.models.hy_v4_flash.dfly:HYV4FlashDFlyForCausalLM",
+    )
+    register_draft_proposer([_DRAFT_ARCHITECTURE], _make_dfly_proposer)
+
+
+def _make_dfly_proposer(runner, vllm_config):
+    from vllm_torchtpu.models.hy_v4_flash.dfly_proposer import DFlyProposer
+
+    return DFlyProposer(runner, vllm_config)
 
 
 def _make_hooks(runner):

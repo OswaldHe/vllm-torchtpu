@@ -171,3 +171,39 @@ def test_builds_each_requests_block_from_its_accepted_tokens():
     tables = torch.arange(1, 4 * 3 + 1, dtype=torch.int32)
     nulled = dfly_proposer._null_rows(tables.to(device), active.to(device), rows)
     assert nulled.cpu().tolist() == [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]
+
+
+def test_register_names_the_draft_and_builds_its_proposer(monkeypatch):
+    """`register()` names the DFly draft as `dfly_config` does (it may not
+    import it) and builds its proposer for that architecture."""
+    from vllm.model_executor.models import ModelRegistry
+
+    from vllm_torchtpu.models import hy_v4_flash
+    from vllm_torchtpu.models.hy_v4_flash import dfly_config
+    from vllm_torchtpu.runner import model_adapters
+    from vllm_torchtpu.spec_decode import proposer_registry
+
+    models, proposers = {}, {}
+    monkeypatch.setattr(
+        ModelRegistry, "register_model", lambda arch, path: models.update({arch: path})
+    )
+    monkeypatch.setattr(model_adapters, "register_model_adapter", lambda *a: None)
+    monkeypatch.setattr(
+        proposer_registry,
+        "register_draft_proposer",
+        lambda archs, factory: proposers.update(dict.fromkeys(archs, factory)),
+    )
+    built = []
+    monkeypatch.setattr(
+        dfly_proposer.DFlyProposer,
+        "__init__",
+        lambda self, runner, config: built.append((runner, config)),
+    )
+
+    hy_v4_flash.register()
+
+    arch = dfly_config.DRAFT_ARCHITECTURE
+    assert models[arch] == "vllm_torchtpu.models.hy_v4_flash.dfly:" + arch
+    assert list(proposers) == [arch]
+    assert isinstance(proposers[arch]("runner", "config"), DFlyProposer)
+    assert built == [("runner", "config")]
