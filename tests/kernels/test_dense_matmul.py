@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels import dense_matmul
 
 pytestmark = pytest.mark.tpu_test
@@ -98,3 +99,22 @@ def test_streamed_dense_matmul_matches_an_f32_product(num_tokens, n, k, out_dtyp
     got = np.asarray(got, np.float32)
     rtol = 2.0**-8 if out_dtype == jnp.bfloat16 else 1e-5
     np.testing.assert_allclose(got, want, rtol=rtol, atol=1e-5)
+
+
+def test_dense_matmuls_estimate_their_flops_and_bytes():
+    x, w = jnp.zeros((16, 3072), jnp.bfloat16), jnp.zeros((1536, 3072), jnp.bfloat16)
+    got = kernel_cost_estimates(dense_matmul.dense_matmul, x, w)["dense_matmul"]
+    assert got["flops"] == 2 * 16 * 3072 * 1536
+    assert got["bytes_accessed"] == (16 * 3072 + 1536 * 3072 + 16 * 1536) * 2
+
+    # 600 tokens are two blocks of 512: the weight streams in twice.
+    x, w = jnp.zeros((600, 3072), jnp.bfloat16), jnp.zeros((2048, 3072), jnp.bfloat16)
+    got = kernel_cost_estimates(
+        lambda x, w: dense_matmul.streamed_dense_matmul(x, w, out_dtype=jnp.float32),
+        x,
+        w,
+    )["streamed_dense_matmul"]
+    assert got["flops"] == 2 * 600 * 3072 * 2048
+    assert (
+        got["bytes_accessed"] == 600 * 3072 * 2 + 2 * 2048 * 3072 * 2 + 600 * 2048 * 4
+    )

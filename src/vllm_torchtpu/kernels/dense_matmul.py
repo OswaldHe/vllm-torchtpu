@@ -33,6 +33,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 
 
@@ -96,12 +98,16 @@ def dense_matmul(
     if addend is not None:
         in_specs.append(rows)
         operands.append(addend)
+    out_shape = jax.ShapeDtypeStruct((num_tokens, n), out_dtype)
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(num_tokens, block),),
         in_specs=in_specs,
         out_specs=rows,
-        out_shape=jax.ShapeDtypeStruct((num_tokens, n), out_dtype),
+        out_shape=out_shape,
+        cost_estimate=estimate(
+            flops=2 * num_tokens * k * n, bytes_accessed=nbytes(*operands, out_shape)
+        ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             # The weight (up to a quarter of VMEM) and the token blocks; the
@@ -139,15 +145,22 @@ def streamed_dense_matmul(
     assert w.shape == (n, k), (w.shape, k)
     assert block_tokens % 8 == 0 and block_rows % 128 == 0
     tokens, rows = min(block_tokens, num_tokens), min(block_rows, n)
+    token_blocks = pl.cdiv(num_tokens, tokens)
+    out_shape = jax.ShapeDtypeStruct((num_tokens, n), out_dtype)
     return pl.pallas_call(
         _kernel,
-        grid=(pl.cdiv(num_tokens, tokens), pl.cdiv(n, rows)),
+        grid=(token_blocks, pl.cdiv(n, rows)),
         in_specs=[
             pl.BlockSpec((tokens, k), lambda i, j: (i, 0)),
             pl.BlockSpec((rows, k), lambda i, j: (j, 0)),
         ],
         out_specs=pl.BlockSpec((tokens, rows), lambda i, j: (i, j)),
-        out_shape=jax.ShapeDtypeStruct((num_tokens, n), out_dtype),
+        out_shape=out_shape,
+        # The weight streams in once per token block.
+        cost_estimate=estimate(
+            flops=2 * num_tokens * k * n,
+            bytes_accessed=nbytes(x, out_shape) + token_blocks * nbytes(w),
+        ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
             # Double-buffered token, weight and output blocks: 23 MiB at

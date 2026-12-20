@@ -32,6 +32,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
 
 def _kernel(ids_smem, bounds_smem, ids_ref, table_hbm, out_ref, pairs, sem, *, block):
     base = pl.program_id(0) * block
@@ -93,6 +95,7 @@ def vocab_embedding(
     assert bounds.shape == (2,), bounds.shape
     assert block_tokens % 8 == 0, block_tokens
     block = min(block_tokens, num_tokens)
+    out_shape = jax.ShapeDtypeStruct((num_tokens, dim), table.dtype)
     return pl.pallas_call(
         functools.partial(_kernel, block=block),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -108,7 +111,12 @@ def vocab_embedding(
                 pltpu.SemaphoreType.DMA(()),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct((num_tokens, dim), table.dtype),
+        out_shape=out_shape,
+        # Each token's DMA copies the u32 row that packs a pair of rows; the
+        # ids come in twice (SMEM and VMEM).
+        cost_estimate=estimate(
+            bytes_accessed=num_tokens * dim * 4 + nbytes(ids, ids, bounds, out_shape)
+        ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         name="vocab_embedding",
     )(ids, bounds, ids.reshape(num_tokens, 1), table)

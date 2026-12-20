@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.sigmoid_topk_router import sigmoid_topk_router
 
 EXPERTS, TOPK, SCALE = 512, 16, 2.5
@@ -81,3 +82,21 @@ def test_ties_go_to_the_lowest_id_and_dead_rows_stay_nan():
     np.testing.assert_array_equal(ids[0], np.arange(TOPK))
     np.testing.assert_allclose(weights[0], SCALE / TOPK, rtol=1e-6)
     assert np.isnan(weights[1]).all()
+
+
+@pytest.mark.tpu_test
+def test_router_estimates_its_selection_passes_and_reads_one_bias_tile():
+    logits = jnp.zeros((16, EXPERTS), jnp.float32)
+    stack = jnp.zeros((LAYERS, EXPERTS), jnp.float32)
+    got = kernel_cost_estimates(
+        lambda logits, stack, index: sigmoid_topk_router(
+            logits, stack, index, topk=TOPK, renormalize=True, scale=SCALE
+        ),
+        logits,
+        stack,
+        jnp.asarray([AT], jnp.int32),
+    )["sigmoid_topk_router"]
+    assert got["flops"] == 16 * EXPERTS * (1 + 4 * TOPK)
+    assert got["transcendentals"] == 16 * EXPERTS
+    # The index, the logits, both outputs and the 8-row f32 tile of the bias.
+    assert got["bytes_accessed"] == 4 + (16 * EXPERTS + 2 * 16 * TOPK + 8 * EXPERTS) * 4

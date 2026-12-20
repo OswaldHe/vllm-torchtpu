@@ -39,6 +39,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 _NN = (((1,), (0,)), ((), ()))  # x [m, k] . w [k, n]
 # bf16 rows per sublane tile: the gate / up split must fall on one.
@@ -101,12 +103,19 @@ def swiglu_mlp(
     block = min(block_tokens, num_tokens)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     rows = pl.BlockSpec((block, hidden), lambda i: (i, 0))
+    out_shape = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(num_tokens, block),),
         in_specs=[rows, vmem, vmem],
         out_specs=rows,
-        out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),
+        out_shape=out_shape,
+        # Gate, up and down matmuls; one exp per SiLU.
+        cost_estimate=estimate(
+            flops=6 * num_tokens * hidden * inter,
+            transcendentals=num_tokens * inter,
+            bytes_accessed=nbytes(x, *weights, out_shape),
+        ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             # The weights (up to a quarter of VMEM) and the token blocks; the

@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels import swiglu_mlp
 
 pytestmark = pytest.mark.tpu_test
@@ -79,3 +80,16 @@ def test_swiglu_mlp_rejects_a_split_inside_a_tile():
     )
     with pytest.raises(NotImplementedError, match="16-row tile"):
         swiglu_mlp.swiglu_mlp(*args)
+
+
+def test_swiglu_mlp_estimates_three_matmuls_and_a_silu_per_value():
+    x = jnp.zeros((16, HIDDEN), jnp.bfloat16)
+    w_gate_up = jnp.zeros((2 * 192, HIDDEN), jnp.bfloat16)
+    w_down = jnp.zeros((192, HIDDEN), jnp.bfloat16)
+    got = kernel_cost_estimates(swiglu_mlp.swiglu_mlp, x, w_gate_up, w_down)
+    assert got["swiglu_mlp"] == {
+        "flops": 3 * 2 * 16 * HIDDEN * 192,
+        "transcendentals": 16 * 192,
+        "bytes_accessed": (16 + 384 + 192 + 16) * HIDDEN * 2,
+        "remote_bytes_transferred": 0,
+    }

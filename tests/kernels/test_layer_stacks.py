@@ -20,7 +20,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 
 
 def _read_row(stack, index):
@@ -61,3 +61,13 @@ def test_reads_each_row_bit_for_bit(rows, dtype):
         np.testing.assert_array_equal(
             got.view(np.int32), np.broadcast_to(want.view(np.int32), got.shape)
         )
+
+
+@pytest.mark.parametrize(
+    ("rows", "dtype", "block_rows"),
+    [(42, jnp.bfloat16, 16), (41, jnp.float32, 8), (5, jnp.bfloat16, 5)],
+)
+def test_row_block_bytes_count_the_block_row_spec_fetches(rows, dtype, block_rows):
+    stack = jnp.zeros((rows, 256), dtype)
+    assert row_spec(stack, lambda i: 0).block_shape == (block_rows, 256)
+    assert row_block_bytes(stack) == block_rows * 256 * jnp.dtype(dtype).itemsize

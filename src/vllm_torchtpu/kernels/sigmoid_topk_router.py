@@ -37,7 +37,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, NEG
 
 
@@ -102,6 +103,10 @@ def sigmoid_topk_router(
     assert index.shape == (1,) and index.dtype == jnp.int32, index
     assert 1 <= topk <= n, (topk, n)
     block = min(MAX_BLOCK_ROWS, rows)
+    out_shape = [
+        jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+        jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+    ]
     return pl.pallas_call(
         functools.partial(
             _kernel, topk=topk, renormalize=renormalize, scale=float(scale)
@@ -118,10 +123,14 @@ def sigmoid_topk_router(
                 pl.BlockSpec((block, topk), lambda i, idx: (i, 0)),
             ],
         ),
-        out_shape=[
-            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
-            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
-        ],
+        out_shape=out_shape,
+        # The bias add, then per pick a max, a compare, a select and a min
+        # over the experts; one sigmoid per logit.
+        cost_estimate=estimate(
+            flops=rows * n * (1 + 4 * topk),
+            transcendentals=rows * n,
+            bytes_accessed=nbytes(index, logits, *out_shape) + row_block_bytes(bias),
+        ),
         interpret=interpret,
         name="sigmoid_topk_router",
     )(index, logits, bias)

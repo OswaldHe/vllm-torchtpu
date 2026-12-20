@@ -36,14 +36,22 @@ from jax import lax
 from jax.experimental import pallas as pl
 
 
+def _block_rows(stack: jax.Array) -> int:
+    """One tile of rows (8 of 32-bit values, 16 of bf16), or all of a shorter
+    stack."""
+    return min(stack.shape[0], 32 // jnp.dtype(stack.dtype).itemsize)
+
+
 def row_spec(stack: jax.Array, index: Callable[..., jax.Array]) -> pl.BlockSpec:
     """The block of a row stack `[L, d]` that holds row `index(*args)`, for
-    the grid indices and scalar-prefetch refs `args` of an index map: one
-    tile of rows (8 of 32-bit values, 16 of bf16), or all of a shorter
-    stack."""
-    num_rows, width = stack.shape
-    rows = min(num_rows, 32 // jnp.dtype(stack.dtype).itemsize)
-    return pl.BlockSpec((rows, width), lambda *args: (index(*args) // rows, 0))
+    the grid indices and scalar-prefetch refs `args` of an index map."""
+    rows = _block_rows(stack)
+    return pl.BlockSpec((rows, stack.shape[1]), lambda *args: (index(*args) // rows, 0))
+
+
+def row_block_bytes(stack: jax.Array) -> int:
+    """Bytes of the block `row_spec` fetches, for a kernel's cost estimate."""
+    return _block_rows(stack) * stack.shape[1] * jnp.dtype(stack.dtype).itemsize
 
 
 def pick_row(block: jax.Array, index: jax.Array) -> jax.Array:

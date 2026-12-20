@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels import vocab_embedding
 
 pytestmark = pytest.mark.tpu_test
@@ -42,3 +43,15 @@ def test_vocab_embedding_gathers_this_shards_rows(num_tokens, start):
     want = np.where(local[:, None], table[np.where(local, ids - start, 0)], 0)
     assert got.shape == (num_tokens, DIM) and got.dtype == jnp.bfloat16
     np.testing.assert_array_equal(np.asarray(got, np.float32), want.astype(np.float32))
+
+
+def test_vocab_embedding_estimates_one_row_pair_per_token():
+    ids = jnp.zeros((16,), jnp.int32)
+    table = jnp.zeros((VOCAB, DIM), jnp.bfloat16)
+    bounds = jnp.asarray([0, VOCAB], jnp.int32)
+    got = kernel_cost_estimates(vocab_embedding.vocab_embedding, ids, table, bounds)
+    # A u32 row pair in, a bf16 row out; the ids twice and the bounds.
+    assert got["vocab_embedding"]["bytes_accessed"] == (
+        16 * DIM * 4 + 16 * DIM * 2 + (2 * 16 + 2) * 4
+    )
+    assert got["vocab_embedding"]["flops"] == 0
