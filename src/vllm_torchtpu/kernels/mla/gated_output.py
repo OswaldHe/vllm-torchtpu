@@ -29,6 +29,11 @@ rows interleaved by head, multiplies them by both heads' `W_UV` and keeps
 each head's rows: the bf16 rounding of `v` then packs the pair back into
 32-bit words, from which each head's `v` is exact in f32. This costs a
 second `W_UV` matmul per pair but no conversion of the inputs.
+
+For decode-sized steps, `mla_gated_output_all_reduce_shard` runs the TP
+all-reduce in the same kernel (`all_reduce.produce_all_reduce_shard`): the
+two-shot's barrier overlaps the output's computation, and the output goes
+to the other chips straight from VMEM.
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import all_reduce
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
@@ -81,6 +87,47 @@ def _kernel(
     out_ref[...] = _dot_nt(y_buf[...], w_o[...]).astype(jnp.bfloat16)
 
 
+def _check(attn, x, w_uv, w_gate, w_o) -> None:
+    num_tokens, heads, latent = attn.shape
+    hidden = x.shape[1]
+    v_dim = w_uv.shape[2]
+    weights = (w_uv, w_gate, w_o)
+    for a in (attn, x) + weights:
+        assert a.dtype == jnp.bfloat16, f"mla_gated_output takes bf16, got {a.dtype}"
+    assert heads % 2 == 0, f"mla_gated_output reads heads in pairs, got {heads}"
+    assert x.shape == (num_tokens, hidden), x.shape
+    assert w_uv.shape[:2] == (heads, latent), w_uv.shape
+    assert w_gate.shape == (heads * v_dim, hidden), w_gate.shape
+    assert w_o.shape == (hidden, heads * v_dim), w_o.shape
+    if num_tokens % _SUBLANES:
+        # A block's pair rows become `2 * block` bf16 rows: whole sublane tiles
+        # only.
+        raise NotImplementedError(
+            f"mla_gated_output takes a multiple of {_SUBLANES} tokens, got {num_tokens}"
+        )
+    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    weight_bytes = sum(w.size * w.dtype.itemsize for w in weights)
+    if weight_bytes > vmem_capacity // 4:
+        raise NotImplementedError(
+            f"mla_gated_output keeps its weights in VMEM: {weight_bytes / 2**20:.1f} "
+            f"MiB of weights exceed a quarter of the chip's "
+            f"{vmem_capacity / 2**20:.0f} MiB; shard the heads over more chips"
+        )
+
+
+def _cost(attn, x, weights, out=None) -> pl.CostEstimate:
+    _, heads, latent = attn.shape
+    values = attn.shape[0] * heads * weights[0].shape[2]
+    hidden = x.shape[1]
+    # W_UV twice per head pair, the gate and output projections; a sigmoid
+    # and a multiply per value.
+    return estimate(
+        flops=4 * values * latent + 4 * values * hidden + values,
+        transcendentals=values,
+        bytes_accessed=nbytes(attn, x, *weights, out),
+    )
+
+
 @functools.partial(jax.jit, static_argnames=("block_tokens",))
 def mla_gated_output(
     attn: jax.Array,
@@ -104,43 +151,17 @@ def mla_gated_output(
     Returns:
         `[T, D]` bf16, before the all-reduce over the heads' chips.
     """
+    assert block_tokens % _SUBLANES == 0, block_tokens
+    weights = (w_uv, w_gate, w_o)
+    _check(attn, x, *weights)
     num_tokens, heads, latent = attn.shape
     hidden = x.shape[1]
     v_dim = w_uv.shape[2]
-    weights = (w_uv, w_gate, w_o)
-    for a in (attn, x) + weights:
-        assert a.dtype == jnp.bfloat16, f"mla_gated_output takes bf16, got {a.dtype}"
-    assert heads % 2 == 0, f"mla_gated_output reads heads in pairs, got {heads}"
-    assert x.shape == (num_tokens, hidden), x.shape
-    assert w_uv.shape[:2] == (heads, latent), w_uv.shape
-    assert w_gate.shape == (heads * v_dim, hidden), w_gate.shape
-    assert w_o.shape == (hidden, heads * v_dim), w_o.shape
-    assert block_tokens % _SUBLANES == 0, block_tokens
-    if num_tokens % _SUBLANES:
-        # A block's pair rows become `2 * block` bf16 rows: whole sublane tiles
-        # only.
-        raise NotImplementedError(
-            f"mla_gated_output takes a multiple of {_SUBLANES} tokens, got {num_tokens}"
-        )
     vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
-    weight_bytes = sum(w.size * w.dtype.itemsize for w in weights)
-    if weight_bytes > vmem_capacity // 4:
-        raise NotImplementedError(
-            f"mla_gated_output keeps its weights in VMEM: {weight_bytes / 2**20:.1f} "
-            f"MiB of weights exceed a quarter of the chip's "
-            f"{vmem_capacity / 2**20:.0f} MiB; shard the heads over more chips"
-        )
     block = min(block_tokens, num_tokens)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     out_shape = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
-    values = num_tokens * heads * v_dim
-    # W_UV twice per head pair, the gate and output projections; a sigmoid
-    # and a multiply per value.
-    cost = estimate(
-        flops=4 * values * latent + 4 * values * hidden + values,
-        transcendentals=values,
-        bytes_accessed=nbytes(attn, x, *weights, out_shape),
-    )
+    cost = _cost(attn, x, weights, out_shape)
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(num_tokens, block),),
@@ -161,3 +182,37 @@ def mla_gated_output(
         ),
         name="mla_gated_output",
     )(attn, x, *weights)
+
+
+def mla_gated_output_all_reduce_shard(
+    attn: jax.Array,
+    x: jax.Array,
+    w_uv: jax.Array,
+    w_gate: jax.Array,
+    w_o: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    collective_id: int,
+) -> jax.Array:
+    """Inside `shard_map`: `mla_gated_output` of this chip's heads summed
+    over the `num_devices` of the mesh axis `axis_name` by the two-shot, in
+    one kernel with all the tokens in one block. Needs a `two_shot_split` of
+    the `[T, D]` output; `collective_id` as in `all_reduce.all_reduce_shard`.
+    """
+    weights = (w_uv, w_gate, w_o)
+    _check(attn, x, *weights)
+    num_tokens, heads, _ = attn.shape
+    out = jax.ShapeDtypeStruct((num_tokens, x.shape[1]), jnp.bfloat16)
+    return all_reduce.produce_all_reduce_shard(
+        _kernel,
+        (attn, x, *weights),
+        out,
+        axis_name=axis_name,
+        num_devices=num_devices,
+        collective_id=collective_id,
+        cost_estimate=_cost(attn, x, weights),
+        name="mla_gated_output_all_reduce_twoshot",
+        scratch_shapes=[pltpu.VMEM((num_tokens, heads * w_uv.shape[2]), jnp.bfloat16)],
+        vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 8,
+    )

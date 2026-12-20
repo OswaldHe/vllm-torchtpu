@@ -106,3 +106,102 @@ def test_mla_gated_output_estimates_w_uv_twice_per_head_pair():
         + 2 * 2 * width * HIDDEN,
         "remote_bytes_transferred": 0,
     }
+
+
+def _stacked_args(n, num_tokens, heads, seed):
+    """Each of `n` chips' arguments, stacked along their first dimension."""
+    rng = np.random.default_rng(seed)
+
+    def array(*shape, scale=1.0):
+        return jnp.asarray(rng.standard_normal(shape) * scale, jnp.bfloat16)
+
+    width = heads * V_DIM
+    return (
+        array(n * num_tokens, heads, LATENT),
+        array(n * num_tokens, HIDDEN),
+        array(n * heads, LATENT, V_DIM, scale=LATENT**-0.5),
+        array(n * width, HIDDEN, scale=HIDDEN**-0.5),
+        array(n * HIDDEN, width, scale=width**-0.5),
+    )
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize(
+    "num_tokens, heads",
+    [
+        (16, 8),  # decode, sliding-window layer heads
+        (16, 4),  # decode, DSA layer heads
+        (128, 8),  # the most tokens the two-shot reduces
+    ],
+)
+def test_all_reduced_output_matches_the_output_then_the_all_reduce(num_tokens, heads):
+    """On 8 chips, bit for bit what `mla_gated_output` and then the
+    two-shot `all_reduce_shard` give."""
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.collectives import all_reduce
+
+    n = 8
+    devices = jax.devices()
+    if len(devices) < n:
+        pytest.skip(f"needs {n} chips, have {len(devices)}")
+    mesh = Mesh(np.array(devices[:n]), ("x",))
+    common = dict(axis_name="x", num_devices=n, collective_id=0)
+
+    def separate(*args):
+        out = gated_output.mla_gated_output(*args)
+        return all_reduce.all_reduce_shard(out, oneshot=False, **common)
+
+    def fused(*args):
+        return gated_output.mla_gated_output_all_reduce_shard(*args, **common)
+
+    args = _stacked_args(n, num_tokens, heads, seed=num_tokens + heads)
+
+    def run(fn):
+        mapped = jax.shard_map(
+            fn, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
+        )
+        return np.asarray(jax.jit(mapped)(*args), np.float32)
+
+    np.testing.assert_array_equal(run(fused), run(separate))
+
+
+def test_all_reduced_output_estimates_the_output_and_its_sends():
+    """Lowered for an abstract mesh of 8 chips."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    n, heads, tokens = 8, 8, 16
+    tpu = AbstractDevice("TPU v6 lite", n, "tpu")
+    mesh = AbstractMesh((n,), ("x",), abstract_device=tpu)
+    args = tuple(
+        jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=NamedSharding(mesh, P("x")))
+        for a in _stacked_args(n, tokens, heads, seed=0)
+    )
+    run = jax.shard_map(
+        lambda *a: gated_output.mla_gated_output_all_reduce_shard(
+            *a, axis_name="x", num_devices=n, collective_id=0
+        ),
+        mesh=mesh,
+        in_specs=P("x"),
+        out_specs=P("x"),
+        check_vma=False,
+    )
+    got = kernel_cost_estimates(run, *args, mesh=mesh)
+    width = heads * V_DIM
+    values = tokens * width
+    size = tokens * HIDDEN  # one chip's output
+    assert got["mla_gated_output_all_reduce_twoshot"] == {
+        # The output, then 1/8 of it summed 8 ways.
+        "flops": 2 * 2 * values * LATENT
+        + 2 * 2 * values * HIDDEN
+        + values
+        + (n - 1) * size // n,
+        "transcendentals": values,
+        "bytes_accessed": 2
+        * (tokens * heads * LATENT + 2 * tokens * HIDDEN + heads * LATENT * V_DIM)
+        + 2 * 2 * width * HIDDEN,
+        # 7/8 of it out to scatter and again to gather.
+        "remote_bytes_transferred": 2 * (n - 1) * 2 * size // n,
+    }
