@@ -658,19 +658,24 @@ def _select_kernel(
     signs_ref,  # [128, 128] bf16
     pool_hbm,  # [pages, page_size // 4, 128] bf16
     *refs,
-    decode: bool,
+    mode: str,
     rows: int,
     budget: int,
     weight_scale: float,
+    verify_q: int,
 ):
     """Score and select a block of `rows` tokens.
 
-    Decode (`decode=True`, one grid step): every decode request's token, one
-    score row each; it makes the `[T, 1, W]` words, writing only those rows.
-    Prefill (one grid step per request): the request's tokens in blocks of
-    `rows`, sharing the request's keys, into the decode call's words (taken
-    aliased, as the first of `refs`).
+    Decode (`mode="decode"`, one grid step): every decode request's token,
+    one score row each; it makes the `[T, 1, W]` words, writing only those
+    rows. Verify (`"verify"`, one grid step per `rows // 8` requests): each
+    request's window of `verify_q` tokens in its own 8 rows of a shared
+    block, so one selection serves several requests. Prefill (one grid step
+    per request): the request's tokens in blocks of `rows`, sharing the
+    request's keys. Verify and prefill write into the previous call's words
+    (taken aliased, as the first of `refs`).
     """
+    decode = mode == "decode"
     if not decode:
         refs = refs[1:]
     (
@@ -705,15 +710,26 @@ def _select_kernel(
     first_req, end_req = segment_ref[0], segment_ref[1]
     sub = DECODE_ROWS * heads  # query rows per RoPE/quantization pass
 
-    def prep(t0, n, positions):
+    def prep(t0, n, positions, num_parts=None, part_token=None, load=None):
         """Quantize the queries of tokens `t0 .. t0 + n` into `q8_buf` and
         their head weights into `w_buf`; `positions(b)` gives the `[8, 1]`
-        positions of tokens `8b .. 8b + 7` of the block."""
-        cp = pltpu.make_async_copy(
-            q_hbm.at[pl.ds(t0, n)], q_buf.at[pl.ds(0, n)], sems.at[0]
-        )
-        cp.start()
-        cp.wait()
+        positions of tokens `8b .. 8b + 7` of the block. A verify block
+        gives instead its `num_parts` 8-row parts, the first token of each
+        (`part_token(b)`) and the `load()` of its queries into `q_buf`."""
+        if load is None:
+            cp = pltpu.make_async_copy(
+                q_hbm.at[pl.ds(t0, n)], q_buf.at[pl.ds(0, n)], sems.at[0]
+            )
+            cp.start()
+            cp.wait()
+        else:
+            load()
+        if part_token is None:
+            num_parts = div(n + DECODE_ROWS - 1, DECODE_ROWS)
+
+            def part_token(b):
+                return t0 + b * DECODE_ROWS
+
         row = lax.broadcasted_iota(jnp.int32, (sub, 1), 0)
         spread = (
             div(lax.broadcasted_iota(jnp.int32, (sub, DECODE_ROWS), 0), heads)
@@ -732,7 +748,7 @@ def _select_kernel(
                 keepdims=True,
             )
             q8, q_scale = _rope_hadamard_quant(q, pos, inv_ref[...], signs_ref[...])
-            hw = weights_ref[pl.ds(t0 + first, DECODE_ROWS), :]
+            hw = weights_ref[pl.ds(part_token(b), DECODE_ROWS), :]
             hw = jnp.dot(
                 spread, hw, precision=_HIGHEST, preferred_element_type=jnp.float32
             )
@@ -744,7 +760,7 @@ def _select_kernel(
             w_buf[pl.ds(at, sub), :] = hw * np.float32(weight_scale) * q_scale
             return carry
 
-        lax.fori_loop(0, div(n + DECODE_ROWS - 1, DECODE_ROWS), part, None)
+        lax.fori_loop(0, num_parts, part, None)
 
     def stream(req_of, num_items, score):
         """Run `score(k, slot)` over `num_items` pages, `num_bufs` in flight;
@@ -775,7 +791,7 @@ def _select_kernel(
 
         lax.fori_loop(0, num_items, body, None)
 
-    def finish(t0, n, upper, upper_max):
+    def finish(t0, n, upper, upper_max, write=None):
         words = _select_words(
             scores,
             upper,
@@ -785,6 +801,9 @@ def _select_kernel(
             upper_max > budget,
         )
         out_buf[...] = words.reshape(words.shape[0], 1, out_buf.shape[2])
+        if write is not None:
+            write()
+            return
         cp = pltpu.make_async_copy(
             out_buf.at[pl.ds(0, n)], words_hbm.at[pl.ds(t0, n)], sems.at[1]
         )
@@ -865,6 +884,119 @@ def _select_kernel(
 
             finish(t0, n, upper, upper_max)
 
+    elif mode == "verify":
+        per_block = rows // DECODE_ROWS
+        r0 = first_req + pl.program_id(0) * per_block
+        n_req = jnp.minimum(per_block, end_req - r0)
+
+        @pl.when(n_req > 0)
+        def _():
+            token_row = lax.broadcasted_iota(jnp.int32, (DECODE_ROWS, 1), 0)
+            out_row = lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
+
+            def first_token(i):
+                return cu_ref[r0 + i]
+
+            def first_pos(i):
+                return seq_lens_ref[r0 + i] - verify_q
+
+            def own_rows(i):
+                """Request `i`'s window rows of the block."""
+                return pl.ds(pl.multiple_of(i * DECODE_ROWS, DECODE_ROWS), verify_q)
+
+            def q_copy(i):
+                return pltpu.make_async_copy(
+                    q_hbm.at[pl.ds(first_token(i), verify_q)],
+                    q_buf.at[own_rows(i)],
+                    sems.at[0],
+                )
+
+            def load():
+                def start(i, carry):
+                    q_copy(i).start()
+                    return carry
+
+                def wait(i, carry):
+                    q_copy(i).wait()
+                    return carry
+
+                lax.fori_loop(0, n_req, start, None)
+                lax.fori_loop(0, n_req, wait, None)
+
+            # Items: every page of each request's last token; the rows' uppers.
+            def enumerate_pages(i, carry):
+                count, upper, upper_max = carry
+                last = div(seq_lens_ref[r0 + i] - 1, GROUP)
+                num_pages = div(last + groups_per_page - 1, groups_per_page)
+
+                def add(j, count):
+                    items[0, count] = i
+                    items[1, count] = j
+                    return count + 1
+
+                count = lax.fori_loop(0, num_pages, add, count)
+                j = out_row - i * DECODE_ROWS
+                live = (j >= 0) & (j < verify_q)
+                upper = jnp.where(live, div(first_pos(i) + j, GROUP), upper)
+                return count, upper, jnp.maximum(upper_max, last)
+
+            count, upper, upper_max = lax.fori_loop(
+                0,
+                n_req,
+                enumerate_pages,
+                (jnp.int32(0), jnp.zeros((rows, 1), jnp.int32), jnp.int32(0)),
+            )
+            sub = DECODE_ROWS * heads
+
+            def score(k, slot):
+                i = items[0, k]
+                at = pl.multiple_of(i * sub, sub)
+                s = lax.dot_general(
+                    q8_buf[pl.ds(at, sub), :],
+                    keys_t(slot),
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                s = jnp.maximum(s, 0.0) * w_buf[pl.ds(at, sub), :]
+                s = jnp.sum(s.reshape(DECODE_ROWS, heads, groups_per_page), axis=1)
+                col = pl.multiple_of(items[1, k] * groups_per_page, groups_per_page)
+                row = pl.multiple_of(i * DECODE_ROWS, DECODE_ROWS)
+                scores[pl.ds(row, DECODE_ROWS), pl.ds(col, groups_per_page)] = s
+
+            # Within the budget every visible group is kept: no scores.
+            @pl.when(upper_max > budget)
+            def _():
+                prep(
+                    None,
+                    None,
+                    lambda b: first_pos(b) + token_row,
+                    num_parts=n_req,
+                    part_token=first_token,
+                    load=load,
+                )
+                stream(lambda k: r0 + items[0, k], count, score)
+
+            def out_copy(i):
+                return pltpu.make_async_copy(
+                    out_buf.at[own_rows(i)],
+                    words_hbm.at[pl.ds(first_token(i), verify_q)],
+                    sems.at[1],
+                )
+
+            def write():
+                def start(i, carry):
+                    out_copy(i).start()
+                    return carry
+
+                def wait(i, carry):
+                    out_copy(i).wait()
+                    return carry
+
+                lax.fori_loop(0, n_req, start, None)
+                lax.fori_loop(0, n_req, wait, None)
+
+            finish(None, None, upper, upper_max, write=write)
+
     else:
         req = first_req + pl.program_id(0)
 
@@ -925,6 +1057,8 @@ def select_groups(
     theta: float,
     group_topk: int,
     prefill_rows: int | None = None,
+    verify_q_len: int | None = None,
+    verify_rows: int = 64,
     num_bufs: int = 4,
     interpret: bool = False,
 ) -> jax.Array:
@@ -943,6 +1077,12 @@ def select_groups(
             `group_topk - 1` groups are kept plus the own group.
         prefill_rows: Tokens per prefill block, a multiple of 8. By default
             128, or 64 for very long contexts.
+        verify_q_len: With speculative decoding, the tokens of a full verify
+            window: the requests from `distribution[0]` to `distribution[1]`
+            are such windows, and `verify_rows // 8` of them share a block
+            (8 rows each) instead of taking one each. Without it they go
+            with the prefills.
+        verify_rows: Rows of a verify block, a multiple of 8.
     """
     tokens, heads, _ = query.shape
     num_slots = seq_lens.shape[0]
@@ -969,8 +1109,10 @@ def select_groups(
         prefill_rows = 128 if fits else 64
     # Rows past the last token are read by the last block of a request.
     decode_rows = -(-min(num_slots, tokens) // DECODE_ROWS) * DECODE_ROWS
-    if prefill_rows % DECODE_ROWS:
-        raise ValueError(f"prefill_rows must be a multiple of {DECODE_ROWS}")
+    if prefill_rows % DECODE_ROWS or verify_rows % DECODE_ROWS:
+        raise ValueError(f"block rows must be multiples of {DECODE_ROWS}")
+    if verify_q_len is not None and not 1 <= verify_q_len <= DECODE_ROWS:
+        raise ValueError(f"verify windows of {verify_q_len} tokens exceed 8 rows")
     pad = max(prefill_rows, decode_rows)
     # The decode call makes the words in HBM, where the MLA kernel reads them.
     words = None
@@ -1000,30 +1142,47 @@ def select_groups(
         )
 
     decodes = min(num_slots, tokens)
-    for decode, rows, segment, grid, max_items in (
+    prefill_start = decode_end if verify_q_len is None else distribution[1]
+    calls = [
         (
-            True,
+            "decode",
             decode_rows,
             jnp.stack([jnp.int32(0), decode_end]),
             1,
             num_slots * pages_per_seq,
-        ),
+        )
+    ]
+    if verify_q_len is not None:
+        per_block = verify_rows // DECODE_ROWS
+        calls.append(
+            (
+                "verify",
+                verify_rows,
+                jnp.stack([decode_end, distribution[1]]),
+                pl.cdiv(num_slots, per_block),
+                per_block * pages_per_seq,
+            )
+        )
+    calls.append(
         (
-            False,
+            "prefill",
             prefill_rows,
-            jnp.stack([decode_end, distribution[2]]),
+            jnp.stack([prefill_start, distribution[2]]),
             num_slots,
             pages_per_seq,
-        ),
-    ):
+        )
+    )
+    for mode, rows, segment, grid, max_items in calls:
+        decode = mode == "decode"
         aliased = () if words is None else (words,)
         words = pl.pallas_call(
             functools.partial(
                 _select_kernel,
-                decode=decode,
+                mode=mode,
                 rows=rows,
                 budget=budget,
                 weight_scale=heads**-0.5 * DIM**-0.5,
+                verify_q=verify_q_len or 0,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
@@ -1049,10 +1208,13 @@ def select_groups(
                 vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
             ),
             interpret=pltpu.InterpretParams() if interpret else False,
+            # A verify block reads each of its requests' pages once.
             cost_estimate=cost(decodes, decodes)
             if decode
+            else cost(tokens - decodes, decodes)
+            if mode == "verify"
             else cost(tokens - decodes, pl.cdiv(tokens - decodes, rows)),
-            name=f"hy4_flash_indexpool_select_{'decode' if decode else 'prefill'}",
+            name=f"hy4_flash_indexpool_select_{mode}",
         )(
             seq_lens,
             block_tables,

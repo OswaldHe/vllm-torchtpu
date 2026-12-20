@@ -526,10 +526,12 @@ class HyFlashIndexer(nn.Module):
         )
 
     def _op(self):
+        # The full verify windows share selection blocks (`select_groups`).
+        verify_q_len = static_verify_q_len(get_current_vllm_config())
         key = (
             (
                 f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
-                f"_g{self.group_topk}"
+                f"_g{self.group_topk}_v{verify_q_len}"
             )
             .replace(".", "p")
             .replace("+", "")
@@ -577,6 +579,7 @@ class HyFlashIndexer(nn.Module):
                 *meta,
                 theta=theta,
                 group_topk=group_topk,
+                verify_q_len=verify_q_len,
             )
             return words, tail_cache, pool_cache
 

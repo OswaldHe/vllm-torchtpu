@@ -150,10 +150,18 @@ def test_indexpool_restarts_inside_shortened_windows(group_topk):
     _check_steps(SPEC_PLANS, group_topk)
 
 
-def _check_steps(plans, group_topk):
+@pytest.mark.parametrize("verify_rows", [8, 16])
+def test_indexpool_packs_full_verify_windows(verify_rows):
+    # Windows of exactly 6 tokens go to the verify blocks, 1 or 2 per block.
+    _check_steps(SPEC_PLANS, 6, verify_q_len=6, verify_rows=verify_rows)
+
+
+def _check_steps(plans, group_topk, verify_q_len=None, verify_rows=64):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
-    step sees: the final keys before the next start, others after it."""
+    step sees: the final keys before the next start, others after it. With
+    `verify_q_len`, the requests with windows of that length come right
+    after the decodes, as the verify segment."""
     # Compiled on a TPU, emulated elsewhere.
     interpret = jax.default_backend() != "tpu"
     rng = np.random.default_rng(0)
@@ -181,9 +189,16 @@ def _check_steps(plans, group_topk):
             k[end:b] = _bf16(rng.normal(size=(b - end, 128)))
             seen.append(k)
         ref_keys = [_ref_keys(k, w, ape, norm) for k in seen]
-        # Decodes first, as the runner orders them.
-        order = sorted(range(len(plans)), key=lambda i: chunks[i][1] - chunks[i][0] > 1)
-        num_decodes = sum(chunks[i][1] - chunks[i][0] == 1 for i in order)
+
+        # Decodes first, then the full verify windows, as the runner orders
+        # them.
+        def segment(i, chunks=chunks):
+            n = chunks[i][1] - chunks[i][0]
+            return 0 if n == 1 else 1 if n == verify_q_len else 2
+
+        order = sorted(range(len(plans)), key=segment)
+        num_decodes = sum(segment(i) == 0 for i in order)
+        verify_end = num_decodes + sum(segment(i) == 1 for i in order)
         seq_lens = np.zeros(SLOTS, np.int32)
         starts = np.zeros(SLOTS + 1, np.int32)
         block_tables = np.zeros((SLOTS, PAGES_PER_SEQ), np.int32)
@@ -205,7 +220,10 @@ def _check_steps(plans, group_topk):
             jnp.asarray(seq_lens),
             jnp.asarray(block_tables.reshape(-1)),
             jnp.asarray(starts),
-            jnp.asarray([num_decodes, len(order), len(order)], jnp.int32),
+            jnp.asarray(
+                [num_decodes, verify_end if verify_q_len else len(order), len(order)],
+                jnp.int32,
+            ),
         )
         tail, pool = indexpool.update_pool(
             tail,
@@ -225,6 +243,8 @@ def _check_steps(plans, group_topk):
             theta=THETA,
             group_topk=group_topk,
             prefill_rows=16,
+            verify_q_len=verify_q_len,
+            verify_rows=verify_rows,
             interpret=interpret,
         )
         words = np.asarray(words)
