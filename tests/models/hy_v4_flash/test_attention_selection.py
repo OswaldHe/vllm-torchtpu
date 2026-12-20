@@ -52,7 +52,9 @@ def test_select_keeps_each_tokens_words_in_the_snapshot(monkeypatch):
 def test_keep_selections_adds_a_buffer_outside_the_state_dict():
     from vllm_torchtpu.models.hy_v4_flash.attention import HyFlashAttention
 
-    layer = nn.Module()
+    # A layer as `HyFlashAttention` defines it, without its submodules.
+    layer = HyFlashAttention.__new__(HyFlashAttention)
+    nn.Module.__init__(layer)
     layer.compressed_indexer = object()
     layer.register_buffer("inv_freq", torch.zeros(32), persistent=False)
 

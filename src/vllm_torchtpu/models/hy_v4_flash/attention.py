@@ -670,7 +670,7 @@ class HyFlashAttention(nn.Module):
 
     # `[rows, 1, W]` int32 buffer that keeps the selection of every token of
     # the last forward (`keep_selections`), or None.
-    selection_snapshot: torch.Tensor | None = None
+    selection_snapshot: torch.Tensor | None
 
     def __init__(
         self,
@@ -771,6 +771,7 @@ class HyFlashAttention(nn.Module):
                 vllm_config, config, layer_idx, f"{prefix}.compressed_indexer"
             )
         )
+        self.register_buffer("selection_snapshot", None, persistent=False)
         self.mla_attn = HyFlashMLA(
             num_heads=self.num_local_heads,
             scale=self.qk_head_dim**-0.5,
