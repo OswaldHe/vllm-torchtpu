@@ -38,7 +38,7 @@ from jax.experimental import shard_map
 from jax.sharding import PartitionSpec as P
 from torch import nn
 from torch.tpu import pallas
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -61,6 +61,9 @@ from vllm_torchtpu.kernels.mla import gated_output as mla_gated_output
 from vllm_torchtpu.kernels.mla import prologue as mla_prologue
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
+    static_verify_q_len,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUMLAAttention,
 )
@@ -231,7 +234,11 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     if layer.kv_cache_quantized_dtype is not None:
         _, scale, _ = impl._get_kv_scales(layer)
         k_scale = float(scale) if scale is not None else 1.0
-    key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}_w{window}"
+    # The runner leads the requests after the decodes with the full verify
+    # windows, `1 + K` queries each, and ends them at `distribution[1]`.
+    verify_q_len = static_verify_q_len(get_current_vllm_config())
+    verify_bq = None if verify_q_len is None else -(-verify_q_len // 8) * 8
+    key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}_w{window}_v{verify_bq}"
     if key in _OPS:
         return _OPS[key]
     mesh = get_vllm_model_wrapper_context().mesh
@@ -257,6 +264,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             window=window,
             sm_scale=sm_scale,
             k_scale=k_scale,
+            verify_bq=verify_bq,
         )
         return nope, rope, out
 

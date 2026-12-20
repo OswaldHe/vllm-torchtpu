@@ -104,9 +104,10 @@ def _config(model_type, num_speculative_tokens, target_model_type=None):
     return SimpleNamespace(speculative_config=spec, model_config=hf(model_type))
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "hy_v4_flash"])
 @pytest.mark.parametrize("k, expected", [(5, 6), (6, 7)])
-def test_deepseek_v4_gets_a_full_window_length(k, expected):
-    assert static_verify_q_len(_config("deepseek_v4", k)) == expected
+def test_static_verify_models_get_a_full_window_length(model_type, k, expected):
+    assert static_verify_q_len(_config(model_type, k)) == expected
 
 
 def test_no_speculative_config_means_no_static_length():

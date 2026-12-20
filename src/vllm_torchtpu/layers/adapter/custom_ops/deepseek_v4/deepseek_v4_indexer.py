@@ -57,7 +57,9 @@ _indexer_op_cache = {}
 
 # Models whose attention and indexer ops score the request distribution's
 # middle segment as speculative verify windows in a static query-length pass.
-STATIC_VERIFY_MODEL_TYPES = frozenset({"deepseek_v4"})
+# Hy4-Flash's MLA op runs that segment in its verify call
+# (`kernels/hy_v4_flash/mla.py`); its other ops read no middle segment.
+STATIC_VERIFY_MODEL_TYPES = frozenset({"deepseek_v4", "hy_v4_flash"})
 
 
 def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
