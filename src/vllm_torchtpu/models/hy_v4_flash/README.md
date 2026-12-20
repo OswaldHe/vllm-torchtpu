@@ -26,8 +26,9 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   Each head's sink logit joins the softmax denominator.
 - `engram.py`: hashed n-gram embeddings. The four ~32 GB tables stay in host
   memory, split across TP ranks by hash head, each rank's share on its chip's
-  NUMA node; `hooks.py` hashes each step's tokens on the host and the device
-  reads the rows (`kernels/hy_v4_flash/engram_gather.py`).
+  NUMA node; `hooks.py` stages where each token's n-gram ids come from, a
+  kernel hashes them on the device (`kernels/hy_v4_flash/engram_hash.py`)
+  and another reads the rows (`kernels/hy_v4_flash/engram_gather.py`).
 - `model.py`: iHC residual streams (4), dense layer 0, latent MoE layers
   (512 experts, top-16, clamped SwiGLU, shared expert), weight loading. Each
   layer hands its MLP output and post gates to the next layer's iHC mix.
@@ -56,6 +57,11 @@ The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 - `engram.py`: Engram's device side: the per-head norm and projection of the
   gathered table rows, and, after their all-reduce, the gated update of the
   streams (with the previous block's output added first).
+- `engram_hash.py`: the Engram hash of every layer's heads in one call: each
+  token's terms row copied by DMA from one packed table, XORed with the
+  rows before it (rolled lanes) and taken modulo each head's prime exactly
+  in int32. `engram_carry` puts the ids before each chunk on the device
+  after a verify window under async scheduling.
 - `engram_gather.py`: the Engram table rows, copied from pinned host memory
   as 4 KiB tiles by DMA. In steps of 256 tokens or more the SparseCores'
   scalar subcores issue the copies while the TensorCore computes the two

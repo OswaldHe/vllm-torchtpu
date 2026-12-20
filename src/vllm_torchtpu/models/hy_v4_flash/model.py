@@ -72,6 +72,7 @@ from vllm_torchtpu.kernels import moe_dense_expert_w8 as dense_moe_kernel
 from vllm_torchtpu.kernels import sigmoid_topk_router as router_kernel
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
 from vllm_torchtpu.kernels import vocab_embedding as vocab_embedding_kernel
+from vllm_torchtpu.kernels.hy_v4_flash import engram_hash as engram_hash_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
 from vllm_torchtpu.kernels.hy_v4_flash.engram_gather import num_tiles
 from vllm_torchtpu.kernels.megablox.gmm_v2 import clamped_silu_activation
@@ -312,71 +313,54 @@ class HCPre(nn.Module):
 # A block's output before its RMSNorm, its post gates and that RMSNorm, not
 # yet added to the residual streams.
 Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
-# `HYV4FlashModel._engram_inputs`: newest-token terms, older terms, live.
-EngramInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 # Each Engram layer's table rows read so far (`FlashEngram.gather`), live.
 EngramRows = tuple[list[torch.Tensor], torch.Tensor]
 # How many layers before its Engram layer each table-row read starts.
 ENGRAM_GATHER_AHEAD = 2
 
 
-def pack_token_terms(terms: np.ndarray) -> torch.Tensor:
-    """`EngramHasher.token_terms` (`[L, V]` int64) as the int32 rows `[V, 2L]`
-    that `gather_token_terms` reads: each layer's term as its low word, then
-    its high word."""
-    return torch.from_numpy(np.ascontiguousarray(terms.T).view("<i4").copy())
+def _engram_hash_op(
+    layout: engram_hash_kernel.EngramStaging,
+    columns: tuple[int, ...],
+    layers: int,
+    pad_row: int,
+):
+    """The Engram hash op (`engram_hash.engram_hash`): every local head's
+    rows and the live tokens of a chunk, `[C', T']`."""
 
+    def run(
+        staged: jax.Array, ids: jax.Array, table: jax.Array, heads: jax.Array
+    ) -> jax.Array:
+        return engram_hash_kernel.engram_hash(
+            staged,
+            ids,
+            table,
+            heads,
+            layout=layout,
+            columns=columns,
+            layers=layers,
+            pad_row=pad_row,
+        )
 
-def gather_token_terms(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-    """The `[L, T]` int64 terms of `ids` from a `pack_token_terms` table.
-
-    The TPU splits int64 into 32-bit halves: an int64 table would be split
-    whole (and relaid out) every step, 160 us for the 4 x 120832 terms, to
-    gather a few columns. Gathering int32 rows and joining the words of those
-    costs next to nothing.
-    """
-    rows = table[ids].to(torch.int64)
-    low = rows[:, 0::2] & 0xFFFFFFFF
-    # The sign-extended high word shifted past bit 31: its two's complement.
-    return ((rows[:, 1::2] << 32) | low).T
-
-
-def engram_older_ids(
-    input_ids: torch.Tensor, sources: torch.Tensor, lookback: torch.Tensor
-) -> torch.Tensor:
-    """`[T, orders]` ids at each token's positions `p-1, p-2, ...`, `-1`
-    where there is none.
-
-    `sources[t, k]` (`hooks.engram_sources`) indexes `input_ids` (`[T]`)
-    and then the flattened `[R, orders]` `lookback`, each request's ids
-    before its chunk; `-1` is no position.
-    """
-    pool = torch.cat((input_ids.to(torch.int32), lookback.flatten()))
-    return torch.where(sources >= 0, pool[sources.clamp(min=0)], -1)
-
-
-def older_partials(
-    tables: torch.Tensor, older: torch.Tensor, pad_token_id: int, vocab: int
-) -> torch.Tensor:
-    """`[T, L * orders]` int64: for each layer `l` and order `o`, the XOR of
-    the terms at `p-1 .. p-1-o` (`EngramHasher.older_terms`, packed per
-    position in `tables` `[orders, V, 2L]`), column `l * orders + o`.
-
-    A missing id (`older < 0` or past the vocabulary) blocks itself and
-    every older position, which then take `pad_token_id`'s terms.
-    """
-    blocked = torch.zeros_like(older[:, 0], dtype=torch.bool)
-    rolling = None
-    columns = []
-    for k in range(older.shape[1]):
-        ids = older[:, k]
-        blocked = blocked | (ids < 0) | (ids >= vocab)
-        ids = torch.where(blocked, pad_token_id, ids)
-        term = gather_token_terms(tables[k], ids)
-        rolling = term if rolling is None else rolling ^ term
-        columns.append(rolling)
-    # `[L, T, orders]` -> `[T, L * orders]`.
-    return torch.stack(columns, dim=-1).transpose(0, 1).flatten(1)
+    key = "_".join(
+        [
+            "pallas::hy4_flash_engram_hash",
+            f"t{layout.max_tokens}",
+            f"r{layout.max_reqs}",
+            f"o{layout.orders}",
+            f"l{layers}",
+            f"p{pad_row}",
+            "c" + "".join(map(str, columns)),
+        ]
+    )
+    op = pallas.jax_op(key, run)
+    block = engram_hash_kernel.BLOCK
+    op.register_fake(
+        lambda staged, ids, table, heads: heads.new_empty(
+            (heads.shape[0], -(-ids.shape[0] // block) * block)
+        )
+    )
+    return op
 
 
 class HCLayer(nn.Module):
@@ -1018,32 +1002,56 @@ class HYV4FlashModel(nn.Module):
                 start = max(idx - ENGRAM_GATHER_AHEAD, 0)
                 self._engram_gathers.setdefault(start, []).append(layer)
         # Engram hash inputs, filled by the runner hook (`hooks.py`) before
-        # each forward in one host-to-device copy (`engram_sources`): a row
-        # per token, then (from `max_tokens`) a row per request.
-        engram_layers = len(self.hasher.layer_ids)
-        orders = self.hasher.max_ngram - 1
-        self.engram_max_tokens = max_tokens
+        # each forward in one host-to-device copy (`EngramStaging`).
+        block = engram_hash_kernel.BLOCK
+        self.engram_staging = engram_hash_kernel.EngramStaging(
+            max_tokens=-(-max_tokens // block) * block,
+            max_reqs=vllm_config.scheduler_config.max_num_seqs,
+            orders=self.hasher.max_ngram - 1,
+        )
         self.register_buffer(
             "engram_inputs",
+            torch.zeros(self.engram_staging.size, dtype=torch.int32),
+            persistent=False,
+        )
+        # The local heads of every Engram layer, in order: the hash kernel's
+        # columns.
+        engrams = sorted(
+            (
+                (layer.engram_index, layer.engram_layer)
+                for layer in layers
+                if layer.engram_layer is not None
+            ),
+            key=lambda pair: cast(int, pair[0]),
+        )
+        columns, primes, head_orders = [], [], []
+        self._engram_heads: list[int] = []
+        for which, engram in engrams:
+            table = cast(FlashEngram, engram).table
+            self._engram_heads.append(table.num_local_heads)
+            columns += [cast(int, which)] * table.num_local_heads
+            primes += table.primes
+            head_orders += table.orders
+        self._engram_head_params = engram_hash_kernel.head_params(primes, head_orders)
+        # `pack_term_table` of the hasher's terms and the heads' parameters,
+        # set once the token map loads.
+        self.register_buffer(
+            "engram_term_table",
             torch.zeros(
-                (max_tokens + vllm_config.scheduler_config.max_num_seqs, orders + 1),
-                dtype=torch.int32,
+                (config.vocab_size + 1, engram_hash_kernel.LANES), dtype=torch.int32
             ),
             persistent=False,
         )
-        # `pack_token_terms(EngramHasher.token_terms())` and one table per
-        # `older_terms` position, set once the token map loads.
         self.register_buffer(
-            "engram_token_terms",
-            torch.zeros((config.vocab_size, 2 * engram_layers), dtype=torch.int32),
+            "engram_heads",
+            torch.zeros(self._engram_head_params.shape, dtype=torch.int32),
             persistent=False,
         )
-        self.register_buffer(
-            "engram_older_terms",
-            torch.zeros(
-                (orders, config.vocab_size, 2 * engram_layers), dtype=torch.int32
-            ),
-            persistent=False,
+        self._engram_hash = _engram_hash_op(
+            self.engram_staging,
+            tuple(columns),
+            len(self.hasher.layer_ids),
+            self.hasher.pad_token_id,
         )
         self.hc_head = HCHead(config)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -1070,8 +1078,7 @@ class HYV4FlashModel(nn.Module):
         # The iHC streams start as `hc_mult` copies of the embeddings; the
         # first layer's iHC kernels read the one stream for all of them.
         hidden = inputs_embeds
-        terms, partials, live = self._engram_inputs(input_ids, positions.shape[0])
-        orders = partials.shape[1] // terms.shape[0]
+        engram_rows, live = self._engram_inputs(input_ids, positions.shape[0])
         rows: list[torch.Tensor] = []
         pending = None
         for index, layer in enumerate(self.layers):
@@ -1080,16 +1087,8 @@ class HYV4FlashModel(nn.Module):
             for target in self._engram_gathers.get(index, ()):
                 which = cast(int, target.engram_index)
                 assert which == len(rows), (which, len(rows))
-                first = which * orders
                 engram = cast(FlashEngram, target.engram_layer)
-                rows.append(
-                    engram.gather(
-                        terms[which],
-                        partials[:, first : first + orders],
-                        live,
-                        after=hidden,
-                    )
-                )
+                rows.append(engram.gather(engram_rows[which], live, after=hidden))
             hidden, pending = layer(positions, hidden, (rows, live), pending)
         assert pending is not None
         out, post, out_norm = pending
@@ -1111,33 +1110,27 @@ class HYV4FlashModel(nn.Module):
 
     def _engram_inputs(
         self, input_ids: torch.Tensor | None, num_tokens: int
-    ) -> EngramInputs:
-        """Every Engram layer's newest-token terms `[L, T]`, the XOR of its
-        older positions' terms `[T, L * orders]` and the live tokens `[T]`.
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Each Engram layer's `[T, local_heads]` table rows of the chunk's
+        tokens and the live tokens `[T]`, from one hash kernel.
 
         Every id is read on the device: under async scheduling the previous
         step's tokens are still in flight when the host stages the inputs.
         """
         if input_ids is None:
             raise NotImplementedError("Hy4-Flash Engram needs the input ids")
-        inputs = self.engram_inputs
-        orders = inputs.shape[1] - 1
-        tokens = inputs[:num_tokens]
-        lookback = inputs[self.engram_max_tokens :, :orders]
-        older = engram_older_ids(input_ids, tokens[:, :orders], lookback)
-        vocab = self.config.vocab_size
-        own = input_ids.to(torch.int64)
-        live = (
-            (tokens[:, orders] != 0)
-            & (own >= 0)
-            & (own < vocab)
-            & (own != self.hasher.pad_token_id)
-        )
-        terms = gather_token_terms(self.engram_token_terms, own.clamp(0, vocab - 1))
-        partials = older_partials(
-            self.engram_older_terms, older, self.hasher.pad_token_id, vocab
-        )
-        return terms, partials, live
+        out = self._engram_hash(
+            self.engram_inputs,
+            input_ids.to(torch.int32),
+            self.engram_term_table,
+            self.engram_heads,
+        )[:, :num_tokens]
+        rows = []
+        start = 0
+        for count in self._engram_heads:
+            rows.append(out[start : start + count].T)
+            start += count
+        return rows, out[start] != 0
 
     def engram_layers(self) -> list[FlashEngram]:
         return [
@@ -1289,11 +1282,15 @@ class HYV4FlashForCausalLM(nn.Module):
                 if leaf == "lookup_table":
                     hasher = self.model.hasher
                     hasher.load_lookup(value.numpy())
-                    self.model.engram_token_terms.copy_(
-                        pack_token_terms(hasher.token_terms())
+                    terms = np.concatenate(
+                        [hasher.token_terms()[None], hasher.older_terms()]
                     )
-                    self.model.engram_older_terms.copy_(
-                        torch.stack([pack_token_terms(t) for t in hasher.older_terms()])
+                    table = engram_hash_kernel.pack_term_table(
+                        terms, hasher.pad_token_id
+                    )
+                    self.model.engram_term_table.copy_(torch.from_numpy(table))
+                    self.model.engram_heads.copy_(
+                        torch.from_numpy(self.model._engram_head_params)
                     )
                 elif layer.engram_layer.load_weight(leaf, value):
                     loaded.add(f"{head}.engram_layer.{leaf}")

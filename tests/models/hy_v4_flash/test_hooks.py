@@ -21,7 +21,15 @@ import pytest
 import torch
 
 from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging
 from vllm_torchtpu.models.hy_v4_flash.hooks import engram_sources, register_cache_key
+
+LAYOUT = EngramStaging(max_tokens=8, max_reqs=4, orders=2)
+
+
+def _tokens(staging, layout):
+    """`[max_tokens, orders + 1]`: each token's sources, then live."""
+    return staging[: layout.lookback].reshape(layout.orders + 1, -1).T
 
 
 def _runner(token_ids, start, query_start_loc, positions):
@@ -35,41 +43,48 @@ def _runner(token_ids, start, query_start_loc, positions):
     )
 
 
+def _older_ids(staging, layout, input_ids):
+    """The ids the hash kernel reads at each token's `p-1, p-2`."""
+    tokens = _tokens(staging, layout)
+    pool = np.concatenate([input_ids, staging[layout.lookback : layout.requests]])
+    sources = tokens[: len(input_ids), : layout.orders]
+    return np.where(sources >= 0, pool[np.maximum(sources, 0)], -1)
+
+
 def test_sources_give_each_token_its_older_ids():
     """Four requests; the chunk starts at row 1: a 3-token prefill
     continuation of row 1 (positions 4..6), a decode of row 2 (position 1),
-    then row 3 unscheduled and 2 padding tokens. The device ids are those
-    of `input_ids` and of each request's lookback."""
-    from vllm_torchtpu.models.hy_v4_flash.model import engram_older_ids
-
+    then row 3 unscheduled and 2 padding tokens. The ids are those of
+    `input_ids` and of each request's lookback."""
     token_ids = np.arange(4 * 10, dtype=np.int64).reshape(4, 10) + 100
     runner = _runner(token_ids, 1, [0, 3, 4, 4, 4], [4, 5, 6, 1, 0, 0, 0, 0])
-    max_tokens, num_tokens = 8, 6
-    staging = np.full((max_tokens + 4, 3), 99, dtype=np.int32)
+    num_tokens = 6
+    staging = np.full(LAYOUT.size, 99, dtype=np.int32)
 
-    engram_sources(runner, num_tokens, max_tokens, staging)
+    engram_sources(runner, num_tokens, LAYOUT, staging)
 
-    np.testing.assert_array_equal(staging[:num_tokens, 2], [1, 1, 1, 1, 0, 0])
-    input_ids = torch.tensor([114, 115, 116, 121, 0, 0])
-    older = engram_older_ids(
-        input_ids,
-        torch.from_numpy(staging[:num_tokens, :2]),
-        torch.from_numpy(staging[max_tokens:, :2]),
-    )
+    tokens = _tokens(staging, LAYOUT)
+    np.testing.assert_array_equal(tokens[:num_tokens, 2], [1, 1, 1, 1, 0, 0])
+    input_ids = np.array([114, 115, 116, 121, 0, 0])
     np.testing.assert_array_equal(
-        older.numpy(),
+        _older_ids(staging, LAYOUT, input_ids),
         [[113, 112], [114, 113], [115, 114], [120, -1], [-1, -1], [-1, -1]],
     )
+    requests = staging[LAYOUT.requests : LAYOUT.num_reqs].reshape(2, -1)
+    np.testing.assert_array_equal(requests, [[0, 3, 4, 0], [3, 1, 0, 0]])
+    assert staging[LAYOUT.num_reqs] == 3
 
 
 def test_sources_without_chunk_are_dead():
     token_ids = np.zeros((1, 1), dtype=np.int64)
     runner = _runner(token_ids, None, [0], [])
     runner.input_batch.num_reqs = 0
-    staging = np.ones((4 + 2, 3), dtype=np.int32)
-    engram_sources(runner, 4, 4, staging)
-    assert not staging[:4, 2].any() and (staging[:4, :2] == -1).all()
-    assert (staging[4:, :2] == -1).all()
+    staging = np.ones(LAYOUT.size, dtype=np.int32)
+    engram_sources(runner, 4, LAYOUT, staging)
+    tokens = _tokens(staging, LAYOUT)
+    assert not tokens[:4, 2].any() and (tokens[:4, :2] == -1).all()
+    assert (staging[LAYOUT.lookback : LAYOUT.requests] == -1).all()
+    assert not staging[LAYOUT.requests : LAYOUT.carry].any()
 
 
 def test_cache_key_covers_the_parameter_banks(monkeypatch):
@@ -84,13 +99,53 @@ def test_cache_key_covers_the_parameter_banks(monkeypatch):
     }
 
 
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
-)
+def _windows_runner(batch, query_start_loc, positions, pre):
+    return SimpleNamespace(
+        input_batch=batch,
+        chunk_start_index=0,
+        query_start_loc_np=np.array(query_start_loc, dtype=np.int32),
+        positions_np=np.array(positions + [0] * (12 - len(positions))),
+        _pre_async_results=pre,
+        _async_spec_source_rows=lambda: 4,
+    )
+
+
+def test_windows_stage_which_requests_continue_a_window():
+    """a verified a 3-token window and b a 2-token prompt chunk: both carry
+    into their next chunks; c's 4-token chunk does not. A step without the
+    last step's rejected counts carries nothing."""
+    from vllm_torchtpu.models.hy_v4_flash import hooks
+
+    layout = EngramStaging(max_tokens=12, max_reqs=4, orders=2)
+    windows = hooks.VerifyWindows.__new__(hooks.VerifyWindows)
+    windows.width, windows._rows = 3, {}
+    batch = SimpleNamespace(num_reqs=3, req_ids=["a", "b", "c"])
+    staging = np.zeros(layout.size, dtype=np.int32)
+    fields = staging[layout.carry :].reshape(-1, layout.max_reqs)
+    pre = SimpleNamespace(
+        spec_decode_num_rejected_tokens=object(),
+        req_id_to_index_copy={"a": 1, "b": 2, "c": 3},
+    )
+
+    windows.stage(_windows_runner(batch, [0, 3, 5, 9], [], None), layout, staging)
+    assert not fields.any()
+
+    # b and a swap rows.
+    batch.req_ids = ["b", "a", "c"]
+    windows.stage(_windows_runner(batch, [0, 3, 6, 9], [], pre), layout, staging)
+    np.testing.assert_array_equal(fields[0], [1, 1, 0, 0])
+    np.testing.assert_array_equal(fields[1, :2], [1, 0])
+    np.testing.assert_array_equal(fields[2, :2], [2, 1])
+    np.testing.assert_array_equal(fields[3, :2], [1, 2])
+
+    pre.spec_decode_num_rejected_tokens = None
+    windows.stage(_windows_runner(batch, [0, 3, 6, 9], [], pre), layout, staging)
+    assert not fields.any()
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("accepted", [0, 1, 2])
-def test_verify_windows_carry_the_ids_before_the_next_chunk(
-    monkeypatch, accepted, device
-):
+def test_verify_windows_carry_the_ids_before_the_next_chunk(accepted):
     """Request a verifies [t5, d1, d2] at positions 5..7 after a lookback
     [t4, t3]; its next window starts `accepted + 1` later, after ids the
     host does not have yet. b's prompt ends with a 2-token chunk: the carry
@@ -98,51 +153,51 @@ def test_verify_windows_carry_the_ids_before_the_next_chunk(
     its next lookback is the host's."""
     from vllm_torchtpu.models.hy_v4_flash import hooks
 
-    if device == "cpu":
-        monkeypatch.setattr(hooks, "_carry", hooks._carry.__wrapped__)
-        monkeypatch.setattr(hooks, "_window_ids", hooks._window_ids.__wrapped__)
-    max_tokens, rows, orders = 12, 3, 2
+    layout = EngramStaging(max_tokens=12, max_reqs=4, orders=2)
     t = {i: 100 + i for i in range(10)}
     d1, d2 = 201, 202
-    windows = hooks.VerifyWindows(width=3, num_rows=rows)
+    windows = hooks.VerifyWindows(3, layout)
     batch = SimpleNamespace(num_reqs=3, req_ids=["a", "b", "c"])
 
-    def runner(query_start_loc, positions, pre):
-        return SimpleNamespace(
-            input_batch=batch,
-            chunk_start_index=0,
-            query_start_loc_np=np.array(query_start_loc, dtype=np.int32),
-            positions_np=np.array(positions + [0] * (12 - len(positions))),
-            _pre_async_results=pre,
-        )
-
-    def staged(lookbacks):
-        inputs = torch.zeros((max_tokens + rows, orders + 1), dtype=torch.int32)
-        inputs[max_tokens:, :orders] = torch.tensor(lookbacks, dtype=torch.int32)
-        return inputs.to(device)
+    def step(query_start_loc, positions, pre, lookbacks, input_ids):
+        runner = _windows_runner(batch, query_start_loc, positions, pre)
+        staging = np.zeros(layout.size, dtype=np.int32)
+        staging[layout.lookback : layout.requests] = np.array(
+            lookbacks + [[-1, -1]], dtype=np.int32
+        ).reshape(-1)
+        # As `engram_sources` stages them: each chunk's first token, and
+        # the requests.
+        staging[layout.requests : layout.requests + 3] = query_start_loc[:3]
+        staging[layout.num_reqs] = 3
+        windows.stage(runner, layout, staging)
+        inputs = torch.from_numpy(staging).to("tpu")
+        ids = torch.tensor(input_ids + [0] * (12 - len(input_ids))).to("tpu")
+        windows.step(runner, inputs, layout, ids)
+        return inputs.cpu().numpy()[layout.lookback : layout.requests].reshape(-1, 2)
 
     # Step 1: a's window at 5..7, b's chunk at 2..3, c's at 0..3.
-    windows.step(
-        runner([0, 3, 5, 9], [5, 6, 7, 2, 3, 0, 1, 2, 3], None),
-        staged([[t[4], t[3]], [t[1], t[0]], [-1, -1]]),
-        max_tokens,
-        torch.tensor([t[5], d1, d2, 50, 51, 60, 61, 62, 63, 0, 0, 0]).to(device),
+    step(
+        [0, 3, 5, 9],
+        [5, 6, 7, 2, 3, 0, 1, 2, 3],
+        None,
+        [[t[4], t[3]], [t[1], t[0]], [-1, -1]],
+        [t[5], d1, d2, 50, 51, 60, 61, 62, 63],
     )
     # Step 2: the host, a step behind, positions a's window as if it kept
     # every draft and stages what it has; b and c start their windows.
     pre = SimpleNamespace(
         spec_decode_num_rejected_tokens=torch.tensor(
             [7, 2 - accepted, 0, 7], dtype=torch.int32
-        ).to(device),
+        ).to("tpu"),
         req_id_to_index_copy={"a": 1, "b": 2, "c": 3},
     )
-    inputs = staged([[-5, -5], [-5, -5], [63, 62]])
-    windows.step(
-        runner([0, 3, 6, 9], [8, 9, 10, 4, 5, 6, 4, 5, 6], pre),
-        inputs,
-        max_tokens,
-        torch.zeros(12, dtype=torch.int32).to(device),
+    got = step(
+        [0, 3, 6, 9],
+        [8, 9, 10, 4, 5, 6, 4, 5, 6],
+        pre,
+        [[-5, -5], [-5, -5], [63, 62]],
+        [],
     )
 
     want = {0: [t[5], t[4]], 1: [d1, t[5]], 2: [d2, d1]}[accepted]
-    assert inputs[max_tokens:, :orders].cpu().tolist() == [want, [51, 50], [63, 62]]
+    assert got[:3].tolist() == [want, [51, 50], [63, 62]]

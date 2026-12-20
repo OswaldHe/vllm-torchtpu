@@ -106,68 +106,6 @@ def test_head_range_covers_heads(tp):
     assert all(a[1] == b[0] and a[0] < a[1] for a, b in zip(ranges, ranges[1:]))
 
 
-def _history(ids):
-    history = np.full((len(ids), 3), -1, dtype=np.int64)
-    for shift in range(3):
-        history[shift:, shift] = ids[: len(ids) - shift]
-    return history
-
-
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
-)
-def test_device_terms_complete_the_buckets(device):
-    """The forward's hash (`_engram_inputs`: the newest token's term XOR its
-    older positions' terms, from the packed device tables) modulo each
-    head's prime is `buckets`' row for every token that has buckets (on the
-    TPU, compiled: it emulates int64)."""
-    from vllm_torchtpu.models.hy_v4_flash.model import (
-        engram_older_ids,
-        gather_token_terms,
-        older_partials,
-        pack_token_terms,
-    )
-
-    rng = np.random.default_rng(2)
-    config = _config()
-    hasher = EngramHasher(config)
-    hasher.load_lookup(rng.integers(0, 120, size=VOCAB - 20))
-    ids = rng.integers(0, VOCAB + 10, size=40)
-    ids[[3, 17]] = PAD
-    want = hasher.buckets(_history(ids))
-    # One request, its whole sequence in the chunk: every older id is an
-    # earlier token, or none.
-    token = np.arange(len(ids))
-    sources = np.stack([np.where(token >= k, token - k, -1) for k in (1, 2)], 1)
-
-    def device_hash(input_ids, sources, lookback, tables, own, own_table):
-        older = engram_older_ids(input_ids, sources, lookback)
-        partials = older_partials(tables, older, PAD, VOCAB)
-        return gather_token_terms(own_table, own), partials
-
-    if device == "tpu":
-        device_hash = torch.compile(device_hash, backend="tpu", dynamic=False)
-    args = (
-        torch.from_numpy(ids).to(torch.int32),
-        torch.from_numpy(sources.astype(np.int32)),
-        torch.full((1, 2), -1, dtype=torch.int32),
-        torch.stack([pack_token_terms(t) for t in hasher.older_terms()]),
-        torch.from_numpy(np.clip(ids, 0, VOCAB - 1)),
-        pack_token_terms(hasher.token_terms()),
-    )
-    terms, partials = device_hash(*(a.to(device) for a in args))
-    terms = terms.cpu().numpy()
-    partials = partials.cpu().numpy().reshape(-1, 2, 2)
-    live = (ids < VOCAB) & (ids != PAD)
-    assert (want[:, ~live] == -1).all() and (want[:, live] >= 0).all()
-    for layer in range(2):
-        rolling = terms[layer][:, None] ^ partials[:, layer]
-        heads = config.engram_n_head_per_ngram
-        for head, prime in enumerate(hasher.sizes[layer]):
-            row = np.mod(rolling[:, head // heads], prime) + hasher.offsets[layer, head]
-            np.testing.assert_array_equal(row[live], want[layer, live, head])
-
-
 def test_table_loads_each_local_head_as_host_tiles(monkeypatch):
     from vllm_torchtpu.models.hy_v4_flash import engram
 
@@ -219,9 +157,9 @@ def test_sparse_core_gather_needs_the_overlap_flag(monkeypatch, args, expected):
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [24, 300])
 def test_gather_reads_the_hashed_rows_from_host_memory(monkeypatch, tokens):
-    """`FlashEngram.gather` in a compiled program: the moduli of the
-    completed hashes, read from the pinned host tables (300 tokens: by the
-    SparseCores, where the chip has them)."""
+    """`FlashEngram.gather` in a compiled program: the hashed rows, read
+    from the pinned host tables (300 tokens: by the SparseCores, where the
+    chip has them)."""
     from vllm_torchtpu.models.hy_v4_flash import engram
 
     monkeypatch.setattr(engram, "sparse_core_gather", lambda: True)
@@ -240,19 +178,17 @@ def test_gather_reads_the_hashed_rows_from_host_memory(monkeypatch, tokens):
     weight = torch.randn(sum(sizes), 96, generator=generator).bfloat16()
     assert layer.load_weight("multi_head_embedding.embedding.weight", weight)
     assert layer.loaded
-    terms = torch.randint(-(2**62), 2**62, (tokens,), generator=generator)
-    partials = torch.randint(-(2**62), 2**62, (tokens, 2), generator=generator)
+    # Local heads 2 and 3: rows of tables of 17 and 33.
+    rows = torch.stack(
+        [torch.randint(0, prime, (tokens,), generator=generator) for prime in (17, 33)],
+        dim=1,
+    ).to(torch.int32)
     live = torch.rand(tokens, generator=generator) < 0.8
     gather = torch.compile(layer.gather, backend="tpu", fullgraph=True, dynamic=False)
-    out = gather(terms.to("tpu"), partials.to("tpu"), live.to("tpu")).cpu()
+    out = gather(rows.to("tpu"), live.to("tpu")).cpu()
 
-    # Both local heads (2 and 3) hash 3-grams.
-    rolling = (terms[:, None] ^ partials)[:, 1].numpy()
     want = torch.cat(
-        [
-            weight[start + np.mod(rolling, prime)]
-            for start, prime in ((50, 17), (67, 33))
-        ],
+        [weight[start + rows[:, h].long()] for h, start in enumerate((50, 67))],
         dim=1,
     )
     want[~live] = 0
@@ -618,29 +554,3 @@ def test_gated_update_matches_reference():
     )
     # The kernels sum in another order: a value or a gate a bf16 step apart.
     torch.testing.assert_close(out.float(), expected.float(), rtol=2 / 128, atol=2e-2)
-
-
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
-)
-def test_token_terms_gather_as_int32_rows(device):
-    """`gather_token_terms` of a `pack_token_terms` table is the int64 terms
-    of the ids, signs and extreme values included (on the TPU, compiled: it
-    emulates int64)."""
-    from vllm_torchtpu.models.hy_v4_flash.model import (
-        gather_token_terms,
-        pack_token_terms,
-    )
-
-    rng = np.random.default_rng(3)
-    terms = rng.integers(-(2**63), 2**63 - 1, size=(4, 50), dtype=np.int64)
-    terms[0, :4] = [-1, 0, -(2**63), 2**63 - 1]
-    terms[1, :4] = [2**32 - 1, -(2**32), 2**31, -(2**31) - 1]
-    table = pack_token_terms(terms)
-    assert table.dtype == torch.int32 and tuple(table.shape) == (50, 8)
-    ids = torch.tensor([0, 1, 2, 3, 49, 7, 3])
-    gather = gather_token_terms
-    if device == "tpu":
-        gather = torch.compile(gather_token_terms, backend="tpu", dynamic=False)
-    got = gather(table.to(device), ids.to(device)).cpu()
-    np.testing.assert_array_equal(got.numpy(), terms[:, ids.numpy()])

@@ -30,11 +30,12 @@ Upstream vLLM's `hy_v4_flash/common/engram*.py` semantics:
 The tables do not fit in HBM, so each TP rank keeps its heads' rows (the
 upstream `head_range` split) in pinned host memory, where the TensorCore's
 DMAs read them (`kernels/hy_v4_flash/engram_gather.py`). The forward hashes
-on the device, so no step waits for the tokens earlier steps sampled: each
-token's id, and the ids at its older n-gram positions (earlier tokens of its
-chunk, or its request's lookback before the chunk, which the runner hook
-`hooks.py` stages), index device tables of each position's terms
-(`EngramHasher.token_terms`, `older_terms`).
+on the device, so no step waits for the tokens earlier steps sampled: one
+kernel (`kernels/hy_v4_flash/engram_hash.py`) reads each token's id and the
+ids at its older n-gram positions (earlier tokens of its chunk, or its
+request's lookback before the chunk, which the runner hook `hooks.py`
+stages), their terms (`EngramHasher.token_terms`, `older_terms`), and gives
+every layer's rows.
 """
 
 from __future__ import annotations
@@ -538,8 +539,7 @@ class FlashEngram(nn.Module):
 
     def gather(
         self,
-        terms: torch.Tensor,
-        partials: torch.Tensor,
+        rows: torch.Tensor,
         live: torch.Tensor,
         after: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -547,23 +547,12 @@ class FlashEngram(nn.Module):
         (zero for tokens that are not `live`).
 
         Args:
-            terms: `[T]` int64, the newest token's term of the layer's hashes
-                (`EngramHasher.token_terms`).
-            partials: `[T, orders]` int64, the other terms
-                (`EngramHasher.partials`).
+            rows: `[T, local_heads]` int32, each token's row in each local
+                head's table (`engram_hash.engram_hash`).
             live: `[T]` bool, the tokens that have buckets.
             after: A tensor the copies start after where the SparseCores
                 make them (`engram_gather.engram_gather`).
         """
-        rolling = torch.bitwise_xor(terms[:, None], partials)
-        table = self.table
-        rows = torch.stack(
-            [
-                torch.remainder(rolling[:, order], prime)
-                for order, prime in zip(table.orders, table.primes)
-            ],
-            dim=1,
-        ).to(torch.int32)
         tables = self.host_rows()
         # A program reads a tensor from pinned host memory only if the
         # compiler marks it so, which it does for the source of an
