@@ -771,8 +771,6 @@ def _select_kernel(
                     pos = jnp.where(token_row == r, seq_lens_ref[req] - 1, pos)
                 return pos
 
-            prep(t0, n, positions)
-
             # Items: every page each decode token scores; and its upper.
             out_row = lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
 
@@ -821,7 +819,12 @@ def _select_kernel(
                     scores[window],
                 )
 
-            stream(lambda k: first_req + items[0, k], count, score)
+            # Within the budget every visible group is kept: no scores.
+            @pl.when(upper_max > budget)
+            def _():
+                prep(t0, n, positions)
+                stream(lambda k: first_req + items[0, k], count, score)
+
             finish(t0, n, upper, upper_max)
 
     else:
@@ -838,15 +841,8 @@ def _select_kernel(
                 t0 = t_start + b * rows
                 n = jnp.minimum(rows, q_len - b * rows)
                 pos0 = p_first + b * rows
-                prep(t0, n, lambda i: pos0 + i * DECODE_ROWS + token_row)
                 upper_max = (pos0 + n - 1) // GROUP
                 num_pages = (upper_max + groups_per_page - 1) // groups_per_page
-
-                def add(j, carry):
-                    items[1, j] = j
-                    return carry
-
-                lax.fori_loop(0, num_pages, add, None)
 
                 def score(k, slot):
                     s = lax.dot_general(
@@ -860,7 +856,18 @@ def _select_kernel(
                     col = pl.multiple_of(k * groups_per_page, groups_per_page)
                     scores[:, pl.ds(col, groups_per_page)] = s
 
-                stream(lambda k: req, num_pages, score)
+                # Within the budget every visible group is kept: no scores.
+                @pl.when(upper_max > budget)
+                def _():
+                    prep(t0, n, lambda i: pos0 + i * DECODE_ROWS + token_row)
+
+                    def add(j, carry):
+                        items[1, j] = j
+                        return carry
+
+                    lax.fori_loop(0, num_pages, add, None)
+                    stream(lambda k: req, num_pages, score)
+
                 pos = pos0 + lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
                 finish(t0, n, pos // GROUP, upper_max)
                 return carry
