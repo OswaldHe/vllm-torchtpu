@@ -45,6 +45,8 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
 from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
+from vllm_torchtpu.kernels.pow2_div import floor_div as div
+from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
 
 DIM = 128
 ROPE_START = 64
@@ -173,7 +175,7 @@ def _pool_kernel(
     num_seqs = num_seqs_ref[0]
 
     def page_of(r, pos):
-        index = jnp.minimum(pos // page_size, pages_per_seq - 1)
+        index = jnp.minimum(div(pos, page_size), pages_per_seq - 1)
         return tables_ref[r * pages_per_seq + index]
 
     # 1. Metadata: requests and the pool tiles their completed groups touch.
@@ -185,23 +187,23 @@ def _pool_kernel(
         req_meta[_Q_START, r] = q_start
         req_meta[_P0, r] = p0
         req_meta[_KV, r] = jnp.where(q_len > 0, kv, p0)
-        req_meta[_TAIL_OLD, r] = page_of(r, p0 // GROUP * GROUP)
-        req_meta[_TAIL_NEW, r] = page_of(r, kv // GROUP * GROUP)
-        g_lo = p0 // GROUP
-        g_hi = jnp.where(q_len > 0, kv // GROUP, g_lo)
+        req_meta[_TAIL_OLD, r] = page_of(r, div(p0, GROUP) * GROUP)
+        req_meta[_TAIL_NEW, r] = page_of(r, div(kv, GROUP) * GROUP)
+        g_lo = div(p0, GROUP)
+        g_hi = jnp.where(q_len > 0, div(kv, GROUP), g_lo)
 
         def per_tile(k, count):
             first = k * TILE_GROUPS
             tile_meta[_T_REQ, count] = r
             tile_meta[_T_GROUP, count] = first
             tile_meta[_T_PAGE, count] = page_of(r, first * GROUP)
-            tile_meta[_T_ROW, count] = first % groups_per_page
+            tile_meta[_T_ROW, count] = mod(first, groups_per_page)
             full = (first >= g_lo) & (first + TILE_GROUPS <= g_hi)
             tile_meta[_T_FULL, count] = full.astype(jnp.int32)
             return count + 1
 
-        k_lo = g_lo // TILE_GROUPS
-        k_hi = jnp.where(g_hi > g_lo, (g_hi - 1) // TILE_GROUPS + 1, k_lo)
+        k_lo = div(g_lo, TILE_GROUPS)
+        k_hi = jnp.where(g_hi > g_lo, div(g_hi - 1, TILE_GROUPS) + 1, k_lo)
         return lax.fori_loop(k_lo, k_hi, per_tile, count)
 
     num_tiles = lax.fori_loop(0, num_seqs, per_request, jnp.int32(0))
@@ -214,10 +216,14 @@ def _pool_kernel(
         lax.fori_loop(0, n, run, None)
 
     def has_old_tail(r):
-        return (req_meta[_P0, r] % GROUP != 0) & (req_meta[_KV, r] > req_meta[_P0, r])
+        return (mod(req_meta[_P0, r], GROUP) != 0) & (
+            req_meta[_KV, r] > req_meta[_P0, r]
+        )
 
     def has_new_tail(r):
-        return (req_meta[_KV, r] % GROUP != 0) & (req_meta[_KV, r] > req_meta[_P0, r])
+        return (mod(req_meta[_KV, r], GROUP) != 0) & (
+            req_meta[_KV, r] > req_meta[_P0, r]
+        )
 
     def old_tail_copy(r):
         return pltpu.make_async_copy(
@@ -277,13 +283,13 @@ def _pool_kernel(
     # Row i of a tile takes member i % 4's position bias.
     ape_rows = jnp.zeros((TILE_TOKENS, DIM), jnp.float32)
     for m in range(GROUP):
-        ape_rows = jnp.where(rows % GROUP == m, ape_ref[m : m + 1, :], ape_rows)
+        ape_rows = jnp.where(mod(rows, GROUP) == m, ape_ref[m : m + 1, :], ape_rows)
     key_norm = pick_row(norm_ref[...], idx_ref[3])
 
     def tail_rows(r, n):
         """`[n, 128]` rows, row `i` holding member `i % 4` of the old tail."""
         old = old_tails[r]
-        row = lax.broadcasted_iota(jnp.int32, (n, DIM), 0) % GROUP
+        row = mod(lax.broadcasted_iota(jnp.int32, (n, DIM), 0), GROUP)
         out = jnp.zeros((n, DIM), jnp.float32)
         for m in range(GROUP):
             out = jnp.where(row == m, old[m : m + 1, :], out)
@@ -327,7 +333,7 @@ def _pool_kernel(
         )
         key = (q * scale).astype(jnp.bfloat16)
         group = first + group_row
-        done = (group >= p0 // GROUP) & (group < kv // GROUP)
+        done = (group >= div(p0, GROUP)) & (group < div(kv, GROUP))
         tiles[i] = jnp.where(done, key, tiles[i])
 
     each(num_tiles, build_tile)
@@ -339,7 +345,7 @@ def _pool_kernel(
         @pl.when(has_new_tail(r))
         def _():
             q_start, p0, kv = req_meta[_Q_START, r], req_meta[_P0, r], req_meta[_KV, r]
-            start = kv // GROUP * GROUP
+            start = div(kv, GROUP) * GROUP
             window = stage[pl.ds(_PAD + q_start - p0 + start, TAIL_ROWS), :]
             old = tail_rows(r, TAIL_ROWS)
             new_tails[r] = jnp.where(start + tail_row < p0, old, window)
@@ -589,7 +595,7 @@ def _select_words(scores, upper, num_chunks, budget, width, select):
 
     r_row = lax.broadcasted_iota(jnp.int32, (128, 4 * width), 0)
     r_col = lax.broadcasted_iota(jnp.int32, (128, 4 * width), 1)
-    bit_value = (jnp.int32(1) << (r_row % 8)).astype(jnp.float32)
+    bit_value = (jnp.int32(1) << mod(r_row, 8)).astype(jnp.float32)
 
     def pack(c, acc):
         key = keys(c)
@@ -597,7 +603,7 @@ def _select_words(scores, upper, num_chunks, budget, width, select):
         visible = group < upper
         chosen = (key > kth) | ((key == kth) & (group <= cut))
         chosen = ((chosen | jnp.logical_not(over)) & visible) | (group == upper)
-        target = width * ((r_row % 32) // 8) + 4 * c + r_row // 32
+        target = width * div(mod(r_row, 32), 8) + 4 * c + div(r_row, 32)
         spread = jnp.where(r_col == target, bit_value, 0.0).astype(jnp.bfloat16)
         chosen = jnp.where(chosen, 1.0, 0.0).astype(jnp.bfloat16)
         return acc + jnp.dot(chosen, spread, preferred_element_type=jnp.float32)
@@ -680,7 +686,7 @@ def _select_kernel(
         cp.wait()
         row = lax.broadcasted_iota(jnp.int32, (sub, 1), 0)
         spread = (
-            lax.broadcasted_iota(jnp.int32, (sub, DECODE_ROWS), 0) // heads
+            div(lax.broadcasted_iota(jnp.int32, (sub, DECODE_ROWS), 0), heads)
             == lax.broadcasted_iota(jnp.int32, (sub, DECODE_ROWS), 1)
         ).astype(jnp.float32)
         token = lax.broadcasted_iota(jnp.int32, (sub, DECODE_ROWS), 1)
@@ -691,7 +697,7 @@ def _select_kernel(
             q = q_buf[pl.ds(first, DECODE_ROWS)].reshape(sub, DIM).astype(jnp.float32)
             pos8 = positions(b)  # [8, 1]
             pos = jnp.sum(
-                jnp.where(row // heads == token, pos8.reshape(1, DECODE_ROWS), 0),
+                jnp.where(div(row, heads) == token, pos8.reshape(1, DECODE_ROWS), 0),
                 axis=1,
                 keepdims=True,
             )
@@ -700,13 +706,15 @@ def _select_kernel(
             hw = jnp.dot(
                 spread, hw, precision=_HIGHEST, preferred_element_type=jnp.float32
             )
-            hw = jnp.sum(jnp.where(head == row % heads, hw, 0.0), axis=1, keepdims=True)
+            hw = jnp.sum(
+                jnp.where(head == mod(row, heads), hw, 0.0), axis=1, keepdims=True
+            )
             at = pl.multiple_of(b * sub, sub)
             q8_buf[pl.ds(at, sub), :] = q8.astype(jnp.bfloat16)
             w_buf[pl.ds(at, sub), :] = hw * np.float32(weight_scale) * q_scale
             return carry
 
-        lax.fori_loop(0, (n + DECODE_ROWS - 1) // DECODE_ROWS, part, None)
+        lax.fori_loop(0, div(n + DECODE_ROWS - 1, DECODE_ROWS), part, None)
 
     def stream(req_of, num_items, score):
         """Run `score(k, slot)` over `num_items` pages, `num_bufs` in flight;
@@ -725,7 +733,7 @@ def _select_kernel(
         lax.fori_loop(0, jnp.minimum(num_items, num_bufs), start, None)
 
         def body(k, carry):
-            slot = k % num_bufs
+            slot = mod(k, num_bufs)
             copy(k, slot).wait()
             score(k, slot)
 
@@ -741,7 +749,7 @@ def _select_kernel(
         words = _select_words(
             scores,
             upper,
-            upper_max // 128 + 1,
+            div(upper_max, 128) + 1,
             budget,
             out_buf.shape[2],
             upper_max > budget,
@@ -776,8 +784,8 @@ def _select_kernel(
 
             def enumerate_pages(r, carry):
                 count, upper, upper_max = carry
-                u = (seq_lens_ref[first_req + r] - 1) // GROUP
-                num_pages = (u + groups_per_page - 1) // groups_per_page
+                u = div(seq_lens_ref[first_req + r] - 1, GROUP)
+                num_pages = div(u + groups_per_page - 1, groups_per_page)
 
                 def add(j, count):
                     items[0, count] = r
@@ -811,10 +819,10 @@ def _select_kernel(
                 s = jnp.maximum(s, 0.0) * w_buf[pl.ds(at, heads), :]
                 col = pl.multiple_of(items[1, k] * groups_per_page, groups_per_page)
                 # Aligned 8-row read-modify-write of row `r`.
-                base = pl.multiple_of(r // DECODE_ROWS * DECODE_ROWS, DECODE_ROWS)
+                base = pl.multiple_of(div(r, DECODE_ROWS) * DECODE_ROWS, DECODE_ROWS)
                 window = (pl.ds(base, DECODE_ROWS), pl.ds(col, groups_per_page))
                 scores[window] = jnp.where(
-                    tile_row == r % DECODE_ROWS,
+                    tile_row == mod(r, DECODE_ROWS),
                     jnp.sum(s, axis=0, keepdims=True),
                     scores[window],
                 )
@@ -841,8 +849,8 @@ def _select_kernel(
                 t0 = t_start + b * rows
                 n = jnp.minimum(rows, q_len - b * rows)
                 pos0 = p_first + b * rows
-                upper_max = (pos0 + n - 1) // GROUP
-                num_pages = (upper_max + groups_per_page - 1) // groups_per_page
+                upper_max = div(pos0 + n - 1, GROUP)
+                num_pages = div(upper_max + groups_per_page - 1, groups_per_page)
 
                 def score(k, slot):
                     s = lax.dot_general(
@@ -869,7 +877,7 @@ def _select_kernel(
                     stream(lambda k: req, num_pages, score)
 
                 pos = pos0 + lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
-                finish(t0, n, pos // GROUP, upper_max)
+                finish(t0, n, div(pos, GROUP), upper_max)
                 return carry
 
             lax.fori_loop(0, (q_len + rows - 1) // rows, block, None)
