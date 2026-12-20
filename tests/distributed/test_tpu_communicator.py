@@ -206,6 +206,7 @@ def test_model_all_reduce_off_by_default(communicator, base_all_reduce):
     declines = _Model(None)
     assert isinstance(declines, comm.SupportsModelAllReduce)
     assert not comm.install_model_all_reduce(declines, None, "cpu")
+    assert comm.installed_model_all_reduce() is None
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x * 2)
     assert base_all_reduce == [(8, 128)]
@@ -216,6 +217,7 @@ def test_model_all_reduce_dispatch(communicator, base_all_reduce):
     model = _Model(impl)
     assert comm.install_model_all_reduce(model, "cfg", "dev")
     assert impl.setups == [(model, "cfg", "dev")]
+    assert comm.installed_model_all_reduce() is impl
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     communicator.ranks = [0, 1]
     assert torch.equal(communicator.all_reduce(x), x + 1)
@@ -242,6 +244,7 @@ def test_model_all_reduce_not_installed_when_setup_declines(
 ):
     impl = _FakeAllReduce(ranks=None)
     assert not comm.install_model_all_reduce(_Model(impl), None, "cpu")
+    assert comm.installed_model_all_reduce() is None
     communicator.ranks = [0, 1]
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x * 2)

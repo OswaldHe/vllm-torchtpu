@@ -135,6 +135,12 @@ def install_model_all_reduce(
     return True
 
 
+def installed_model_all_reduce() -> ModelAllReduce | None:
+    """The `ModelAllReduce` in use (`install_model_all_reduce`), if any: a
+    model may run an all-reduce of that group inside a kernel of its own."""
+    return None if _model_all_reduce is None else _model_all_reduce.impl
+
+
 class TpuNullAll2AllManager(All2AllManagerBase):
     """Probe-only stub; TPU EP dispatch/combine never goes through it."""
 
