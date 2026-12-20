@@ -22,7 +22,9 @@ gives that byte. It stops as soon as every key sharing the found prefix is
 kept, usually after 3 of the 4 bytes. All 32 subcores of a v6e select a row
 of 2,048 / 4,096 / 8,192 visible groups in 0.18 / 0.31 / 0.55 us on
 average, about 1.3 times the TensorCore's time for its passes, so the
-selection is worth moving only while the TensorCore does other work.
+selection is worth moving only while the TensorCore does other work:
+`indexpool.select_groups` hands the SparseCores the rows of the prefill
+blocks it scores first and selects the other blocks itself meanwhile.
 
 The rows come as a per-token table: token `t` is a row when its visible
 group count `meta[META_HEAD + t]` is non-negative, and the rows lie between

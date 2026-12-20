@@ -156,7 +156,19 @@ def test_indexpool_packs_full_verify_windows(verify_rows):
     _check_steps(SPEC_PLANS, 6, verify_q_len=6, verify_rows=verify_rows)
 
 
-def _check_steps(plans, group_topk, verify_q_len=None, verify_rows=64):
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("share", [8, 16])
+def test_indexpool_sparse_cores_select_leading_prefill_blocks(share):
+    # The SparseCores select the first half or all of the prefill blocks
+    # (16 rows here) that select, and the TensorCore the rest.
+    _check_steps(
+        [[(a, b, b) for a, b in plan] for plan in PLANS], 6, sparse_core_share=share
+    )
+
+
+def _check_steps(
+    plans, group_topk, verify_q_len=None, verify_rows=64, sparse_core_share=0
+):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
     step sees: the final keys before the next start, others after it. With
@@ -245,6 +257,8 @@ def _check_steps(plans, group_topk, verify_q_len=None, verify_rows=64):
             prefill_rows=16,
             verify_q_len=verify_q_len,
             verify_rows=verify_rows,
+            sparse_core_share=sparse_core_share,
+            sparse_core_min_tokens=0,
             interpret=interpret,
         )
         words = np.asarray(words)

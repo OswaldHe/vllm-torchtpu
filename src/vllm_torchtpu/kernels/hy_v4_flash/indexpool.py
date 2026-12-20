@@ -45,10 +45,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
-from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+from vllm_torchtpu.kernels.hy_v4_flash import indexpool_sc, scoped_vmem_limit
 from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 from vllm_torchtpu.kernels.pow2_div import floor_div as div
 from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 DIM = 128
 ROPE_START = 64
@@ -549,6 +550,22 @@ def _sortable(x: jax.Array) -> jax.Array:
     return jnp.where(bits < 0, bits ^ jnp.int32(0x7FFFFFFF), bits)
 
 
+def _to_keys(scores, upper, num_chunks):
+    """Overwrite the f32 scores of `[R, G]` `scores` with their int32 sort
+    keys (as f32 bits) over the first `num_chunks` 128-group chunks. Groups at
+    or past a row's `upper` get the minimum key, which no finite score maps
+    to."""
+    lane = lax.broadcasted_iota(jnp.int32, (scores.shape[0], 128), 1)
+
+    def body(c, carry):
+        cols = pl.ds(pl.multiple_of(c * 128, 128), 128)
+        key = jnp.where(c * 128 + lane < upper, _sortable(scores[:, cols]), _INT_MIN)
+        scores[:, cols] = pltpu.bitcast(key, jnp.float32)
+        return carry
+
+    lax.fori_loop(0, num_chunks, body, None)
+
+
 def _select_words(scores, upper, num_chunks, budget, width, select):
     """Pack each row's selection as group bits.
 
@@ -583,19 +600,11 @@ def _select_words(scores, upper, num_chunks, budget, width, select):
         return jnp.sum(acc, axis=1, keepdims=True)
 
     def radix():
-        # The sort keys, once for the 49 passes below. Groups a row cannot see
-        # get the minimum key, which no finite score maps to: the thresholds
-        # below all lie above it, so the passes need no visibility mask. (Its
-        # rows have more than `budget` visible keys above it, so the k-th
-        # largest is above it too.)
-        def to_keys(c, carry):
-            key = jnp.where(
-                c * 128 + lane < upper, _sortable(scores[:, cols(c)]), _INT_MIN
-            )
-            scores[:, cols(c)] = pltpu.bitcast(key, jnp.float32)
-            return carry
-
-        lax.fori_loop(0, num_chunks, to_keys, None)
+        # The sort keys, once for the 49 passes below. The minimum key of the
+        # groups a row cannot see lies below the thresholds below, so the
+        # passes need no visibility mask. (Its rows have more than `budget`
+        # visible keys above it, so the k-th largest is above it too.)
+        _to_keys(scores, upper, num_chunks)
 
         # Radix select of the budget-th largest key (unsigned order, MSB
         # first).
@@ -651,7 +660,8 @@ def _select_kernel(
     seq_lens_ref,  # [S]
     tables_ref,  # [S * pages_per_seq]
     cu_ref,  # [S + 1]
-    segment_ref,  # [2]: first request, end request
+    segment_ref,  # [2]: first request, end request; with `part`, then the
+    # SparseCores' rows (`indexpool_sc` meta)
     q_hbm,  # [T, H, 128] bf16
     head_weights_ref,  # [T, H] bf16 or f32 (VMEM)
     inv_ref,  # [1, 128]
@@ -663,6 +673,7 @@ def _select_kernel(
     budget: int,
     weight_scale: float,
     verify_q: int,
+    part: str = "all",
 ):
     """Score and select a block of `rows` tokens.
 
@@ -674,12 +685,18 @@ def _select_kernel(
     per request): the request's tokens in blocks of `rows`, sharing the
     request's keys. Verify and prefill write into the previous call's words
     (taken aliased, as the first of `refs`).
+
+    A prefill call can leave blocks to the SparseCores
+    (`indexpool_sc.select_words`), those whose first token is a row of their
+    table (`_sparse_core_rows`): `part="sc_keys"` scores just those and
+    writes their rows' sort keys `[T + rows, 1, Gk]` in place of the words;
+    `part="tc_rest"` makes the words of the other blocks.
     """
     decode = mode == "decode"
-    if not decode:
+    if part != "sc_keys" and not decode:
         refs = refs[1:]
     (
-        words_hbm,  # [T, 1, W] int32
+        words_hbm,  # [T, 1, W] int32, or with part="sc_keys" [T + rows, 1, Gk] f32
         q_buf,  # [rows, H, 128] bf16
         q8_buf,  # [rows * H, 128] bf16
         w_buf,  # [rows * H, 1] f32
@@ -1013,6 +1030,11 @@ def _select_kernel(
                 pos0 = p_first + b * rows
                 upper_max = div(pos0 + n - 1, GROUP)
                 num_pages = div(upper_max + groups_per_page - 1, groups_per_page)
+                if part == "all":
+                    mine = True
+                else:
+                    to_sc = segment_ref[2 + indexpool_sc.META_HEAD + t0] >= 0
+                    mine = to_sc if part == "sc_keys" else jnp.logical_not(to_sc)
 
                 def score(k, slot):
                     s = lax.dot_general(
@@ -1027,7 +1049,7 @@ def _select_kernel(
                     scores[:, pl.ds(col, groups_per_page)] = s
 
                 # Within the budget every visible group is kept: no scores.
-                @pl.when(upper_max > budget)
+                @pl.when(mine & (upper_max > budget))
                 def _():
                     prep(t0, n, lambda i: pos0 + i * DECODE_ROWS + token_row)
 
@@ -1039,10 +1061,69 @@ def _select_kernel(
                     stream(lambda k: req, num_pages, score)
 
                 pos = pos0 + lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
-                finish(t0, n, div(pos, GROUP), upper_max)
+
+                @pl.when(mine)
+                def _():
+                    if part == "sc_keys":
+                        # Their keys, for the SparseCores' selection: the
+                        # whole block, as VMEM rows go in 8s. Rows past the
+                        # request's end hold the next request's first tokens,
+                        # which its own blocks write later.
+                        _to_keys(scores, div(pos, GROUP), div(upper_max, 128) + 1)
+                        cp = pltpu.make_async_copy(
+                            scores,
+                            words_hbm.at[pl.ds(t0, rows), 0, pl.ds(0, scores.shape[1])],
+                            sems.at[1],
+                        )
+                        cp.start()
+                        cp.wait()
+                    else:
+                        finish(t0, n, div(pos, GROUP), upper_max)
+
                 return carry
 
             lax.fori_loop(0, (q_len + rows - 1) // rows, block, None)
+
+
+def _sparse_core_rows(
+    seq_lens, query_start_loc, segment, tokens, rows, budget, share
+) -> jax.Array:
+    """The SparseCores' rows (`indexpool_sc.select_words` meta): the tokens of
+    the prefill blocks (one request's `rows` tokens) that select and start in
+    the first `share / 16` of the prefill tokens of `segment`."""
+    num_slots = seq_lens.shape[0]
+    cu = query_start_loc
+    t = jnp.arange(tokens, dtype=jnp.int32)[:, None]
+    # Each token's request, as a `[T, S]` mask: one fusion, where a search
+    # takes a loop.
+    slot = jnp.arange(num_slots, dtype=jnp.int32)[None, :]
+    starts, ends = cu[None, :num_slots], cu[None, 1:]
+    in_req = (starts <= t) & (t < ends) & (slot >= segment[0]) & (slot < segment[1])
+
+    def of_req(x):
+        return jnp.sum(jnp.where(in_req, x, 0), axis=1, keepdims=True)
+
+    start = of_req(starts)
+    q_len = of_req(ends - starts)
+    p_first = of_req(seq_lens[None, :]) - q_len
+    t_first, t_end = cu[segment[0]], cu[segment[1]]
+    sc_end = t_first + (t_end - t_first) * share // 16
+    i = t - start
+    b = i // rows
+    n = jnp.minimum(rows, q_len - b * rows)
+    upper_max = (p_first + b * rows + n - 1) // GROUP
+    mine = jnp.any(in_req, axis=1, keepdims=True)
+    mine &= (start + b * rows < sc_end) & (upper_max > budget)
+    upper = jnp.where(mine, (p_first + i) // GROUP, -1)[:, 0]
+    t = t[:, 0]
+    end = jnp.max(jnp.where(upper >= 0, t + 1, 0))
+    first = jnp.minimum(jnp.min(jnp.where(upper >= 0, t, tokens)), end)
+    head = (
+        jnp.zeros((indexpool_sc.META_HEAD,), jnp.int32)
+        .at[:2]
+        .set(jnp.stack([first, end]))
+    )
+    return jnp.concatenate([head, upper.astype(jnp.int32)])
 
 
 def select_groups(
@@ -1059,6 +1140,8 @@ def select_groups(
     prefill_rows: int | None = None,
     verify_q_len: int | None = None,
     verify_rows: int = 64,
+    sparse_core_share: int = 0,
+    sparse_core_min_tokens: int = 256,
     num_bufs: int = 4,
     interpret: bool = False,
 ) -> jax.Array:
@@ -1083,6 +1166,13 @@ def select_groups(
             (8 rows each) instead of taking one each. Without it they go
             with the prefills.
         verify_rows: Rows of a verify block, a multiple of 8.
+        sparse_core_share: Sixteenths of the prefill tokens whose blocks the
+            SparseCores select, where the chip has them and the step has
+            `sparse_core_min_tokens` tokens: a first call scores those blocks,
+            and the SparseCores select them while the TensorCore makes the
+            other words. They overlap only with
+            `--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment`.
+        sparse_core_min_tokens: The fewest tokens of a step that splits.
     """
     tokens, heads, _ = query.shape
     num_slots = seq_lens.shape[0]
@@ -1143,13 +1233,44 @@ def select_groups(
 
     decodes = min(num_slots, tokens)
     prefill_start = decode_end if verify_q_len is None else distribution[1]
-    calls = [
+    prefill_segment = jnp.stack([prefill_start, distribution[2]])
+    sc_info = (
+        get_sparse_core_info()
+        if sparse_core_share and tokens >= sparse_core_min_tokens and not interpret
+        else None
+    )
+    sc_table = None
+    calls = []
+    if sc_info is not None:
+        sc_table = _sparse_core_rows(
+            seq_lens,
+            query_start_loc,
+            prefill_segment,
+            tokens,
+            prefill_rows,
+            budget,
+            sparse_core_share,
+        )
+        prefill_segment = jnp.concatenate([prefill_segment, sc_table])
+        # First, so that the SparseCores start early.
+        calls.append(
+            (
+                "prefill",
+                prefill_rows,
+                prefill_segment,
+                num_slots,
+                pages_per_seq,
+                "sc_keys",
+            )
+        )
+    calls += [
         (
             "decode",
             decode_rows,
             jnp.stack([jnp.int32(0), decode_end]),
             1,
             num_slots * pages_per_seq,
+            "all",
         )
     ]
     if verify_q_len is not None:
@@ -1161,21 +1282,32 @@ def select_groups(
                 jnp.stack([decode_end, distribution[1]]),
                 pl.cdiv(num_slots, per_block),
                 per_block * pages_per_seq,
+                "all",
             )
         )
     calls.append(
         (
             "prefill",
             prefill_rows,
-            jnp.stack([prefill_start, distribution[2]]),
+            prefill_segment,
             num_slots,
             pages_per_seq,
+            "all" if sc_info is None else "tc_rest",
         )
     )
-    for mode, rows, segment, grid, max_items in calls:
+    sc_words = None
+    for mode, rows, segment, grid, max_items, part in calls:
         decode = mode == "decode"
-        aliased = () if words is None else (words,)
-        words = pl.pallas_call(
+        aliased = () if words is None or part == "sc_keys" else (words,)
+        if part == "sc_keys":
+            assert sc_info is not None and sc_table is not None
+            # Rows of keys for whole vectors of the SparseCores' words.
+            gk = -(-columns // (32 * sc_info.num_lanes)) * (32 * sc_info.num_lanes)
+            # Rows of one token each, as the words: at any token.
+            out_shape = pltpu.HBM((tokens + prefill_rows, 1, gk), jnp.float32)
+        else:
+            out_shape = pltpu.HBM((tokens, 1, width), jnp.int32)
+        out = pl.pallas_call(
             functools.partial(
                 _select_kernel,
                 mode=mode,
@@ -1183,6 +1315,7 @@ def select_groups(
                 budget=budget,
                 weight_scale=heads**-0.5 * DIM**-0.5,
                 verify_q=verify_q_len or 0,
+                part=part,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
@@ -1201,7 +1334,7 @@ def select_groups(
                     pltpu.VMEM((tokens + pad, heads), jnp.float32),
                 ],
             ),
-            out_shape=pltpu.HBM((tokens, 1, width), jnp.int32),
+            out_shape=out_shape,
             input_output_aliases={9: 0} if aliased else {},
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
@@ -1214,7 +1347,8 @@ def select_groups(
             else cost(tokens - decodes, decodes)
             if mode == "verify"
             else cost(tokens - decodes, pl.cdiv(tokens - decodes, rows)),
-            name=f"hy4_flash_indexpool_select_{mode}",
+            name=f"hy4_flash_indexpool_select_{mode}"
+            + ("" if part == "all" else f"_{part}"),
         )(
             seq_lens,
             block_tables,
@@ -1225,4 +1359,14 @@ def select_groups(
             *common,
             *aliased,
         )
+        if part == "sc_keys":
+            sc_words = indexpool_sc.select_words(
+                out, sc_table, width=width, budget=budget, sc_info=sc_info
+            )
+        else:
+            words = out
+    if sc_words is not None:
+        assert sc_table is not None
+        rows_sc = sc_table[indexpool_sc.META_HEAD :] >= 0
+        words = jnp.where(rows_sc[:, None, None], sc_words, words)
     return words
