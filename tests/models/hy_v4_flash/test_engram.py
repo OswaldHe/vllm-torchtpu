@@ -316,11 +316,15 @@ def test_large_steps_gather_the_rows_instead_of_reducing_the_projection(
     layer = engram.FlashEngram(_gather_config(), [5, 9, 3, 7], "engram", tiles=1)
     projected = []
 
-    def project(rows, norm, weight, bias, indices):
-        projected.append((rows, norm, weight, bias))
-        return rows.new_zeros(rows.shape[0], weight.shape[1])
+    def op(side):
+        def project(rows, *weights):
+            projected.append((side, rows, weights))
+            return rows.new_zeros(rows.shape[0], weights[1].shape[1])
 
-    layer._project_op = layer._gathered_project_op = project
+        return project
+
+    layer._local_project_op = op("local")
+    layer._gathered_project_op = op("gathered")
     layer._update_op = lambda *args: None
     out = torch.zeros(tokens, 128, dtype=torch.bfloat16)
     norm = torch.nn.RMSNorm(128, dtype=torch.bfloat16)
@@ -330,19 +334,26 @@ def test_large_steps_gather_the_rows_instead_of_reducing_the_projection(
         torch.zeros(tokens, 256, dtype=torch.bfloat16), pending, rows, out[:, :1]
     )
 
-    ((rows, norm, weight, bias),) = projected
+    ((side, rows, weights),) = projected
     if tokens >= engram.GATHER_TOKENS:
-        assert calls == [("gather", -1)]
-        assert weight is layer.full_proj_weight
+        assert (side, calls) == ("gathered", [("gather", -1)])
         width = layer.total_width
-        # The bias of the whole projection: on every rank, not only rank 0's.
-        assert torch.equal(bias[0], layer.full_proj_bias)
     else:
-        assert calls == [("reduce",)]
-        assert weight is layer.proj_weight
+        assert (side, calls) == ("local", [("reduce",)])
         width = layer.local_width
-        assert torch.equal(bias[0], layer.proj_bias)
-    assert rows.shape == (tokens, width) and norm.shape[-1] == width
+    assert rows.shape == (tokens, width)
+    # Either side takes both projections' weights in one order: the traces of
+    # all token counts take the same inputs.
+    norm, weight, bias, full_norm, full_weight, full_bias, indices = weights
+    assert weight is layer.proj_weight and full_weight is layer.full_proj_weight
+    assert torch.equal(bias[0], layer.proj_bias)
+    # The bias of the whole projection: on every rank, not only rank 0's.
+    assert torch.equal(full_bias[0], layer.full_proj_bias)
+    assert (norm.shape[-1], full_norm.shape[-1]) == (
+        layer.local_width,
+        layer.total_width,
+    )
+    assert indices.tolist() == [0, 0, 0, 0]
 
 
 @pytest.mark.tpu_test
@@ -370,30 +381,28 @@ def test_gathered_projection_matches_the_reduced_one(monkeypatch):
             layer.load_weight(name, value.bfloat16())
         layers.append(layer)
     rows = torch.randn(64, 384, generator=gen).bfloat16()
-    indices = torch.zeros(2, dtype=torch.int32).to("tpu")
+    indices = torch.zeros(4, dtype=torch.int32).to("tpu")
 
-    def project(op, rows, norm, weight, bias):
-        args = (rows, norm[None], weight, bias[None])
+    def project(op, layer, rows):
+        args = (
+            rows,
+            layer.lookup_norm_weight.data[None],
+            layer.proj_weight.data,
+            layer.proj_bias.data[None],
+            layer.full_lookup_norm_weight.data[None],
+            layer.full_proj_weight.data,
+            layer.full_proj_bias.data[None],
+        )
         return op(*(x.to("tpu") for x in args), indices).cpu()
 
     reduced = sum(
         project(
-            layer._project_op,
-            rows[:, 192 * rank : 192 * (rank + 1)],
-            layer.lookup_norm_weight.data,
-            layer.proj_weight.data,
-            layer.proj_bias.data,
+            layer._local_project_op, layer, rows[:, 192 * rank : 192 * (rank + 1)]
         ).float()
         for rank, layer in enumerate(layers)
     )
     for layer in layers:
-        gathered = project(
-            layer._gathered_project_op,
-            rows,
-            layer.full_lookup_norm_weight.data,
-            layer.full_proj_weight.data,
-            layer.full_proj_bias.data,
-        )
+        gathered = project(layer._gathered_project_op, layer, rows)
         # One bf16 rounding of the whole sum against one per rank.
         torch.testing.assert_close(gathered.float(), reduced, rtol=1 / 64, atol=0.05)
 

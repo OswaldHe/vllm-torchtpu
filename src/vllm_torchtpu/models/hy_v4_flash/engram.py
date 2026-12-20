@@ -76,7 +76,8 @@ _FP32_EPS = float(torch.finfo(torch.float32).eps)
 GATHER_TOKENS = 256
 # Token blocks of the projection of every head's rows: its 47 MB weight
 # stays in VMEM, and taller blocks keep the MXU busier (108.5 instead of
-# 161.3 us for 1,024 tokens with 64-token blocks).
+# 161.3 us for 1,024 tokens with 64-token blocks). The branch on the token
+# count needs every trace to take the same inputs: see `_either_project_op`.
 GATHER_BLOCK_TOKENS = 256
 
 
@@ -260,11 +261,9 @@ class HostEngramTable:
 
 
 @functools.cache
-def _project_op(head_dim: int, block_tokens: int | None = None):
+def _project_op(head_dim: int):
     """The Engram projection op (`engram_kernel.engram_project`) for
-    `head_dim`-lane heads, in blocks of `block_tokens` (the kernel's default
-    if None)."""
-    blocks = {} if block_tokens is None else {"block_tokens": block_tokens}
+    `head_dim`-lane heads."""
 
     def run(
         rows: jax.Array,
@@ -274,18 +273,56 @@ def _project_op(head_dim: int, block_tokens: int | None = None):
         indices: jax.Array,
     ) -> jax.Array:
         return engram_kernel.engram_project(
+            rows, lookup_norm, weight, bias, indices, head_dim=head_dim, eps=_FP32_EPS
+        )
+
+    op = pallas.jax_op(f"pallas::hy4_flash_engram_project_h{head_dim}", run)
+    op.register_fake(
+        lambda rows, lookup_norm, weight, *args: rows.new_empty(
+            rows.shape[0], weight.shape[1]
+        )
+    )
+    return op
+
+
+@functools.cache
+def _either_project_op(head_dim: int, gathered: bool):
+    """The projection op of a layer that also keeps the whole weights.
+
+    Both sides of its token-count branch take this chip's weights, the whole
+    weights and the stacks' indices in one order, so the traces of every
+    token count take the same inputs (`compilation/shape_variants.py`). The
+    `gathered` op projects every head's rows with the whole weights, in
+    `GATHER_BLOCK_TOKENS`-token blocks; the other one this chip's heads' rows
+    with its own.
+    """
+    blocks = {"block_tokens": GATHER_BLOCK_TOKENS} if gathered else {}
+
+    def run(
+        rows: jax.Array,
+        lookup_norm: jax.Array,
+        weight: jax.Array,
+        bias: jax.Array,
+        full_lookup_norm: jax.Array,
+        full_weight: jax.Array,
+        full_bias: jax.Array,
+        indices: jax.Array,
+    ) -> jax.Array:
+        if gathered:
+            lookup_norm, weight, bias = full_lookup_norm, full_weight, full_bias
+        return engram_kernel.engram_project(
             rows,
             lookup_norm,
             weight,
             bias,
-            indices,
+            indices[2:] if gathered else indices[:2],
             head_dim=head_dim,
             eps=_FP32_EPS,
             **blocks,
         )
 
-    suffix = "" if block_tokens is None else f"_b{block_tokens}"
-    op = pallas.jax_op(f"pallas::hy4_flash_engram_project_h{head_dim}{suffix}", run)
+    side = "gathered" if gathered else "local"
+    op = pallas.jax_op(f"pallas::hy4_flash_engram_project_h{head_dim}_{side}", run)
     op.register_fake(
         lambda rows, lookup_norm, weight, *args: rows.new_empty(
             rows.shape[0], weight.shape[1]
@@ -420,7 +457,8 @@ class FlashEngram(nn.Module):
         self.unified_pre_gamma = param(hidden)
         self._gather_op = _gather_op(head_dim)
         self._project_op = _project_op(head_dim)
-        self._gathered_project_op = _project_op(head_dim, GATHER_BLOCK_TOKENS)
+        self._local_project_op = _either_project_op(head_dim, gathered=False)
+        self._gathered_project_op = _either_project_op(head_dim, gathered=True)
         self._update_op = _update_op(float(config.rms_norm_eps))
 
     def load_weight(self, name: str, value: torch.Tensor) -> bool:
@@ -568,20 +606,33 @@ class FlashEngram(nn.Module):
         """
         # A branch on the token count: each side gets its own trace
         # (`compilation/shape_variants.py`).
-        if (
-            self.gathers
-            and rows.shape[0] >= GATHER_TOKENS
-            and shape_variants.can_branch_on_token_count()
-        ):
-            rows = tensor_model_parallel_all_gather(rows, dim=-1)
-            (lookup_norm, bias), indices = stacked_entries(
+        if self.gathers:
+            # Both sides take every weight, in one order.
+            (norm, bias, full_norm, full_bias), indices = stacked_entries(
                 rows.device,
+                (self, "lookup_norm_weight"),
+                (self, "proj_bias"),
                 (self, "full_lookup_norm_weight"),
                 (self, "full_proj_bias"),
             )
-            proj = self._gathered_project_op(
-                rows, lookup_norm, self.full_proj_weight, bias, indices
+            weights = (
+                norm,
+                self.proj_weight,
+                bias,
+                full_norm,
+                self.full_proj_weight,
+                full_bias,
+                indices,
             )
+            if (
+                rows.shape[0] >= GATHER_TOKENS
+                and shape_variants.can_branch_on_token_count()
+            ):
+                rows = tensor_model_parallel_all_gather(rows, dim=-1)
+                proj = self._gathered_project_op(rows, *weights)
+            else:
+                proj = self._local_project_op(rows, *weights)
+                proj = tensor_model_parallel_all_reduce(proj)
         else:
             # The layer's small weights as their banks' stacks and its indices.
             (lookup_norm, bias), indices = stacked_entries(
