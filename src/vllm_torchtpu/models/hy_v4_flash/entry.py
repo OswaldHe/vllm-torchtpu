@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_torchtpu import env_override
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.worker import cpu_pinning
 
@@ -30,6 +31,21 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
+
+# XLA waits for a SparseCore call right after starting it unless its
+# latency-hiding scheduler runs again once the SparseCore calls are placed.
+SPARSE_CORE_OVERLAP_FLAG = (
+    "--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true"
+)
+
+
+def sparse_core_gather() -> bool:
+    """Whether prefill chunks copy their Engram tiles on the SparseCores
+    (`models/hy_v4_flash/engram.py`): only when the served `LIBTPU_INIT_ARGS`
+    let the copies overlap the TensorCore (`SPARSE_CORE_OVERLAP_FLAG`).
+    Without the overlap they take as long as the TensorCore's copies, and the
+    program also loads the SparseCore's code."""
+    return SPARSE_CORE_OVERLAP_FLAG in env_override.experimental_libtpu_init_args()
 
 
 class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
@@ -71,6 +87,7 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
             raise ValueError("Engram needs at least one hash head per TP rank")
         _check_cache_layout()
         _warn_on_slower_moe_settings()
+        _warn_on_slower_engram_settings()
         # Each worker's threads run on its chip's NUMA node after warmup. A
         # default only: `tpu_cpu_pinning: false` still turns it off.
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
@@ -88,6 +105,18 @@ def _check_cache_layout() -> None:
             "Hy4-Flash on TPU needs the TensorCore sparse-MLA cache layout: set "
             "TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore and "
             f"TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore (got {layouts})."
+        )
+
+
+def _warn_on_slower_engram_settings() -> None:
+    """Name the scheduler flag that lets the SparseCores read a prefill
+    chunk's Engram rows while the TensorCore computes."""
+    if not sparse_core_gather():
+        logger.warning_once(
+            "Hy4-Flash: without %s in LIBTPU_INIT_ARGS, prefill chunks read "
+            "their Engram rows on the TensorCore instead of overlapping the "
+            "reads on the SparseCores.",
+            SPARSE_CORE_OVERLAP_FLAG,
         )
 
 

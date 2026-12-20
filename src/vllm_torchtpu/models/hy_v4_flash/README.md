@@ -19,15 +19,15 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   threads to its chip's NUMA node (`tpu_cpu_pinning`), requires the
   TensorCore sparse-MLA cache layout the kernels below read, and warns when
   the routed experts run without the faster MoE settings of the serving
-  command.
+  command or the Engram reads without its scheduler flag.
 - `attention.py`: gated MLA with learnable sinks on every layer.
   Sliding-window layers attend to their last 512 positions, DSA layers to the
   positions IndexPool selects (top-511 groups of 4 plus the unfinished tail).
   Each head's sink logit joins the softmax denominator.
 - `engram.py`: hashed n-gram embeddings. The four ~32 GB tables stay in host
   memory, split across TP ranks by hash head, each rank's share on its chip's
-  NUMA node; `hooks.py` hashes each step's tokens on the host and copies the
-  gathered rows to the device.
+  NUMA node; `hooks.py` hashes each step's tokens on the host and the device
+  reads the rows (`kernels/hy_v4_flash/engram_gather.py`).
 - `model.py`: iHC residual streams (4), dense layer 0, latent MoE layers
   (512 experts, top-16, clamped SwiGLU, shared expert), weight loading. Each
   layer hands its MLP output and post gates to the next layer's iHC mix.
@@ -56,6 +56,10 @@ The model's own Pallas kernels are in `vllm_torchtpu/kernels/hy_v4_flash`:
 - `engram.py`: Engram's device side: the per-head norm and projection of the
   gathered table rows, and, after their all-reduce, the gated update of the
   streams (with the previous block's output added first).
+- `engram_gather.py`: the Engram table rows, copied from pinned host memory
+  as 4 KiB tiles by DMA. In steps of 256 tokens or more the SparseCores'
+  scalar subcores issue the copies while the TensorCore computes the two
+  layers before each Engram layer; smaller steps copy with the TensorCore.
 It also uses four shared Pallas kernels: `kernels/mla/prologue.py` runs an
 attention layer's projections, norms, RoPE and key absorption up to the MLA
 kernel's inputs, `kernels/mla/gated_output.py` runs its W_UV up-projection,
@@ -77,7 +81,8 @@ permutation. Steps of more than 2,048 tokens, which the serving command
 below does not make, would run `gmm_v2` and
 `kernels/megablox/moe_onehot_permute.py` instead. The shared expert, like layer 0's
 dense MLP, runs `kernels/swiglu_mlp.py` when its weights load as bf16. With the
-serving command below nothing runs on the SparseCores. The lm_head's logits
+serving command below only the Engram reads of prefill chunks run on the
+SparseCores. The lm_head's logits
 run `streamed_dense_matmul` (`kernels/dense_matmul.py`), which streams each
 chip's vocabulary shard of the weight through VMEM, and the token embedding
 runs `kernels/vocab_embedding.py`, which copies each token's row of the
@@ -89,6 +94,7 @@ On a TPU v6e-8:
 
 ```bash
 TPU_SPARSE_MLA_NOPE_LAYOUT=tensorcore TPU_SPARSE_MLA_ROPE_LAYOUT=tensorcore \
+LIBTPU_INIT_ARGS=--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true \
 USE_MOE_SPARSE_CORE=0 TPU_MOE_SKIP_PADDED_TOKENS=1 ONEHOT_MOE_PERMUTE_THRESHOLD=1024 \
 vllm serve tencent/Hy4-flash-FP8 \
   --tensor-parallel-size 8 --enable-expert-parallel --enable-ep-weight-filter \
@@ -98,6 +104,9 @@ vllm serve tencent/Hy4-flash-FP8 \
 
 The two layout variables are required: the Hy4-Flash kernels read and write
 the sparse-MLA caches in the TensorCore layout only.
+The `LIBTPU_INIT_ARGS` flag lets XLA schedule TensorCore work between the
+start and the end of a SparseCore call. Without it, XLA waits for each call
+right after starting it, so the Engram reads stay on the TensorCore.
 `TPU_MOE_SKIP_PADDED_TOKENS=1` hands the routed-expert kernel each step's
 padding mask, so the padding rows of a decode step pull in no expert's
 weights. `USE_MOE_SPARSE_CORE=0` and `ONEHOT_MOE_PERMUTE_THRESHOLD=1024`

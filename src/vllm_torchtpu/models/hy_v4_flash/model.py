@@ -314,6 +314,10 @@ class HCPre(nn.Module):
 Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
 # `HYV4FlashModel._engram_inputs`: newest-token terms, partial hashes, live.
 EngramInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+# Each Engram layer's table rows read so far (`FlashEngram.gather`), live.
+EngramRows = tuple[list[torch.Tensor], torch.Tensor]
+# How many layers before its Engram layer each table-row read starts.
+ENGRAM_GATHER_AHEAD = 2
 
 
 def pack_token_terms(terms: np.ndarray) -> torch.Tensor:
@@ -880,7 +884,7 @@ class FlashDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden: torch.Tensor,
-        engram: EngramInputs,
+        engram: EngramRows,
         pending: Pending | None,
     ) -> tuple[torch.Tensor, Pending]:
         """One layer on the streams `[T, hc * d]` (the first layer gets the
@@ -895,15 +899,9 @@ class FlashDecoderLayer(nn.Module):
             # Engram layers follow layer 0, so a block output is pending.
             assert pending is not None and self.engram_index is not None
             out, post, out_norm = pending
-            terms, partials, live = engram
-            orders = partials.shape[1] // terms.shape[0]
-            first = self.engram_index * orders
+            rows, live = engram
             hidden = self.engram_layer(
-                hidden,
-                (out, post, out_norm),
-                terms[self.engram_index],
-                partials[:, first : first + orders],
-                live,
+                hidden, (out, post, out_norm), rows[self.engram_index], live
             )
             pending = None
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
@@ -975,6 +973,12 @@ class HYV4FlashModel(nn.Module):
                 )
             )
         self.layers = nn.ModuleList(layers)
+        # The Engram layers whose table rows `forward` reads from each layer.
+        self._engram_gathers: dict[int, list[FlashDecoderLayer]] = {}
+        for idx, layer in enumerate(layers):
+            if layer.engram_layer is not None:
+                start = max(idx - ENGRAM_GATHER_AHEAD, 0)
+                self._engram_gathers.setdefault(start, []).append(layer)
         # Engram hash inputs, filled by the runner hook (`hooks.py`) before
         # each forward in one host-to-device copy: every layer's
         # `EngramHasher.partials`, then 1 for real tokens (0 for padding).
@@ -1017,10 +1021,27 @@ class HYV4FlashModel(nn.Module):
         # The iHC streams start as `hc_mult` copies of the embeddings; the
         # first layer's iHC kernels read the one stream for all of them.
         hidden = inputs_embeds
-        engram = self._engram_inputs(input_ids, positions.shape[0])
+        terms, partials, live = self._engram_inputs(input_ids, positions.shape[0])
+        orders = partials.shape[1] // terms.shape[0]
+        rows: list[torch.Tensor] = []
         pending = None
-        for layer in self.layers:
-            hidden, pending = layer(positions, hidden, engram, pending)
+        for index, layer in enumerate(self.layers):
+            # The table rows of the Engram layers `ENGRAM_GATHER_AHEAD` layers
+            # on; on the SparseCores their copies overlap the layers between.
+            for target in self._engram_gathers.get(index, ()):
+                which = cast(int, target.engram_index)
+                assert which == len(rows), (which, len(rows))
+                first = which * orders
+                engram = cast(FlashEngram, target.engram_layer)
+                rows.append(
+                    engram.gather(
+                        terms[which],
+                        partials[:, first : first + orders],
+                        live,
+                        after=hidden,
+                    )
+                )
+            hidden, pending = layer(positions, hidden, (rows, live), pending)
         assert pending is not None
         out, post, out_norm = pending
         head = self.hc_head

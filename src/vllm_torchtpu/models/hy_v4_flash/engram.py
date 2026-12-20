@@ -62,6 +62,7 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+from vllm_torchtpu.models.hy_v4_flash.entry import sparse_core_gather
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
@@ -372,7 +373,7 @@ def _update_op(out_norm_eps: float):
 
 
 @functools.cache
-def _gather_op(head_dim: int):
+def _gather_op(head_dim: int, sparse_core: bool):
     """The host-table row gather op (`engram_gather.engram_gather`)."""
 
     def run(
@@ -380,12 +381,16 @@ def _gather_op(head_dim: int):
         live: jax.Array,
         tables: Sequence[jax.Array],
         probes: Sequence[jax.Array],
+        after: jax.Array,
     ) -> jax.Array:
         # `probes` only mark `tables` as pinned host inputs (see `gather`).
         del probes
-        return engram_gather.engram_gather(rows, live, tables, head_dim=head_dim)
+        return engram_gather.engram_gather(
+            rows, live, tables, head_dim=head_dim, sparse_core=sparse_core, after=after
+        )
 
-    op = pallas.jax_op(f"pallas::hy4_flash_engram_gather_h{head_dim}", run)
+    key = f"pallas::hy4_flash_engram_gather_h{head_dim}_sc{int(sparse_core)}"
+    op = pallas.jax_op(key, run)
     op.register_fake(
         lambda rows, *args: rows.new_empty(
             rows.shape[0], rows.shape[1] * head_dim, dtype=torch.bfloat16
@@ -455,7 +460,7 @@ class FlashEngram(nn.Module):
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
         self.unified_pre_gamma = param(hidden)
-        self._gather_op = _gather_op(head_dim)
+        self._gather_op = _gather_op(head_dim, sparse_core_gather())
         self._project_op = _project_op(head_dim)
         self._local_project_op = _either_project_op(head_dim, gathered=False)
         self._gathered_project_op = _either_project_op(head_dim, gathered=True)
@@ -547,7 +552,11 @@ class FlashEngram(nn.Module):
         return all(rows.numel() for rows in self.host_rows())
 
     def gather(
-        self, terms: torch.Tensor, partials: torch.Tensor, live: torch.Tensor
+        self,
+        terms: torch.Tensor,
+        partials: torch.Tensor,
+        live: torch.Tensor,
+        after: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`[T, local_heads * head_dim]` table rows of this chip's heads
         (zero for tokens that are not `live`).
@@ -558,6 +567,8 @@ class FlashEngram(nn.Module):
             partials: `[T, orders]` int64, the other terms
                 (`EngramHasher.partials`).
             live: `[T]` bool, the tokens that have buckets.
+            after: A tensor the copies start after where the SparseCores
+                make them (`engram_gather.engram_gather`).
         """
         rolling = torch.bitwise_xor(terms[:, None], partials)
         table = self.table
@@ -573,18 +584,18 @@ class FlashEngram(nn.Module):
         # compiler marks it so, which it does for the source of an
         # `ao.reload`: one 4 KiB tile of each table.
         probes = [torch.ops.ao.reload(t[:, :128], t.device) for t in tables]
-        return self._gather_op(rows, live, tables, probes)
+        return self._gather_op(
+            rows, live, tables, probes, live if after is None else after
+        )
 
     def forward(
         self,
         hidden: torch.Tensor,
         pending: tuple[torch.Tensor, torch.Tensor, nn.Module],
-        terms: torch.Tensor,
-        partials: torch.Tensor,
+        rows: torch.Tensor,
         live: torch.Tensor,
     ) -> torch.Tensor:
-        """`update` with the rows `gather` reads for the hash inputs."""
-        rows = self.gather(terms, partials, live)
+        """`update` with the rows `gather` read and `[T]` bool live tokens."""
         return self.update(hidden, pending, rows, live.to(torch.bfloat16)[:, None])
 
     def update(

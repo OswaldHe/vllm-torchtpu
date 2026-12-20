@@ -166,12 +166,34 @@ def test_table_loads_each_local_head_as_host_tiles(monkeypatch):
         table.load(weight, tiles=2, device=torch.device("cpu"))
 
 
+_SC_FLAG = "--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment"
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("", False),
+        (f"{_SC_FLAG}=true", True),
+        (f"{_SC_FLAG}=false", False),
+        (f"--a=1 {_SC_FLAG}=true", True),
+    ],
+)
+def test_sparse_core_gather_needs_the_overlap_flag(monkeypatch, args, expected):
+    from vllm_torchtpu.models.hy_v4_flash import entry
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", args)
+    assert entry.sparse_core_gather() is expected
+
+
 @pytest.mark.tpu_test
-def test_gather_reads_the_hashed_rows_from_host_memory(monkeypatch):
+@pytest.mark.parametrize("tokens", [24, 300])
+def test_gather_reads_the_hashed_rows_from_host_memory(monkeypatch, tokens):
     """`FlashEngram.gather` in a compiled program: the moduli of the
-    completed hashes, read from the pinned host tables."""
+    completed hashes, read from the pinned host tables (300 tokens: by the
+    SparseCores, where the chip has them)."""
     from vllm_torchtpu.models.hy_v4_flash import engram
 
+    monkeypatch.setattr(engram, "sparse_core_gather", lambda: True)
     monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
     config = SimpleNamespace(
@@ -187,7 +209,6 @@ def test_gather_reads_the_hashed_rows_from_host_memory(monkeypatch):
     weight = torch.randn(sum(sizes), 96, generator=generator).bfloat16()
     assert layer.load_weight("multi_head_embedding.embedding.weight", weight)
     assert layer.loaded
-    tokens = 24
     terms = torch.randint(-(2**62), 2**62, (tokens,), generator=generator)
     partials = torch.randint(-(2**62), 2**62, (tokens, 2), generator=generator)
     live = torch.rand(tokens, generator=generator) < 0.8
