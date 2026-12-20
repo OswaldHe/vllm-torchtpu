@@ -24,6 +24,7 @@ import sys
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -80,6 +81,43 @@ for oneshot, rows, cols in cases:
         )
     )
     got = np.asarray(run(x).astype(jnp.float32)).reshape(n, rows, cols)
+    for device in range(n):
+        np.testing.assert_array_equal(got[device], want)
+
+# The fused matmul: each device's product rounded as `dense_matmul` rounds
+# it with an addend, then summed as the two-shot sums.
+nt = (((1,), (1,)), ((), ()))
+for rows, k, cols in ((16, 256, 2048), (64, 128, 1536)):
+    x = jax.random.normal(jax.random.key(1), (n, rows, k), jnp.float32)
+    w = jax.random.normal(jax.random.key(2), (cols, k), jnp.float32) / 16
+    addend = jax.random.normal(jax.random.key(3), (n, rows, cols), jnp.float32)
+    x, w, addend = (a.astype(jnp.bfloat16) for a in (x, w, addend))
+    total = 0
+    for device in range(n):
+        product = jax.lax.dot_general(
+            x[device], w, nt, preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        each = product.astype(jnp.float32) + addend[device].astype(jnp.float32)
+        total = total + each.astype(jnp.bfloat16).astype(jnp.float32)
+    want = np.asarray(total.astype(jnp.bfloat16).astype(jnp.float32))
+    kernel = functools.partial(
+        all_reduce.matmul_all_reduce_shard,
+        axis_name="x",
+        num_devices=n,
+        collective_id=0,
+        interpret=True,
+    )
+    run = jax.jit(
+        jax.shard_map(
+            kernel,
+            mesh=mesh,
+            in_specs=(P("x"), P(), P("x")),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+    got = run(x.reshape(n * rows, k), w, addend.reshape(n * rows, cols))
+    got = np.asarray(got.astype(jnp.float32)).reshape(n, rows, cols)
     for device in range(n):
         np.testing.assert_array_equal(got[device], want)
 
@@ -185,3 +223,80 @@ def test_all_reduce_estimates_its_sends(kernel, name, sends, summed, reads):
     assert got["flops"] == round((n - 1) * summed * size)
     assert got["remote_bytes_transferred"] == round(sends * 2 * size)
     assert got["bytes_accessed"] == (reads + 1) * 2 * size
+
+
+def test_matmul_all_reduce_estimates_its_matmul_and_sends():
+    """Lowered for 8 TPU chips on any backend: an abstract mesh."""
+    n, rows, k, cols = 8, 16, 256, 2048
+    tpu = AbstractDevice("TPU v6 lite", n, "tpu")
+    mesh = AbstractMesh((n,), ("x",), abstract_device=tpu)
+
+    def operand(shape, spec):
+        return jax.ShapeDtypeStruct(
+            shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec)
+        )
+
+    run = jax.shard_map(
+        functools.partial(
+            all_reduce.matmul_all_reduce_shard,
+            axis_name="x",
+            num_devices=n,
+            collective_id=0,
+        ),
+        mesh=mesh,
+        in_specs=(P("x"), P(), P("x")),
+        out_specs=P("x"),
+        check_vma=False,
+    )
+    args = (
+        operand((n * rows, k), P("x")),
+        operand((cols, k), P()),
+        operand((n * rows, cols), P("x")),
+    )
+    got = kernel_cost_estimates(run, *args, mesh=mesh)["matmul_all_reduce_twoshot"]
+    size = rows * cols  # one device's product
+    # The matmul and the addend, then 1/8 of the product summed 8 ways.
+    assert got["flops"] == 2 * rows * k * cols + size + (n - 1) * size // n
+    assert got["remote_bytes_transferred"] == 2 * (n - 1) * 2 * size // n
+    assert got["bytes_accessed"] == 2 * (rows * k + cols * k + 2 * size)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("rows", [16, 128])
+def test_matmul_all_reduce_matches_the_matmul_then_the_all_reduce(rows):
+    """On 8 TPU chips, bit for bit what `dense_matmul` with the addend and
+    then `all_reduce_shard` give."""
+    devices = jax.devices()
+    if len(devices) < 8 or devices[0].platform != "tpu":
+        pytest.skip("needs 8 TPU chips")
+    from jax.sharding import Mesh
+
+    from vllm_torchtpu.kernels import dense_matmul
+
+    n, k, cols = 8, 1536, 3072
+    mesh = Mesh(np.array(devices[:n]), ("x",))
+    keys = jax.random.split(jax.random.key(0), 3)
+    x = jax.random.normal(keys[0], (n * rows, k), jnp.bfloat16)
+    w = jax.random.normal(keys[1], (cols, k), jnp.bfloat16) / 32
+    addend = jax.random.normal(keys[2], (n * rows, cols), jnp.bfloat16)
+    common = dict(axis_name="x", num_devices=n, collective_id=0)
+
+    def separate(x, w, addend):
+        product = dense_matmul.dense_matmul(x, w, addend)
+        return all_reduce.all_reduce_shard(product, oneshot=False, **common)
+
+    def fused(x, w, addend):
+        return all_reduce.matmul_all_reduce_shard(x, w, addend, **common)
+
+    def run(fn):
+        mapped = jax.shard_map(
+            fn,
+            mesh=mesh,
+            in_specs=(P("x"), P(), P("x")),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+        return np.asarray(jax.jit(mapped)(x, w, addend).astype(jnp.float32))
+
+    want = run(separate)
+    np.testing.assert_array_equal(run(fused), want)

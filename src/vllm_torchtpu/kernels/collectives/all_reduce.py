@@ -45,6 +45,13 @@ VMEM. A tensor over the VMEM budget is reduced in row chunks, one ring pass
 each: it stays in HBM, the first hop of a pass sends from there, and the
 pieces a device adds are loaded into VMEM in the order the steps use them,
 so the loads overlap the hops.
+
+`matmul_all_reduce_shard` computes its two-shot's input, `x @ w.T + addend`
+(a latent MoE's up projection plus its shared expert), in the same kernel.
+The barrier is about a third of a decode all-reduce (3.3 of 10.8 us for a
+`[16, 3072]` bf16 tensor on a v6e-8); each device signals it before the
+matmul and waits after, so its round trip overlaps the matmul, and the
+product goes to the other devices straight from VMEM.
 """
 
 from __future__ import annotations
@@ -70,6 +77,7 @@ _MAX_RING_PIECES = 8
 RING_VMEM_BUDGET = 48 * 1024 * 1024
 _MAX_RING_CHUNKS = 16
 _HBM = pl.BlockSpec(memory_space=pltpu.HBM)
+_NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 _MESH = pl.DeviceIdType.MESH
 
 
@@ -260,6 +268,86 @@ def all_reduce_shard(
         interpret=pltpu.InterpretParams() if interpret else False,
         name=f"all_reduce_{'one' if oneshot else 'two'}shot",
     )(x)
+
+
+def _matmul_kernel(
+    x_ref, w_ref, addend_ref, o_hbm, prod, *scratch, axis_name, n, split
+):
+    me = lax.axis_index(axis_name)
+    barrier = _signal_barrier(me, n)
+    # Rounded as `kernels/dense_matmul.py` rounds a product with an addend:
+    # the bf16 product, then the bf16 sum of it and the addend.
+    out = lax.dot_general(
+        x_ref[...], w_ref[...], _NT, preferred_element_type=jnp.float32
+    ).astype(prod.dtype)
+    prod[...] = (out.astype(jnp.float32) + addend_ref[...].astype(jnp.float32)).astype(
+        prod.dtype
+    )
+    _exchange(
+        prod, o_hbm, *scratch, barrier=barrier, me=me, n=n, oneshot=False, split=split
+    )
+
+
+def matmul_all_reduce_shard(
+    x: jax.Array,
+    w: jax.Array,
+    addend: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    collective_id: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: `x @ w.T + addend` (`x` `[T, K]`, `w` `[D, K]` in
+    vLLM's `[out, in]` layout, `addend` `[T, D]`, all bf16) summed over the
+    `num_devices` of the mesh axis `axis_name` by the two-shot.
+
+    Needs a `two_shot_split` of `[T, D]`. The operands are whole VMEM
+    operands, so XLA can prefetch the weight while earlier ops run.
+    `collective_id` as in `all_reduce_shard`.
+    """
+    n = num_devices
+    rows, cols = addend.shape
+    assert x.shape[0] == rows and w.shape == (cols, x.shape[1]), (
+        x.shape,
+        w.shape,
+        addend.shape,
+    )
+    split = two_shot_split(rows, cols, n)
+    if split is None:
+        raise ValueError(f"two-shot all-reduce cannot split {addend.shape} {n} ways")
+    height, width = rows // split[0], cols // split[1]
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    reduced = _cost_estimate(addend, n, oneshot=False)
+    return pl.pallas_call(
+        functools.partial(_matmul_kernel, axis_name=axis_name, n=n, split=split),
+        out_shape=jax.ShapeDtypeStruct(addend.shape, addend.dtype),
+        cost_estimate=estimate(
+            flops=2 * rows * x.shape[1] * cols + rows * cols + reduced.flops,
+            bytes_accessed=nbytes(x) + nbytes(w) + 2 * nbytes(addend),
+            remote_bytes=reduced.remote_bytes_transferred,
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=[vmem, vmem, vmem],
+            out_specs=_HBM,
+            scratch_shapes=[
+                pltpu.VMEM((rows, cols), addend.dtype),
+                pltpu.VMEM((n, height, width), addend.dtype),
+                pltpu.VMEM((height, width), addend.dtype),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=_vmem_limit(interpret),
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="matmul_all_reduce_twoshot",
+    )(x, w, addend)
 
 
 def _lookup(index: jax.Array, table: tuple[int, ...]) -> jax.Array:
