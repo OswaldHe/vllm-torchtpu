@@ -50,6 +50,8 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.cost_estimate import estimate
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+from vllm_torchtpu.kernels.pow2_div import floor_div as div
+from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
 
 MASK_VALUE = -0.7 * float(jnp.finfo(jnp.float32).max)
 LATENT = 512
@@ -116,12 +118,12 @@ def _raw_nope(ref):
 def raw_key_order(r, n):
     """Token of row `r` of `_raw_rope` and `_raw_nope` on `n` tokens."""
     half = n // 2
-    rr = r % half
-    return 4 * (rr // 2) + 2 * (rr % 2) + r // half
+    rr = mod(r, half)
+    return 4 * div(rr, 2) + 2 * mod(rr, 2) + div(r, half)
 
 
 def _cdiv(a, b):
-    return (a + b - 1) // b
+    return div(a + b - 1, b)
 
 
 def _sink_pattern(sinks_ref, col, heads, rows):
@@ -199,8 +201,8 @@ def _kernel(
         kv_len = seq_lens_ref[s]
         p0 = kv_len - q_len + b * bq
         lo = 0 if window is None else jnp.maximum(p0 - window + 1, 0)
-        j_lo = lo // bkv
-        j_hi = (p0 + nq - 1) // bkv + 1
+        j_lo = div(lo, bkv)
+        j_hi = div(p0 + nq - 1, bkv) + 1
         return q0, nq, p0, kv_len, j_lo, j_hi
 
     def num_blocks(s):
@@ -211,12 +213,12 @@ def _kernel(
 
     def kv_copies(s, j, slot):
         start = j * bkv
-        page = block_tables_ref[s * pages_per_seq + start // page_size]
-        row = page * page_size + start % page_size
+        page = block_tables_ref[s * pages_per_seq + div(start, page_size)]
+        row = page * page_size + mod(start, page_size)
         return (
             copy(nope_flat.at[pl.ds(row, bkv)], kvn_buf.at[slot], sems.at[0, slot]),
             copy(
-                rope_flat.at[pl.ds(row // GROUP, bkv // GROUP)],
+                rope_flat.at[pl.ds(div(row, GROUP), bkv // GROUP)],
                 kvr_buf.at[slot],
                 sems.at[1, slot],
             ),
@@ -341,7 +343,7 @@ def _kernel(
                     mask &= key_row > position - window
                 if use_words:
                     word_lane = lax.broadcasted_iota(jnp.int32, (bq, width), 1)
-                    local_word = col // TOKENS_PER_WORD
+                    local_word = div(col, TOKENS_PER_WORD)
                     value = jnp.zeros((bq, bkv), jnp.int32)
                     for c in range(bkv // TOKENS_PER_WORD):
                         index = j * (bkv // TOKENS_PER_WORD) + c
@@ -353,7 +355,7 @@ def _kernel(
                             keepdims=True,
                         )
                         value = jnp.where(local_word == c, word, value)
-                    mask &= ((value >> ((col % TOKENS_PER_WORD) // GROUP)) & 1) == 1
+                    mask &= ((value >> div(mod(col, TOKENS_PER_WORD), GROUP)) & 1) == 1
                 s = jnp.where(mask[:, None, :], s.reshape(bq, heads, bkv), MASK_VALUE)
                 s = s.reshape(rows, bkv)
 
@@ -486,8 +488,8 @@ def _decode_kernel(
 
     def chunk_copies(slot, k, s=0, c=0):
         start = c * chunk
-        page = block_tables_ref[s * pages_per_seq + start // page_size]
-        row = page * page_size + start % page_size
+        page = block_tables_ref[s * pages_per_seq + div(start, page_size)]
+        row = page * page_size + mod(start, page_size)
         return (
             copy(
                 nope_flat.at[pl.ds(row, chunk)],
@@ -495,7 +497,7 @@ def _decode_kernel(
                 kv_sems.at[0, slot],
             ),
             copy(
-                rope_flat.at[pl.ds(row // GROUP, chunk // GROUP)],
+                rope_flat.at[pl.ds(div(row, GROUP), chunk // GROUP)],
                 kvr_buf.at[slot, pl.ds(k * chunk // GROUP, chunk // GROUP)],
                 kv_sems.at[1, slot],
             ),
@@ -536,7 +538,7 @@ def _decode_kernel(
         def add_request(s, n):
             pos = seq_lens_ref[s] - 1
             lo = 0 if window is None else jnp.maximum(pos - window + 1, 0)
-            c_lo, c_hi = lo // chunk, pos // chunk + 1
+            c_lo, c_hi = div(lo, chunk), div(pos, chunk) + 1
             per_item = bkv // chunk
 
             def add(k, n):
@@ -590,17 +592,17 @@ def _decode_kernel(
             if use_words:
                 words = w_all[row]  # [1, W]
                 word_lane = lax.broadcasted_iota(jnp.int32, (1, width), 1)
-                local_word = col // TOKENS_PER_WORD
+                local_word = div(col, TOKENS_PER_WORD)
                 value = jnp.zeros((1, bkv), jnp.int32)
                 for c in range(bkv // TOKENS_PER_WORD):
-                    index = base // TOKENS_PER_WORD + c
+                    index = div(base, TOKENS_PER_WORD) + c
                     word = jnp.max(
                         jnp.where(word_lane == index, words, jnp.iinfo(jnp.int32).min),
                         axis=1,
                         keepdims=True,
                     )
                     value = jnp.where(local_word == c, word, value)
-                mask &= ((value >> ((col % TOKENS_PER_WORD) // GROUP)) & 1) == 1
+                mask &= ((value >> div(mod(col, TOKENS_PER_WORD), GROUP)) & 1) == 1
             s_ = jnp.where(mask, s_, MASK_VALUE)
             m = jnp.max(s_, axis=1, keepdims=True)
             p = jnp.where(s_ == MASK_VALUE, 0.0, jnp.exp(s_ - m))
