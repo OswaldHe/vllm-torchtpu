@@ -19,8 +19,10 @@ layer and step:
 1. `_pool_kernel` pools every group of 4 tokens that this step completes
    (gated softmax over the members, RMSNorm, RoPE, Hadamard, power-of-two FP8)
    into the paged pool cache. Members from earlier steps come from a per-page
-   tail buffer that holds the request's last incomplete group (at most one per
-   page), so no per-token key cache is kept.
+   tail ring of 8 rows, row `x % 8` holding the key of position `x`, so no
+   per-token key cache is kept. Each step leaves its last 8 positions in the
+   rings: when a speculative window of up to 6 tokens is cut short, the next
+   step starts inside it and still finds the members before its start.
 2. `_select_kernel` scores every complete group before each token,
    `sum_h w_h * relu(q_h . k_g)`, keeps the best `budget` groups by a radix
    select on the scores (ties to the lower index, as `lax.top_k`), adds the
@@ -54,7 +56,12 @@ GROUP = 4
 FP8_MAX = 448.0
 TILE_GROUPS = 16  # pool rows per bf16 (16, 128) tile
 TILE_TOKENS = TILE_GROUPS * GROUP
-TAIL_ROWS = 8  # f32 (8, 128) tile per page; rows 0..3 hold the tail group
+TAIL_ROWS = 8  # f32 (8, 128) ring per page: row x % 8 holds position x
+# The longest step after which the next one may start earlier than its end
+# (a verify window of `1 + num_speculative_tokens` tokens). The next step
+# reads back at most 3 positions before its start, and its start is at most
+# 5 positions before this step's end, so the 8-row ring still holds them.
+MAX_SHORTENED_STEP = 6
 DECODE_ROWS = 8
 _PAD = TILE_TOKENS
 _INT_MIN = np.int32(-(2**31))
@@ -63,7 +70,7 @@ _TWO_PI_LO = np.float32(2 * np.pi - 6.28125)
 _INV_TWO_PI = np.float32(1 / (2 * np.pi))
 _HIGHEST = lax.Precision.HIGHEST
 # Per-request metadata rows (SMEM).
-_Q_START, _P0, _KV, _TAIL_OLD, _TAIL_NEW = range(5)
+_Q_START, _P0, _KV, _TAIL_OLD, _TAIL_NEW, _TAIL_LOW = range(6)
 # Per-tile metadata rows (SMEM).
 _T_REQ, _T_GROUP, _T_PAGE, _T_ROW, _T_FULL = range(5)
 
@@ -160,7 +167,7 @@ def _pool_kernel(
     tiles,  # [max_tiles, 16, 128] bf16
     value_buf,  # [64, 128] f32
     gate_buf,  # [64, 128] f32
-    req_meta,  # SMEM [5, S]
+    req_meta,  # SMEM [6, S]
     tile_meta,  # SMEM [5, max_tiles]
     sems,  # DMA [4]
     *,
@@ -187,8 +194,11 @@ def _pool_kernel(
         req_meta[_Q_START, r] = q_start
         req_meta[_P0, r] = p0
         req_meta[_KV, r] = jnp.where(q_len > 0, kv, p0)
-        req_meta[_TAIL_OLD, r] = page_of(r, div(p0, GROUP) * GROUP)
-        req_meta[_TAIL_NEW, r] = page_of(r, div(kv, GROUP) * GROUP)
+        # The ring of p0's page, and the pages of the step's last 8
+        # positions (`kv - 1` and the first of them in the step).
+        req_meta[_TAIL_OLD, r] = page_of(r, p0)
+        req_meta[_TAIL_NEW, r] = page_of(r, kv - 1)
+        req_meta[_TAIL_LOW, r] = page_of(r, jnp.maximum(p0, kv - TAIL_ROWS))
         g_lo = div(p0, GROUP)
         g_hi = jnp.where(q_len > 0, div(kv, GROUP), g_lo)
 
@@ -215,24 +225,23 @@ def _pool_kernel(
 
         lax.fori_loop(0, n, run, None)
 
-    def has_old_tail(r):
-        return (mod(req_meta[_P0, r], GROUP) != 0) & (
-            req_meta[_KV, r] > req_meta[_P0, r]
-        )
+    def has_tail(r):
+        """A request with tokens this step reads its old ring and writes it
+        back."""
+        return req_meta[_KV, r] > req_meta[_P0, r]
 
-    def has_new_tail(r):
-        return (mod(req_meta[_KV, r], GROUP) != 0) & (
-            req_meta[_KV, r] > req_meta[_P0, r]
-        )
+    def has_low_tail(r):
+        """Its last 8 positions span two pages: both take the new ring."""
+        return has_tail(r) & (req_meta[_TAIL_LOW, r] != req_meta[_TAIL_NEW, r])
 
     def old_tail_copy(r):
         return pltpu.make_async_copy(
             tail_hbm.at[req_meta[_TAIL_OLD, r]], old_tails.at[r], sems.at[0]
         )
 
-    def new_tail_copy(r):
+    def new_tail_copy(r, row=_TAIL_NEW):
         return pltpu.make_async_copy(
-            new_tails.at[r], tail_hbm.at[req_meta[_TAIL_NEW, r]], sems.at[2]
+            new_tails.at[r], tail_hbm.at[req_meta[row, r]], sems.at[2]
         )
 
     def tile_slice(i):
@@ -247,7 +256,7 @@ def _pool_kernel(
 
     # 2. Reads: the old tails and the partly-covered pool tiles.
     def start_tail(r):
-        @pl.when(has_old_tail(r))
+        @pl.when(has_tail(r))
         def _():
             old_tail_copy(r).start()
 
@@ -265,7 +274,7 @@ def _pool_kernel(
     stage[pl.ds(_PAD, tokens), :] = keys_ref[...].astype(jnp.float32)
 
     def wait_tail(r):
-        @pl.when(has_old_tail(r))
+        @pl.when(has_tail(r))
         def _():
             old_tail_copy(r).wait()
 
@@ -287,12 +296,15 @@ def _pool_kernel(
     key_norm = pick_row(norm_ref[...], idx_ref[3])
 
     def tail_rows(r, n):
-        """`[n, 128]` rows, row `i` holding member `i % 4` of the old tail."""
+        """`[n, 128]` rows, row `i` holding member `i % 4` of p0's group
+        (ring rows 0..3 or 4..7 by the group's parity)."""
         old = old_tails[r]
+        odd = mod(div(req_meta[_P0, r], GROUP), 2) == 1
         row = mod(lax.broadcasted_iota(jnp.int32, (n, DIM), 0), GROUP)
         out = jnp.zeros((n, DIM), jnp.float32)
         for m in range(GROUP):
-            out = jnp.where(row == m, old[m : m + 1, :], out)
+            member = jnp.where(odd, old[GROUP + m : GROUP + m + 1], old[m : m + 1])
+            out = jnp.where(row == m, member, out)
         return out
 
     def build_tile(i):
@@ -338,30 +350,47 @@ def _pool_kernel(
 
     each(num_tiles, build_tile)
 
-    # 4. Each request's new tail: its last incomplete group.
+    # 4. Each request's new ring: row `x % 8` holds position `x` of
+    # `[kv - 8, kv)`, from this step's keys or, before p0, the old ring. The
+    # same rows go to both pages those positions span: in each page, the rows
+    # of positions in the other page are never read back.
     tail_row = lax.broadcasted_iota(jnp.int32, (TAIL_ROWS, DIM), 0)
 
     def build_tail(r):
-        @pl.when(has_new_tail(r))
+        @pl.when(has_tail(r))
         def _():
             q_start, p0, kv = req_meta[_Q_START, r], req_meta[_P0, r], req_meta[_KV, r]
-            start = div(kv, GROUP) * GROUP
-            window = stage[pl.ds(_PAD + q_start - p0 + start, TAIL_ROWS), :]
-            old = tail_rows(r, TAIL_ROWS)
-            new_tails[r] = jnp.where(start + tail_row < p0, old, window)
+            last = div(kv - 1, TAIL_ROWS) * TAIL_ROWS
+            base = _PAD + q_start - p0 + last
+            newer = last + tail_row < kv
+            window = jnp.where(
+                newer,
+                stage[pl.ds(base, TAIL_ROWS), :],
+                stage[pl.ds(base - TAIL_ROWS, TAIL_ROWS), :],
+            )
+            position = jnp.where(newer, last, last - TAIL_ROWS) + tail_row
+            new_tails[r] = jnp.where(position < p0, old_tails[r], window)
 
     each(num_seqs, build_tail)
 
     # 5. Writes.
     def start_write_tail(r):
-        @pl.when(has_new_tail(r))
+        @pl.when(has_tail(r))
         def _():
             new_tail_copy(r).start()
 
+        @pl.when(has_low_tail(r))
+        def _():
+            new_tail_copy(r, _TAIL_LOW).start()
+
     def wait_write_tail(r):
-        @pl.when(has_new_tail(r))
+        @pl.when(has_tail(r))
         def _():
             new_tail_copy(r).wait()
+
+        @pl.when(has_low_tail(r))
+        def _():
+            new_tail_copy(r, _TAIL_LOW).wait()
 
     each(num_seqs, start_write_tail)
     each(num_tiles, lambda i: tile_write(i).start())
@@ -390,8 +419,9 @@ def update_pool(
     """Pool the groups this step completes; returns (tail, pool) caches.
 
     Args:
-        tail_cache: `[pages, 8, 128]` f32; rows 0..3 of a page hold the
-            members seen so far of the incomplete group in that page.
+        tail_cache: `[pages, 8, 128]` f32 rings: row `x % 8` of a page
+            holds the key of position `x` among the last 8 positions that a
+            step wrote in that page.
         pool_cache: `[pages, page_size // 4, 128]` bf16 pooled keys
             (dequantized FP8).
         token_keys: `[T, 128]` bf16 normalized token keys.
@@ -474,7 +504,7 @@ def update_pool(
                 pltpu.VMEM((max_tiles, TILE_GROUPS, DIM), jnp.bfloat16),
                 pltpu.VMEM((TILE_TOKENS, DIM), jnp.float32),
                 pltpu.VMEM((TILE_TOKENS, DIM), jnp.float32),
-                pltpu.SMEM((5, num_slots), jnp.int32),
+                pltpu.SMEM((6, num_slots), jnp.int32),
                 pltpu.SMEM((5, max_tiles), jnp.int32),
                 pltpu.SemaphoreType.DMA((4,)),
             ],

@@ -17,7 +17,9 @@ The reference follows upstream vLLM's `hy_v4_flash` Triton kernels one token
 at a time: butterfly FWHT, per-group pooling from the full key history, a
 scan over the visible groups and an explicit tail. The kernels run over
 several steps of mixed decode and prefill chunks, so groups complete across
-step boundaries and the tail buffer carries members between steps.
+step boundaries and the tail buffer carries members between steps. Speculative
+verify windows that are cut short restart the next step inside the window,
+with other keys at the rejected positions.
 """
 
 import functools
@@ -48,6 +50,15 @@ PLANS = [
     [(0, 5), (5, 70), (70, 71), (71, 72), (72, 73)],
     [(0, 130), (130, 131), (131, 530), (530, 531), (531, 532)],
     [(0, 3), (3, 4), (4, 5), (5, 6), (6, 7)],
+]
+# Per request and step: the positions of a verify window of up to 6 tokens and
+# where the next step starts (the accepted end). The window cut short before
+# each member of a group, across the page boundary at 512 and back before it.
+SPEC_PLANS = [
+    [(0, 37, 37), (37, 43, 38), (38, 44, 44), (44, 50, 46), (46, 52, 49)],
+    [(0, 505, 505), (505, 511, 507), (507, 513, 509), (509, 515, 515), (515, 521, 516)],
+    [(0, 6, 6), (6, 12, 7), (7, 13, 8), (8, 14, 10), (10, 16, 11)],
+    [(0, 3, 3), (3, 4, 4), (4, 10, 5), (5, 11, 11), (11, 12, 12)],
 ]
 
 
@@ -129,14 +140,27 @@ def _in_stack(entry, index, rng):
 
 @pytest.mark.parametrize("group_topk", [6, 64])
 def test_indexpool_matches_reference_over_steps(group_topk):
+    _check_steps([[(a, b, b) for a, b in plan] for plan in PLANS], group_topk)
+
+
+@pytest.mark.parametrize("group_topk", [6, 64])
+def test_indexpool_restarts_inside_shortened_windows(group_topk):
+    shortened = [b - a for plan in SPEC_PLANS for a, b, end in plan if end < b]
+    assert max(shortened) <= indexpool.MAX_SHORTENED_STEP
+    _check_steps(SPEC_PLANS, group_topk)
+
+
+def _check_steps(plans, group_topk):
+    """Run each step of `plans` (`(start, end, next start)` per request) and
+    compare the pool and the selection with the reference over the keys the
+    step sees: the final keys before the next start, others after it."""
     # Compiled on a TPU, emulated elsewhere.
     interpret = jax.default_backend() != "tpu"
     rng = np.random.default_rng(0)
     w = rng.normal(size=(256, 128)).astype(np.float32) * 0.1
     ape = rng.normal(size=(RATIO, 128)).astype(np.float32)
     norm = rng.normal(size=128).astype(np.float32)
-    keys = [_bf16(rng.normal(size=(plan[-1][1], 128))) for plan in PLANS]
-    ref_keys = [_ref_keys(k, w, ape, norm) for k in keys]
+    keys = [_bf16(rng.normal(size=(plan[-1][1], 128))) for plan in plans]
     stacks = (
         _in_stack(w[:128], VALUE_AT, rng),
         _in_stack(w[128:], GATE_AT, rng),
@@ -144,20 +168,27 @@ def test_indexpool_matches_reference_over_steps(group_topk):
         _in_stack(norm, NORM_AT, rng),
         jnp.asarray([VALUE_AT, GATE_AT, APE_AT, NORM_AT], jnp.int32),
     )
-    pages = rng.permutation(PAGES)[: len(PLANS) * PAGES_PER_SEQ]
-    tables = pages.reshape(len(PLANS), PAGES_PER_SEQ)
+    pages = rng.permutation(PAGES)[: len(plans) * PAGES_PER_SEQ]
+    tables = pages.reshape(len(plans), PAGES_PER_SEQ)
     tail = jnp.zeros((PAGES, indexpool.TAIL_ROWS, 128), jnp.float32)
     pool = jnp.zeros((PAGES, PAGE // RATIO, 128), jnp.bfloat16)
-    for step in range(len(PLANS[0])):
-        chunks = [plan[step] for plan in PLANS]
+    for step in range(len(plans[0])):
+        chunks = [plan[step] for plan in plans]
+        # The keys this step sees: rejected positions get other keys.
+        seen = []
+        for i, (a, b, end) in enumerate(chunks):
+            k = keys[i][:b].copy()
+            k[end:b] = _bf16(rng.normal(size=(b - end, 128)))
+            seen.append(k)
+        ref_keys = [_ref_keys(k, w, ape, norm) for k in seen]
         # Decodes first, as the runner orders them.
-        order = sorted(range(len(PLANS)), key=lambda i: chunks[i][1] - chunks[i][0] > 1)
+        order = sorted(range(len(plans)), key=lambda i: chunks[i][1] - chunks[i][0] > 1)
         num_decodes = sum(chunks[i][1] - chunks[i][0] == 1 for i in order)
         seq_lens = np.zeros(SLOTS, np.int32)
         starts = np.zeros(SLOTS + 1, np.int32)
         block_tables = np.zeros((SLOTS, PAGES_PER_SEQ), np.int32)
         for j, i in enumerate(order):
-            a, b = chunks[i]
+            a, b, _ = chunks[i]
             starts[j + 1] = starts[j] + b - a
             seq_lens[j] = b
             block_tables[j] = tables[i]
@@ -168,8 +199,8 @@ def test_indexpool_matches_reference_over_steps(group_topk):
         hw = rng.normal(size=(num_tokens, HEADS)).astype(np.float32)
         token_keys = np.zeros((num_tokens, 128), np.float32)
         for j, i in enumerate(order):
-            a, b = chunks[i]
-            token_keys[starts[j] : starts[j + 1]] = keys[i][a:b]
+            a, b, _ = chunks[i]
+            token_keys[starts[j] : starts[j + 1]] = seen[i][a:b]
         meta = (
             jnp.asarray(seq_lens),
             jnp.asarray(block_tables.reshape(-1)),
@@ -199,7 +230,7 @@ def test_indexpool_matches_reference_over_steps(group_topk):
         words = np.asarray(words)
         pooled = np.asarray(pool.astype(jnp.float32))
         for j, i in enumerate(order):
-            a, b = chunks[i]
+            a, b, _ = chunks[i]
             for g in range(b // RATIO):
                 got = pooled[tables[i][g * 4 // PAGE], g % (PAGE // RATIO)]
                 want = ref_keys[i][g]
