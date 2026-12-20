@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.hy_v4_flash import hc
 
 HC, DIM, TOKENS = 4, 384, 40
@@ -229,3 +230,34 @@ def test_stacks_go_straight_to_the_kernel(add):
     (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", text)
     for arg in stack_args:
         assert f"%arg{arg}" in operands.split(", "), (arg, operands)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("add", [False, True], ids=["mix", "norm_add_mix"])
+def test_hc_mix_estimates_three_gate_passes_and_its_streams(add):
+    f32, bf16 = jnp.float32, jnp.bfloat16
+    width, gates = HC * DIM, 2 * HC
+    args = [
+        jnp.zeros((TOKENS, width), bf16),
+        jnp.zeros((TOKENS, DIM), bf16) if add else None,
+        jnp.zeros((TOKENS, HC), f32) if add else None,
+        jnp.zeros((gates, width), f32),
+        jnp.zeros((2, LAYERS), f32),
+        jnp.zeros((gates, LAYERS), f32),
+        jnp.zeros((LAYERS, DIM), bf16),
+        jnp.zeros((4 if add else 3,), jnp.int32),
+        jnp.zeros((LAYERS, DIM), bf16) if add else None,
+    ]
+    kw = dict(hc_rms_eps=EPS, hc_eps=HC_EPS, magnitude=MAGNITUDE, norm_eps=EPS)
+    got = kernel_cost_estimates(
+        lambda *a: hc.hc_mix(*a[:8], out_norm_weight=a[8], **kw), *args
+    )["hy4_flash_hc_add_mix" if add else "hy4_flash_hc_mix"]
+    # The gates (three bf16 passes) and the reduction; the add of `out`.
+    assert got["flops"] == 6 * TOKENS * width * gates + (4 + 2 * add) * TOKENS * width
+    assert got["transcendentals"] == TOKENS * (gates + 2 + add)
+    gate_bytes = 4 * (gates * width + 2 * LAYERS + gates * LAYERS) + 2 * 16 * DIM
+    outputs = TOKENS * (2 * DIM + 4 * HC)  # x and post
+    want = 4 * len(args[7]) + 2 * TOKENS * width + gate_bytes + outputs
+    if add:  # out and post in, the streams out, the out norm's tile
+        want += 2 * TOKENS * DIM + 4 * TOKENS * HC + 2 * TOKENS * width + 2 * 16 * DIM
+    assert got["bytes_accessed"] == want

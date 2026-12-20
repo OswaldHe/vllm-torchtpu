@@ -19,6 +19,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 
+from tests.utils.cost_estimates import kernel_cost_estimates
 from vllm_torchtpu.kernels.hy_v4_flash import engram
 
 HC, DIM, HEADS, HEAD_DIM, TOKENS = 4, 256, 2, 96, 40
@@ -144,3 +145,48 @@ def test_engram_update_matches_reference(live_all):
         # Tokens without buckets only get the previous block's output.
         dead = want.reshape(TOKENS, HC, DIM)[::3]
         np.testing.assert_array_equal(got.reshape(TOKENS, HC, DIM)[::3], dead)
+
+
+@pytest.mark.tpu_test
+def test_engram_estimates_the_projection_and_the_update():
+    bf16, width, out_width = jnp.bfloat16, HEADS * HEAD_DIM, (HC + 1) * DIM
+    got = kernel_cost_estimates(
+        lambda *a: engram.engram_project(*a, head_dim=HEAD_DIM, eps=EPS),
+        jnp.zeros((TOKENS, width), bf16),
+        jnp.zeros((LAYERS, width), bf16),
+        jnp.zeros((width, out_width), bf16),
+        jnp.zeros((3, HC + 1, DIM), bf16),
+        jnp.zeros((2,), jnp.int32),
+    )["hy4_flash_engram_project"]
+    assert got["flops"] == 2 * TOKENS * width * out_width
+    assert got["transcendentals"] == TOKENS * HEADS
+    # Rows, weight and output; the lookup norm's tile and one bias entry.
+    assert (
+        got["bytes_accessed"]
+        == 8
+        + 2 * (TOKENS * width + width * out_width + TOKENS * out_width + 16 * width)
+        + 2 * out_width
+    )
+
+    stack = jnp.zeros((LAYERS, HC, DIM), bf16)
+    got = kernel_cost_estimates(
+        lambda *a: engram.engram_update(*a, eps=EPS, out_norm_eps=NORM_EPS),
+        jnp.zeros((TOKENS, HC * DIM), bf16),
+        jnp.zeros((TOKENS, DIM), bf16),
+        jnp.zeros((TOKENS, HC), jnp.float32),
+        jnp.zeros((LAYERS, DIM), bf16),
+        jnp.zeros((TOKENS, out_width), bf16),
+        jnp.zeros((TOKENS,), bf16),
+        stack,
+        stack,
+        stack,
+        jnp.zeros((LAYERS, DIM), bf16),
+        jnp.zeros((5,), jnp.int32),
+    )["hy4_flash_engram_update"]
+    assert got["flops"] == 12 * TOKENS * HC * DIM
+    assert got["transcendentals"] == TOKENS * (4 * HC + 2)
+    # The streams in and out, out, post, proj and live; the gamma and out
+    # norm tiles; the layer's three [hc, d] entries.
+    streams = 2 * TOKENS * (2 * HC * DIM + DIM + out_width + 1) + 4 * TOKENS * HC
+    weights = 2 * 2 * 16 * DIM + 3 * 2 * HC * DIM
+    assert got["bytes_accessed"] == 20 + streams + weights

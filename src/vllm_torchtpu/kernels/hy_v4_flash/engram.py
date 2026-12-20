@@ -48,8 +48,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
-from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 
 _NN = (((1,), (0,)), ((), ()))  # x [m, k] . w [k, n]
 _BLOCK_TOKENS = 64
@@ -135,6 +136,15 @@ def engram_project(
     assert indices.shape == (2,) and indices.dtype == jnp.int32, indices
     block = min(block_tokens, num_tokens)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out_shape = jax.ShapeDtypeStruct((num_tokens, out_width), rows.dtype)
+    # The projection; one rsqrt per token and head; the bias entry once.
+    cost = estimate(
+        flops=2 * num_tokens * width * out_width,
+        transcendentals=num_tokens * (width // head_dim),
+        bytes_accessed=nbytes(indices, rows, weight, out_shape)
+        + row_block_bytes(lookup_norm)
+        + nbytes(bias) // bias.shape[0],
+    )
     return pl.pallas_call(
         functools.partial(_project_kernel, eps=eps, head_dim=head_dim),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -148,7 +158,8 @@ def engram_project(
             ],
             out_specs=pl.BlockSpec((block, out_width), lambda i, idx: (i, 0)),
         ),
-        out_shape=jax.ShapeDtypeStruct((num_tokens, out_width), rows.dtype),
+        out_shape=out_shape,
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
@@ -270,6 +281,21 @@ def engram_update(
         _entry_spec(hc_scale, 3),
         row_spec(gamma, lambda i, idx: idx[4]),
     ]
+    out_shape = jax.ShapeDtypeStruct(hidden.shape, hidden.dtype)
+    # About ten VPU operations per stream value (two RMS norms, the key and
+    # query product, the gated add) and two more with `out` added; per token
+    # and stream two rsqrt, a sqrt and a sigmoid, and the value's rsqrt.
+    flops = (10 + 2 * add) * num_tokens * width
+    transcendentals = num_tokens * (4 * hc + 1 + (out_norm is not None))
+    tiles = [row_block_bytes(w) for w in (gamma, out_norm) if w is not None]
+    entries = [nbytes(w) // w.shape[0] for w in (key_norm, query_norm, hc_scale)]
+    cost = estimate(
+        flops=flops,
+        transcendentals=transcendentals,
+        bytes_accessed=nbytes(indices, hidden, out, post, proj, live, out_shape)
+        + sum(tiles)
+        + sum(entries),
+    )
     return pl.pallas_call(
         functools.partial(
             _update_kernel,
@@ -285,7 +311,8 @@ def engram_update(
             in_specs=specs,
             out_specs=rows(width),
         ),
-        out_shape=jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
+        out_shape=out_shape,
+        cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),

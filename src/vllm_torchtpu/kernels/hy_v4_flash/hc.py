@@ -48,8 +48,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
-from vllm_torchtpu.kernels.layer_stacks import pick_row, row_spec
+from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 
 DEFAULT_BLOCK_TOKENS = 64
 
@@ -248,6 +249,14 @@ def hc_mix(
         vmem_limit_bytes=scoped_vmem_limit(interpret=interpret),
     )
     mode = pltpu.InterpretParams() if interpret else False
+    # The gate matmul against hc_fn's three bf16 parts; per stream value a
+    # multiply-add for the sum of squares and one for the reduction; per
+    # token a sigmoid per gate and the two rsqrt.
+    flops = 2 * tokens * width * 3 * two_hc + 4 * tokens * width
+    transcendentals = tokens * (two_hc + 2)
+    params_bytes = nbytes(
+        indices, hidden, hc_fn, scale, base, x_shape, post_shape
+    ) + row_block_bytes(norm_weight)
     if out is not None:
         assert post is not None
         out_params = []
@@ -259,6 +268,15 @@ def hc_mix(
             out_params = [out_norm_weight]
             out_specs = [row_spec(out_norm_weight, lambda t, idx: idx[3])]
             out_eps = out_norm_eps
+        streams = jax.ShapeDtypeStruct((tokens, width), hidden.dtype)
+        # Plus the multiply-add of `out` into each stream, and its RMSNorm.
+        cost = estimate(
+            flops=flops + 2 * tokens * width,
+            transcendentals=transcendentals + (out_norm_weight is not None) * tokens,
+            bytes_accessed=params_bytes
+            + nbytes(out, post_shape, streams)
+            + sum(row_block_bytes(w) for w in out_params),
+        )
         new_hidden, x, new_post = pl.pallas_call(
             functools.partial(_add_mix_kernel, out_norm_eps=out_eps, **kw),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -273,11 +291,8 @@ def hc_mix(
                 ],
                 out_specs=[rows(width), rows(dim), rows(hc)],
             ),
-            out_shape=[
-                jax.ShapeDtypeStruct((tokens, width), hidden.dtype),
-                x_shape,
-                post_shape,
-            ],
+            out_shape=[streams, x_shape, post_shape],
+            cost_estimate=cost,
             compiler_params=compiler_params,
             interpret=mode,
             name="hy4_flash_hc_add_mix",
@@ -302,6 +317,9 @@ def hc_mix(
             out_specs=[rows(dim), rows(hc)],
         ),
         out_shape=[x_shape, post_shape],
+        cost_estimate=estimate(
+            flops=flops, transcendentals=transcendentals, bytes_accessed=params_bytes
+        ),
         compiler_params=compiler_params,
         interpret=mode,
         name="hy4_flash_hc_mix",
