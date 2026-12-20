@@ -321,6 +321,26 @@ def test_score_correction_bias_is_fp32_under_bf16_default_dtype(
     torch.testing.assert_close(bias.data, loaded, rtol=0, atol=0)
 
 
+def test_the_gate_is_named_to_placement_before_the_experts_are_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate scores the hidden states outside the runner, so the layer
+    names it to the static placement, under its routed experts' name, before
+    building them: the runner's constructor places the layer."""
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    monkeypatch.setattr(expert_placement, "_OUTER_GATES", {})
+    named = {}
+
+    def fake_fused_moe(**kwargs):
+        named.update(expert_placement._OUTER_GATES)
+        return SimpleNamespace(routed_experts=None)
+
+    layer = _build_moe(monkeypatch, fake_fused_moe)
+    assert list(named) == ["model.layers.1.moe.experts"]
+    assert named["model.layers.1.moe.experts"] is layer.gate
+
+
 def test_forward_routes_full_width_logits_to_the_experts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

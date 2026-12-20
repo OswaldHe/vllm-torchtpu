@@ -28,6 +28,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import make_latent_projection
 from vllm_torchtpu.layers.adapter.moe_hierarchical import (
     hierarchical_moe_parallel_config,
@@ -199,6 +200,9 @@ class LatentMoE(nn.Module):
             padded_intermediate_size = min_intermediate_per_partition * moe_tp_size
 
         is_situ = hidden_act == "situ"
+        # The gate reads the hidden states, outside the runner (see
+        # `forward`): a static placement renumbers it from here.
+        expert_placement.register_outer_gate(f"{prefix}.experts", self.gate)
         # Under TPU_MOE_HIERARCHICAL_EP this builds the routed experts
         # with expert parallelism between chips and tensor parallelism
         # within one chip, instead of vLLM's flat all-experts-per-device EP.
