@@ -43,6 +43,7 @@ import torch
 import torch.nn.functional as F
 from vllm.forward_context import set_forward_context
 
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.hy_v4_flash.indexpool import mask_words
 from vllm_torchtpu.layers.adapter import token_padding
@@ -260,6 +261,9 @@ class DFlyProposer(DFlashProposer):
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.vllm_config
             ),
+            # A trace per bucket: the all-reduces take the model's Pallas
+            # kernels, which pick theirs by the token count.
+            shape_variants.static_token_count(),
         ):
             return self._tpu_draft_and_sample(
                 input_ids, positions, hidden, words, bonus

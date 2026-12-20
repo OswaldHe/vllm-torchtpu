@@ -735,3 +735,21 @@ def test_precompile_backbone_trace_first_env_guards(
         else:
             assert dummy_runs == [16, 32]
             assert compiled_batches == []
+
+
+def test_static_token_count_lets_compiled_calls_branch():
+    """Compiled calls branch on the token count only under
+    `static_token_count`, and flipping it re-traces."""
+
+    def branch(x):
+        if shape_variants.can_branch_on_token_count():
+            return x + 1
+        return x
+
+    compiled = torch.compile(branch, backend="eager", fullgraph=True, dynamic=False)
+    x = torch.zeros(4)
+    assert compiled(x).sum() == 0
+    with shape_variants.static_token_count():
+        assert compiled(x).sum() == 4
+    assert compiled(x).sum() == 0
+    assert shape_variants.can_branch_on_token_count()  # eagerly
