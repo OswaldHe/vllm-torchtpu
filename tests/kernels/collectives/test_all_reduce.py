@@ -17,11 +17,19 @@ The check runs in a subprocess: the CPU device count is fixed when JAX
 starts, and the rest of the session expects one CPU device.
 """
 
+import functools
 import os
 import subprocess
 import sys
 
+import jax
+import jax.numpy as jnp
 import pytest
+from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+from jax.sharding import PartitionSpec as P
+
+from tests.utils.cost_estimates import kernel_cost_estimates
+from vllm_torchtpu.kernels.collectives import all_reduce
 
 _CHECK = """
 import functools
@@ -141,3 +149,39 @@ def test_all_reduce_matches_sum():
         timeout=900,
     )
     assert result.returncode == 0, result.stderr[-4000:]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "name", "sends", "summed", "reads"),
+    [
+        # The whole tensor to each of the 7 others, all of it summed.
+        (dict(oneshot=True), "all_reduce_oneshot", 7, 1, 8),
+        # 7/8 of it out to scatter and again to gather, 1/8 of it summed.
+        (dict(oneshot=False), "all_reduce_twoshot", 7 / 4, 1 / 8, 1),
+        (dict(ring=(0, 2, 4, 6, 7, 5, 3, 1)), "all_reduce_ring", 7 / 4, 1 / 8, 1),
+    ],
+)
+def test_all_reduce_estimates_its_sends(kernel, name, sends, summed, reads):
+    """Lowered for 8 TPU chips on any backend: an abstract mesh."""
+    n, rows, cols = 8, 16, 2048
+    fn = all_reduce.all_reduce_shard if "oneshot" in kernel else None
+    fn = functools.partial(
+        fn or all_reduce.all_reduce_ring_shard,
+        axis_name="x",
+        num_devices=n,
+        collective_id=0,
+        **kernel,
+    )
+    tpu = AbstractDevice("TPU v6 lite", n, "tpu")
+    mesh = AbstractMesh((n,), ("x",), abstract_device=tpu)
+    x = jax.ShapeDtypeStruct(
+        (n * rows, cols), jnp.bfloat16, sharding=NamedSharding(mesh, P("x"))
+    )
+    run = jax.shard_map(
+        fn, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
+    )
+    got = kernel_cost_estimates(run, x, mesh=mesh)[name]
+    size = rows * cols  # one device's tensor
+    assert got["flops"] == round((n - 1) * summed * size)
+    assert got["remote_bytes_transferred"] == round(sends * 2 * size)
+    assert got["bytes_accessed"] == (reads + 1) * 2 * size

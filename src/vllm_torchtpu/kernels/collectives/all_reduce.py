@@ -58,6 +58,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives import util
+from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 
 _LANES = 128
 # bf16 rows of one (16, 128) tile: a two-shot block starts on one.
@@ -78,6 +79,22 @@ def _vmem_limit(interpret: bool) -> int | None:
     if interpret:
         return None
     return pltpu.get_tpu_info().vmem_capacity_bytes // 2
+
+
+def _cost_estimate(x: jax.Array, n: int, *, oneshot: bool) -> pl.CostEstimate:
+    """A one-shot device sums all `n` copies of `x`, reads `x` for itself
+    and for each of the `n - 1` devices it sends it to. A two-shot or ring
+    device sums its `1 / n` of them, and sends `(n - 1) / n` of `x` to
+    scatter and as much to gather."""
+    if oneshot:
+        summed, reads, sends = x.size, n, n - 1
+    else:
+        summed, reads, sends = x.size / n, 1, 2 * (n - 1) / n
+    return estimate(
+        flops=(n - 1) * summed,
+        bytes_accessed=(reads + 1) * nbytes(x),  # and the output
+        remote_bytes=sends * nbytes(x),
+    )
 
 
 def _wait(ref, sem) -> None:
@@ -199,6 +216,7 @@ def all_reduce_shard(
             _kernel, axis_name=axis_name, n=n, oneshot=oneshot, split=split
         ),
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        cost_estimate=_cost_estimate(x, n, oneshot=oneshot),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(1,),
@@ -437,6 +455,7 @@ def all_reduce_ring_shard(
             chunks=chunks,
         ),
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        cost_estimate=_cost_estimate(x, n, oneshot=False),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(1,),
