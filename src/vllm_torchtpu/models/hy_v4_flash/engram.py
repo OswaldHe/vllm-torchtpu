@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hy4-Flash Engram: frozen hashed n-gram embeddings, host-offloaded.
+"""Hy4-Flash Engram: frozen hashed n-gram embeddings in pinned host memory.
 
 Upstream vLLM's `hy_v4_flash/common/engram*.py` semantics:
 
@@ -28,22 +28,27 @@ Upstream vLLM's `hy_v4_flash/common/engram*.py` semantics:
   all-reduce of the projection.
 
 The tables do not fit in HBM, so each TP rank keeps its heads' rows (the
-upstream `head_range` split) in host memory. Before each forward the runner
-hook (`hooks.py`) hashes the step's tokens on the host, gathers the rows and
-copies them to a device buffer that the compiled forward reads.
+upstream `head_range` split) in pinned host memory, where the TensorCore's
+DMAs read them (`kernels/hy_v4_flash/engram_gather.py`). The hash is split so
+that no step waits for the token the previous step sampled: before each
+forward the runner hook (`hooks.py`) XORs the terms of the older positions of
+every n-gram on the host (`EngramHasher.partials`), and the forward adds the
+newest token's term from a device table and takes the moduli.
 """
 
 from __future__ import annotations
 
-import ctypes
 import functools
-import mmap
-import platform
 from collections.abc import Sequence
 
 import jax
 import numpy as np
 import torch
+
+# Registers `torch.ops.ao` (activation offloading): `ao.offload` puts a
+# compiled program's output in pinned host memory, and the source of an
+# `ao.reload` is a pinned host input of its program.
+import torch._functorch._activation_offloading.offload_ops  # noqa: F401
 from torch import nn
 from torch.tpu import pallas
 from vllm.distributed import (
@@ -53,16 +58,11 @@ from vllm.distributed import (
 )
 
 from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
-from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
-from vllm_torchtpu.worker import cpu_pinning
-
-logger = init_logger(__name__)
 
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
-_MPOL_PREFERRED = 1
-_SYS_MBIND = {"x86_64": 237, "aarch64": 235}
 
 
 def head_range(sizes: Sequence[int], tp: int, rank: int) -> tuple[int, int]:
@@ -195,85 +195,53 @@ class EngramHasher:
         return out
 
 
-def node_local_buffer(nbytes: int) -> mmap.mmap:
-    """Anonymous host memory placed on the NUMA node of this worker's chip.
+@functools.cache
+def _to_host():
+    """A compiled `[tiles, 8, 128]` device array -> `[8, tiles * 128]` copy in
+    pinned host memory (`engram_gather`'s table layout)."""
 
-    The explicit memory policy also keeps the kernel's automatic NUMA
-    balancing, which moves only pages under the default policy, from
-    migrating the pages while the hook gathers from them: on a v6e-8 such
-    migrations stalled one rank's prefill gathers for up to 100 ms.
-    Without a single chip node, or off Linux, the memory keeps the default
-    policy.
-    """
-    buf = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    nodes = {node for node, _ in cpu_pinning.my_chip_devices() if node >= 0}
-    nr = _SYS_MBIND.get(platform.machine())
-    if len(nodes) != 1 or nr is None or nbytes == 0:
-        return buf
-    (node,) = nodes
-    mask = ctypes.c_ulong(1 << node)
-    libc = ctypes.CDLL(None, use_errno=True)
-    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-    # mbind(addr, len, mode, nodemask, maxnode, flags), before the first touch.
-    if libc.syscall(
-        nr,
-        ctypes.c_void_p(addr),
-        ctypes.c_ulong(nbytes),
-        _MPOL_PREFERRED,
-        ctypes.byref(mask),
-        ctypes.c_ulong(64),
-        0,
-    ):
-        logger.warning_once(
-            "Hy4-Flash: mbind of the Engram tables failed (errno %d)",
-            ctypes.get_errno(),
-        )
-    return buf
+    def move(tiles: torch.Tensor) -> torch.Tensor:
+        return torch.ops.ao.offload(tiles.transpose(0, 1).reshape(8, -1))
+
+    return torch.compile(move, backend="tpu", fullgraph=True, dynamic=False)
 
 
 class HostEngramTable:
-    """One Engram layer's local table rows in host memory."""
+    """One Engram layer's local hash heads, each head's rows in pinned host
+    memory as `engram_gather` tiles."""
 
-    def __init__(self, sizes: Sequence[int], dim: int) -> None:
+    def __init__(self, sizes: Sequence[int], dim: int, heads_per_order: int) -> None:
         tp = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(
             sizes, tp, get_tensor_model_parallel_rank()
         )
-        self.vocab_start = int(sum(sizes[: self.head_start]))
-        self.vocab_end = int(sum(sizes[: self.head_end]))
-        self.num_embeddings = int(sum(sizes))
+        offsets = np.cumsum([0, *sizes]).tolist()
+        heads = range(self.head_start, self.head_end)
+        self.primes = tuple(int(sizes[h]) for h in heads)
+        self.row_starts = tuple(int(offsets[h]) for h in heads)
+        # Each head's n-gram order: 0 for 2-grams, 1 for 3-grams.
+        self.orders = tuple(h // heads_per_order for h in heads)
+        self.num_embeddings = int(offsets[-1])
         self.dim = dim
-        self.rows: torch.Tensor | None = None
-        self._rows_np: np.ndarray | None = None
-        self._buffer: mmap.mmap | None = None
 
     @property
     def num_local_heads(self) -> int:
         return self.head_end - self.head_start
 
-    def load(self, value: torch.Tensor) -> None:
+    def load(self, value: torch.Tensor, tiles: int, device: torch.device):
+        """Each local head's rows of the checkpoint's `[rows, dim]` bf16 table,
+        `tiles` host tiles per head (at least the head's)."""
         if tuple(value.shape) != (self.num_embeddings, self.dim):
             raise ValueError(f"Invalid Engram table shape {tuple(value.shape)}")
         if value.dtype != torch.bfloat16:
             raise ValueError(f"Only bf16 Engram tables are supported: {value.dtype}")
-        local = value[self.vocab_start : self.vocab_end]
-        self._buffer = node_local_buffer(local.numel() * local.element_size())
-        self.rows = torch.frombuffer(self._buffer, dtype=local.dtype).view(local.shape)
-        self.rows.copy_(local)
-        self._rows_np = None
-
-    def gather(self, buckets: np.ndarray, out: torch.Tensor) -> None:
-        """Rows of `buckets` (`[T, all heads]`) for the local heads into
-        `out` (`[T, local_heads * dim]`, host); missing rows are zero."""
-        assert self.rows is not None
-        if self._rows_np is None:
-            # NumPy has no bf16: move the rows as their int16 bit patterns.
-            self._rows_np = self.rows.view(torch.int16).numpy()
-        local = buckets[:, self.head_start : self.head_end]
-        found = local >= 0
-        rows = self._rows_np[np.where(found, local - self.vocab_start, 0)]
-        rows[~found] = 0
-        out.view(torch.int16).numpy()[:] = rows.reshape(local.shape[0], -1)
+        tables = []
+        for start, prime in zip(self.row_starts, self.primes):
+            # Two bf16 values a 32-bit word: the tiles hold words.
+            words = value[start : start + prime].view(torch.int32).numpy()
+            packed = torch.from_numpy(engram_gather.pack_tiles(words, tiles))
+            tables.append(_to_host()(packed.to(device)))
+        return tables
 
 
 @functools.cache
@@ -341,23 +309,57 @@ def _update_op(out_norm_eps: float):
     return op
 
 
+@functools.cache
+def _gather_op(head_dim: int):
+    """The host-table row gather op (`engram_gather.engram_gather`)."""
+
+    def run(
+        rows: jax.Array,
+        live: jax.Array,
+        tables: Sequence[jax.Array],
+        probes: Sequence[jax.Array],
+    ) -> jax.Array:
+        # `probes` only mark `tables` as pinned host inputs (see `gather`).
+        del probes
+        return engram_gather.engram_gather(rows, live, tables, head_dim=head_dim)
+
+    op = pallas.jax_op(f"pallas::hy4_flash_engram_gather_h{head_dim}", run)
+    op.register_fake(
+        lambda rows, *args: rows.new_empty(
+            rows.shape[0], rows.shape[1] * head_dim, dtype=torch.bfloat16
+        )
+    )
+    return op
+
+
 class FlashEngram(nn.Module):
-    """Device side of one Engram layer: normalize, project, gated update."""
+    """Device side of one Engram layer: gather, normalize, project, gated
+    update."""
 
     def __init__(
         self,
         config: HYV4FlashTextConfig,
         sizes: Sequence[int],
         prefix: str,
+        tiles: int,
     ) -> None:
+        """`tiles`: host tiles per head table, the same for every head of
+        every layer so that one compiled program fills them all."""
         super().__init__()
         self.prefix = prefix
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
         head_dim = config.engram_n_embed_per_ngram // config.engram_n_head_per_ngram
-        self.table = HostEngramTable(sizes, head_dim)
+        self.table = HostEngramTable(sizes, head_dim, config.engram_n_head_per_ngram)
+        self.tiles = tiles
         self.head_dim = head_dim
         local_heads = self.table.num_local_heads
+        # Each local head's host table (`HostEngramTable.load`); empty until
+        # the checkpoint's table loads.
+        for head in range(local_heads):
+            self.register_buffer(
+                f"host_rows_{head}", torch.empty(0, dtype=torch.int32), persistent=False
+            )
         self.local_width = local_heads * head_dim
         self.total_width = len(sizes) * head_dim
         self.rank = get_tensor_model_parallel_rank()
@@ -379,6 +381,7 @@ class FlashEngram(nn.Module):
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
         self.unified_pre_gamma = param(hidden)
+        self._gather_op = _gather_op(head_dim)
         self._project_op = _project_op(head_dim)
         self._update_op = _update_op(float(config.rms_norm_eps))
 
@@ -388,7 +391,9 @@ class FlashEngram(nn.Module):
         Returns False for a tensor this rank does not keep.
         """
         if name == "multi_head_embedding.embedding.weight":
-            self.table.load(value)
+            device = self.proj_weight.device
+            for head, rows in enumerate(self.table.load(value, self.tiles, device)):
+                setattr(self, f"host_rows_{head}", rows)
             return True
         family, _, rest = name.partition(".")
         hc = self.hc_mult
@@ -444,7 +449,58 @@ class FlashEngram(nn.Module):
         for param in self.parameters():
             param.data = param.data.cpu().to(param.device)
 
+    def host_rows(self) -> list[torch.Tensor]:
+        return [
+            getattr(self, f"host_rows_{head}")
+            for head in range(self.table.num_local_heads)
+        ]
+
+    @property
+    def loaded(self) -> bool:
+        return all(rows.numel() for rows in self.host_rows())
+
+    def gather(
+        self, terms: torch.Tensor, partials: torch.Tensor, live: torch.Tensor
+    ) -> torch.Tensor:
+        """`[T, local_heads * head_dim]` table rows of this chip's heads
+        (zero for tokens that are not `live`).
+
+        Args:
+            terms: `[T]` int64, the newest token's term of the layer's hashes
+                (`EngramHasher.token_terms`).
+            partials: `[T, orders]` int64, the other terms
+                (`EngramHasher.partials`).
+            live: `[T]` bool, the tokens that have buckets.
+        """
+        rolling = torch.bitwise_xor(terms[:, None], partials)
+        table = self.table
+        rows = torch.stack(
+            [
+                torch.remainder(rolling[:, order], prime)
+                for order, prime in zip(table.orders, table.primes)
+            ],
+            dim=1,
+        ).to(torch.int32)
+        tables = self.host_rows()
+        # A program reads a tensor from pinned host memory only if the
+        # compiler marks it so, which it does for the source of an
+        # `ao.reload`: one 4 KiB tile of each table.
+        probes = [torch.ops.ao.reload(t[:, :128], t.device) for t in tables]
+        return self._gather_op(rows, live, tables, probes)
+
     def forward(
+        self,
+        hidden: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, nn.Module],
+        terms: torch.Tensor,
+        partials: torch.Tensor,
+        live: torch.Tensor,
+    ) -> torch.Tensor:
+        """`update` with the rows `gather` reads for the hash inputs."""
+        rows = self.gather(terms, partials, live)
+        return self.update(hidden, pending, rows, live.to(torch.bfloat16)[:, None])
+
+    def update(
         self,
         hidden: torch.Tensor,
         pending: tuple[torch.Tensor, torch.Tensor, nn.Module],
@@ -457,8 +513,8 @@ class FlashEngram(nn.Module):
             hidden: `[T, hc * hidden]` iHC residual streams.
             pending: The previous block's output before its RMSNorm, its
                 post gates `[T, hc]` and that RMSNorm (its `weight`).
-            rows: `[T, local_heads * head_dim]` table rows the runner hook
-                gathered (zero for missing buckets).
+            rows: `[T, local_heads * head_dim]` table rows (zero for missing
+                buckets).
             live: `[T, 1]`, 1 for tokens that have buckets, else 0.
         """
         # The layer's small weights as their banks' stacks and its indices.

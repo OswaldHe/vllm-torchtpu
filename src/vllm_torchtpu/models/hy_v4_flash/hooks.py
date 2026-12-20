@@ -71,7 +71,7 @@ def _backbone(runner: Any):
 class HYV4FlashHooks(ModelHooks):
     def __init__(self) -> None:
         # Host copy of the backbone's `engram_inputs`.
-        self._staging: torch.Tensor | None = None
+        self._staging: np.ndarray | None = None
 
     def on_load(self, runner: Any) -> None:
         # 648 fewer forward inputs, each costing the host time at every launch
@@ -129,41 +129,39 @@ class HYV4FlashHooks(ModelHooks):
 
     def try_forward(self, runner: Any, inputs: ForwardInputs) -> tuple | None:
         backbone = _backbone(runner)
-        engrams = backbone.engram_layers()
-        if not engrams:
+        if not backbone.engram_layers():
             return None
+        if runner.speculative_config is not None:
+            raise NotImplementedError(
+                "Hy4-Flash Engram reads an in-flight token only at the newest "
+                "position: speculative decoding is not supported"
+            )
         num_tokens = int(inputs.positions.shape[-1])
         if self._staging is None:
-            self._staging = torch.zeros(
-                backbone.engram_inputs.shape, dtype=torch.bfloat16
-            )
+            self._staging = np.zeros(backbone.engram_inputs.shape, dtype=np.int64)
         staging = self._staging[:num_tokens]
-        # The ids `_history` reads must include the tokens the previous async
-        # step sampled; the runner settles them only after this forward.
-        runner.write_prev_async_token_ids()
-        history, live = self._history(runner, num_tokens)
+        hasher = backbone.hasher
+        history, live = self._history(runner, num_tokens, hasher.max_ngram)
         if history is None:
             staging[:, -1] = 0
         else:
-            buckets = backbone.hasher.buckets(history)
-            # Upstream updates a token only if it has a bucket (not pad, not
-            # padding); every layer skips the same tokens.
-            live &= (buckets[0] >= 0).any(-1)
-            for layer in backbone.engram_decoder_layers():
-                start, end = layer.engram_columns
-                engram = layer.engram_layer
-                assert engram is not None and layer.engram_index is not None
-                engram.table.gather(buckets[layer.engram_index], staging[:, start:end])
-            staging[:, -1] = torch.from_numpy(live).to(torch.bfloat16)
+            staging[:, :-1] = hasher.partials(history)
+            staging[:, -1] = live
         target = backbone.engram_inputs[:num_tokens]
-        target.copy_(staging.to(target.device, non_blocking=True))
+        target.copy_(torch.from_numpy(staging).to(target.device, non_blocking=True))
         return None
 
     @staticmethod
-    def _history(runner: Any, num_tokens: int) -> tuple[np.ndarray | None, np.ndarray]:
-        """`[num_tokens, 3]` ids at `p, p-1, p-2` (`-1` before the sequence
-        start, and for padding) and the per-token liveness, from the host
-        inputs of the chunk that `_prepare_inputs` just built."""
+    def _history(
+        runner: Any, num_tokens: int, max_ngram: int
+    ) -> tuple[np.ndarray | None, np.ndarray]:
+        """`[num_tokens, max_ngram - 1]` ids at `p-1, p-2, ...` (`-1` before
+        the sequence start, and for padding) and the real tokens, from the
+        host inputs of the chunk that `_prepare_inputs` just built.
+
+        These positions are settled: a request's id at `p` can be the one
+        the in-flight step samples, but its `p-1` was sampled two steps ago.
+        """
         live = np.zeros(num_tokens, dtype=bool)
         batch = runner.input_batch
         start = runner.chunk_start_index
@@ -180,13 +178,12 @@ class HYV4FlashHooks(ModelHooks):
         rows = start + np.repeat(np.arange(max_reqs), counts)
         positions = runner.positions_np[:total].astype(np.int64)
         token_ids = batch.token_ids_cpu
-        history = np.full((num_tokens, 3), -1, dtype=np.int64)
-        for shift in range(3):
+        # A padded row hashes as missing history and is masked by `live`.
+        history = np.full((num_tokens, max_ngram - 1), -1, dtype=np.int64)
+        for shift in range(1, max_ngram):
             source = positions - shift
             valid = source >= 0
             ids = token_ids[rows, np.maximum(source, 0)]
-            history[:total, shift] = np.where(valid, ids, -1)
+            history[:total, shift - 1] = np.where(valid, ids, -1)
         live[:total] = True
-        # A padded row hashes as missing history and is masked by `live`.
-        own = history[:, 0]
-        return history, live & (own >= 0)
+        return history, live

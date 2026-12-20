@@ -72,6 +72,7 @@ from vllm_torchtpu.kernels import sigmoid_topk_router as router_kernel
 from vllm_torchtpu.kernels import swiglu_mlp as swiglu_mlp_kernel
 from vllm_torchtpu.kernels import vocab_embedding as vocab_embedding_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
+from vllm_torchtpu.kernels.hy_v4_flash.engram_gather import num_tiles
 from vllm_torchtpu.kernels.megablox.gmm_v2 import clamped_silu_activation
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import DP_VOCAB_ATTR
@@ -307,6 +308,8 @@ class HCPre(nn.Module):
 # A block's output before its RMSNorm, its post gates and that RMSNorm, not
 # yet added to the residual streams.
 Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
+# `HYV4FlashModel._engram_inputs`: newest-token terms, partial hashes, live.
+EngramInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 class HCLayer(nn.Module):
@@ -830,8 +833,6 @@ class FlashDecoderLayer(nn.Module):
         quant_for = functools.partial(quant_or_none, dense_quant, skipped)
         self.engram_index = engram_index
         self.engram_layer = engram
-        # This layer's columns of the backbone's `engram_inputs`.
-        self.engram_columns = (0, 0)
         self.hc_attn_layer = HCLayer(config)
         self.hc_mlp_layer = HCLayer(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -850,7 +851,7 @@ class FlashDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden: torch.Tensor,
-        engram_inputs: torch.Tensor,
+        engram: EngramInputs,
         pending: Pending | None,
     ) -> tuple[torch.Tensor, Pending]:
         """One layer on the streams `[T, hc * d]` (the first layer gets the
@@ -863,14 +864,17 @@ class FlashDecoderLayer(nn.Module):
         """
         if self.engram_layer is not None:
             # Engram layers follow layer 0, so a block output is pending.
-            assert pending is not None
+            assert pending is not None and self.engram_index is not None
             out, post, out_norm = pending
-            start, end = self.engram_columns
+            terms, partials, live = engram
+            orders = partials.shape[1] // terms.shape[0]
+            first = self.engram_index * orders
             hidden = self.engram_layer(
                 hidden,
                 (out, post, out_norm),
-                engram_inputs[:, start:end],
-                engram_inputs[:, -1:],
+                terms[self.engram_index],
+                partials[:, first : first + orders],
+                live,
             )
             pending = None
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
@@ -913,6 +917,8 @@ class HYV4FlashModel(nn.Module):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.scheduler_config.max_num_seqs,
         )
+        # One host tile count for every head table (`HostEngramTable.load`).
+        tiles = num_tiles(max((max(s) for s in self.hasher.sizes), default=0))
         # engram_layer_ids are 1-based; the Engram runs before that layer.
         engram_layers = {
             layer_id - 1: index
@@ -927,6 +933,7 @@ class HYV4FlashModel(nn.Module):
                     config,
                     self.hasher.sizes[index],
                     f"{prefix}.layers.{idx}.engram_layer",
+                    tiles,
                 )
             layers.append(
                 FlashDecoderLayer(
@@ -939,17 +946,20 @@ class HYV4FlashModel(nn.Module):
                 )
             )
         self.layers = nn.ModuleList(layers)
-        # Engram inputs of every Engram layer, filled by the runner hook
-        # (`hooks.py`) before each forward in one host-to-device copy: each
-        # layer's gathered table rows, then one liveness column.
-        width = 0
-        for layer in layers:
-            if layer.engram_layer is not None:
-                layer.engram_columns = (width, width + layer.engram_layer.local_width)
-                width += layer.engram_layer.local_width
+        # Engram hash inputs, filled by the runner hook (`hooks.py`) before
+        # each forward in one host-to-device copy: every layer's
+        # `EngramHasher.partials`, then 1 for real tokens (0 for padding).
+        engram_layers = len(self.hasher.layer_ids)
+        orders = self.hasher.max_ngram - 1
         self.register_buffer(
             "engram_inputs",
-            torch.zeros((max_tokens, width + 1), dtype=torch.bfloat16),
+            torch.zeros((max_tokens, engram_layers * orders + 1), dtype=torch.int64),
+            persistent=False,
+        )
+        # `EngramHasher.token_terms`, set once the token map loads.
+        self.register_buffer(
+            "engram_token_terms",
+            torch.zeros((engram_layers, config.vocab_size), dtype=torch.int64),
             persistent=False,
         )
         self.hc_head = HCHead(config)
@@ -977,10 +987,10 @@ class HYV4FlashModel(nn.Module):
         # The iHC streams start as `hc_mult` copies of the embeddings; the
         # first layer's iHC kernels read the one stream for all of them.
         hidden = inputs_embeds
-        engram_inputs = self.engram_inputs[: positions.shape[0]]
+        engram = self._engram_inputs(input_ids, positions.shape[0])
         pending = None
         for layer in self.layers:
-            hidden, pending = layer(positions, hidden, engram_inputs, pending)
+            hidden, pending = layer(positions, hidden, engram, pending)
         assert pending is not None
         out, post, out_norm = pending
         head = self.hc_head
@@ -998,6 +1008,30 @@ class HYV4FlashModel(nn.Module):
             hidden, out, post, out_weight, head.hc_head_fn, *stacks, indices
         )
         return x
+
+    def _engram_inputs(
+        self, input_ids: torch.Tensor | None, num_tokens: int
+    ) -> EngramInputs:
+        """Every Engram layer's newest-token terms `[L, T]`, the host's
+        partial hashes `[T, L * orders]` and the live tokens `[T]`.
+
+        The newest id of a decode token may have been sampled by the step
+        before, still in flight under async scheduling: it is read here, on
+        the device, where the host hook could not see it.
+        """
+        inputs = self.engram_inputs[:num_tokens]
+        if input_ids is None:
+            raise NotImplementedError("Hy4-Flash Engram needs the input ids")
+        own = input_ids.to(torch.int64)
+        vocab = self.config.vocab_size
+        live = (
+            (inputs[:, -1] != 0)
+            & (own >= 0)
+            & (own < vocab)
+            & (own != self.hasher.pad_token_id)
+        )
+        terms = self.engram_token_terms[:, own.clamp(0, vocab - 1)]
+        return terms, inputs[:, :-1], live
 
     def engram_layers(self) -> list[FlashEngram]:
         return [
@@ -1147,7 +1181,11 @@ class HYV4FlashForCausalLM(nn.Module):
                 head, _, leaf = name.partition(".engram_layer.")
                 layer = layers[int(head.rsplit(".", 1)[1])]
                 if leaf == "lookup_table":
-                    self.model.hasher.load_lookup(value.numpy())
+                    hasher = self.model.hasher
+                    hasher.load_lookup(value.numpy())
+                    self.model.engram_token_terms.copy_(
+                        torch.from_numpy(hasher.token_terms())
+                    )
                 elif layer.engram_layer.load_weight(leaf, value):
                     loaded.add(f"{head}.engram_layer.{leaf}")
                 continue
@@ -1180,11 +1218,11 @@ class HYV4FlashForCausalLM(nn.Module):
         missing = [
             layer.engram_layer.prefix
             for layer in layers
-            if layer.engram_layer is not None and layer.engram_layer.table.rows is None
+            if layer.engram_layer is not None and not layer.engram_layer.loaded
         ]
         if missing or not self.model.hasher.ready:
             raise ValueError(f"Missing Engram tables or token map: {missing}")
-        # Engram host tables are not parameters; report their parameters.
+        # Engram host tables are buffers; report the parameters.
         for layer in layers:
             if layer.engram_layer is not None:
                 layer.engram_layer.densify()

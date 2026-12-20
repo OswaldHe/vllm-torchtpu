@@ -13,19 +13,17 @@
 # limitations under the License.
 """Hy4-Flash Engram hashing against a per-token port of upstream's kernel."""
 
-import ctypes
-import platform
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, head_range
 
 VOCAB = 300
 PAD = 7
-_SYS_GET_MEMPOLICY = {"x86_64": 239, "aarch64": 236}
 
 
 def _config():
@@ -139,26 +137,74 @@ def test_newest_token_terms_complete_the_partial_hashes():
             np.testing.assert_array_equal(row[live], want[layer, live, head])
 
 
-def test_table_gather_writes_local_rows(monkeypatch):
+def test_table_loads_each_local_head_as_host_tiles(monkeypatch):
     from vllm_torchtpu.models.hy_v4_flash import engram
 
     monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
-    sizes, dim = [5, 9, 3, 7], 4
-    table = engram.HostEngramTable(sizes, dim)
-    weight = torch.randn(sum(sizes), dim).bfloat16()
-    table.load(weight)
+    # The host copy as a CPU transpose (`_to_host` compiles for the TPU).
+    moved = []
+
+    def to_host(tiles):
+        moved.append(tiles)
+        return tiles.transpose(0, 1).reshape(8, -1)
+
+    monkeypatch.setattr(engram, "_to_host", lambda: to_host)
+    sizes, dim = [20, 30, 17, 33], 4
+    table = engram.HostEngramTable(sizes, dim, heads_per_order=2)
     assert (table.head_start, table.head_end) == (2, 4)
-    # Global buckets of all 4 heads; -1 for a token without one.
-    buckets = np.array([[0, 5, 14, 19], [-1, -1, -1, -1], [1, 6, 16, 23]])
-    # A strided slice of a wider staging buffer, as the runner hook passes.
-    staging = torch.full((3, 2 * dim + 3), 7.0).bfloat16()
-    table.gather(buckets, staging[:, 1 : 1 + 2 * dim])
-    want = torch.zeros(3, 2, dim).bfloat16()
-    want[0] = weight[[14, 19]]
-    want[2] = weight[[16, 23]]
-    torch.testing.assert_close(staging[:, 1 : 1 + 2 * dim], want.view(3, -1))
-    assert (staging[:, 0] == 7).all() and (staging[:, 1 + 2 * dim :] == 7).all()
+    assert table.primes == (17, 33) and table.row_starts == (50, 67)
+    assert table.orders == (1, 1)
+    weight = torch.randn(sum(sizes), dim).bfloat16()
+    tables = table.load(weight, tiles=3, device=torch.device("cpu"))
+    assert [tuple(t.shape) for t in tables] == [(8, 3 * 128)] * 2
+    for head, (start, prime) in enumerate(zip(table.row_starts, table.primes)):
+        tiles = moved[head].numpy()
+        words = weight[start : start + prime].view(torch.int32).numpy()
+        np.testing.assert_array_equal(tiles, engram_gather.pack_tiles(words, 3))
+    with pytest.raises(ValueError, match="need 3 tiles"):
+        table.load(weight, tiles=2, device=torch.device("cpu"))
+
+
+@pytest.mark.tpu_test
+def test_gather_reads_the_hashed_rows_from_host_memory(monkeypatch):
+    """`FlashEngram.gather` in a compiled program: the moduli of the
+    completed hashes, read from the pinned host tables."""
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
+    config = SimpleNamespace(
+        hidden_size=128,
+        hc_mult=2,
+        engram_n_embed_per_ngram=192,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
+    )
+    sizes = [20, 30, 17, 33]
+    layer = engram.FlashEngram(config, sizes, "engram", tiles=3).to("tpu")
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randn(sum(sizes), 96, generator=generator).bfloat16()
+    assert layer.load_weight("multi_head_embedding.embedding.weight", weight)
+    assert layer.loaded
+    tokens = 24
+    terms = torch.randint(-(2**62), 2**62, (tokens,), generator=generator)
+    partials = torch.randint(-(2**62), 2**62, (tokens, 2), generator=generator)
+    live = torch.rand(tokens, generator=generator) < 0.8
+    gather = torch.compile(layer.gather, backend="tpu", fullgraph=True, dynamic=False)
+    out = gather(terms.to("tpu"), partials.to("tpu"), live.to("tpu")).cpu()
+
+    # Both local heads (2 and 3) hash 3-grams.
+    rolling = (terms[:, None] ^ partials)[:, 1].numpy()
+    want = torch.cat(
+        [
+            weight[start + np.mod(rolling, prime)]
+            for start, prime in ((50, 17), (67, 33))
+        ],
+        dim=1,
+    )
+    want[~live] = 0
+    assert torch.equal(out, want)
 
 
 def test_projections_load_as_in_out_columns(monkeypatch):
@@ -175,7 +221,7 @@ def test_projections_load_as_in_out_columns(monkeypatch):
         engram_n_head_per_ngram=2,
         rms_norm_eps=1e-6,
     )
-    layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram")
+    layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram", tiles=1)
     assert (layer.table.head_start, layer.local_width) == (2, 6)
     gen = torch.Generator().manual_seed(0)
     names = ("key_projs.0.weight", "key_projs.1.weight", "value_proj.weight")
@@ -200,7 +246,7 @@ def test_lookup_norms_load_into_their_heads_lanes(monkeypatch):
         engram_n_head_per_ngram=2,
         rms_norm_eps=1e-6,
     )
-    layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram")
+    layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram", tiles=1)
     norms = torch.randn(4, 3, generator=torch.Generator().manual_seed(0)).bfloat16()
     kept = [
         layer.load_weight(f"lookup_per_head_norms.{h}.weight", norms[h])
@@ -228,7 +274,7 @@ def test_engram_ops_take_the_banked_stacks_and_the_layers_indices(monkeypatch):
     class Layer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.engram = engram.FlashEngram(config, [5, 9], "engram")
+            self.engram = engram.FlashEngram(config, [5, 9], "engram", tiles=1)
             self.norm = torch.nn.RMSNorm(128, dtype=torch.bfloat16)
 
     root = torch.nn.Module()
@@ -255,7 +301,7 @@ def test_engram_ops_take_the_banked_stacks_and_the_layers_indices(monkeypatch):
     hidden = torch.zeros(4, 2 * 128, dtype=torch.bfloat16)
     out = torch.zeros(4, 128, dtype=torch.bfloat16)
     pending = (out, torch.zeros(4, 2), root.layers[1].norm)
-    layer(hidden, pending, torch.zeros(4, 192, dtype=torch.bfloat16), out[:, :1])
+    layer.update(hidden, pending, torch.zeros(4, 192, dtype=torch.bfloat16), out[:, :1])
 
     (_, lookup, weight, bias, project_at), update = calls
     out_stack, proj, _, *stacks, update_at = update[3:]
@@ -271,41 +317,6 @@ def test_engram_ops_take_the_banked_stacks_and_the_layers_indices(monkeypatch):
         assert torch.equal(stack[index], value)
     assert out_stack.shape == (3, 128)
     assert torch.equal(out_stack[update_at[0]], out_norm_weight)
-
-
-@pytest.mark.skipif(
-    platform.system() != "Linux" or platform.machine() not in _SYS_GET_MEMPOLICY,
-    reason="NUMA memory policies are Linux syscalls",
-)
-def test_table_memory_prefers_the_chip_node(monkeypatch):
-    from vllm_torchtpu.models.hy_v4_flash import engram
-
-    monkeypatch.setattr(
-        engram.cpu_pinning, "my_chip_devices", lambda: [(0, "0000:00:04.0")]
-    )
-    buf = engram.node_local_buffer(1 << 20)
-    torch.frombuffer(buf, dtype=torch.uint8).fill_(1)
-    mode, nodes = ctypes.c_int(-1), ctypes.c_ulong(0)
-    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-    libc = ctypes.CDLL(None, use_errno=True)
-    # get_mempolicy(mode, nodemask, maxnode, addr, MPOL_F_ADDR)
-    err = libc.syscall(
-        _SYS_GET_MEMPOLICY[platform.machine()],
-        ctypes.byref(mode),
-        ctypes.byref(nodes),
-        ctypes.c_ulong(64),
-        ctypes.c_void_p(addr),
-        ctypes.c_ulong(2),
-    )
-    assert err == 0, ctypes.get_errno()
-    assert (mode.value, nodes.value) == (1, 1)  # MPOL_PREFERRED, node 0
-
-
-def test_table_memory_keeps_the_default_policy_without_a_chip(monkeypatch):
-    from vllm_torchtpu.models.hy_v4_flash import engram
-
-    monkeypatch.setattr(engram.cpu_pinning, "my_chip_devices", lambda: [])
-    assert len(engram.node_local_buffer(4096)) == 4096
 
 
 def _gated_update_reference(hidden, proj, live, key_norm, query_norm, gamma, scales):
@@ -361,7 +372,7 @@ def test_gated_update_matches_reference():
             engram_module, "tensor_model_parallel_all_reduce", side_effect=lambda x: x
         ),
     ):
-        layer = engram_module.FlashEngram(config, sizes, "engram")
+        layer = engram_module.FlashEngram(config, sizes, "engram", tiles=2)
         generator = torch.Generator().manual_seed(0)
         for param in layer.parameters():
             param.data.normal_(generator=generator)
@@ -376,7 +387,7 @@ def test_gated_update_matches_reference():
         )
         params = {name: p.data.clone() for name, p in layer.named_parameters()}
         layer.to("tpu")
-        out = layer(
+        out = layer.update(
             hidden.flatten(1).to("tpu"),
             tuple(x.to("tpu") for x in pending),
             rows.to("tpu"),

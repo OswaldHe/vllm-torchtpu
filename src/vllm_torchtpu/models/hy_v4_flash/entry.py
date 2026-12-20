@@ -71,9 +71,8 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
             raise ValueError("Engram needs at least one hash head per TP rank")
         _check_cache_layout()
         _warn_on_slower_moe_settings()
-        # Each worker's threads run on its chip's NUMA node after warmup, next
-        # to its Engram tables (`engram.node_local_buffer`). A default only:
-        # `tpu_cpu_pinning: false` still turns it off.
+        # Each worker's threads run on its chip's NUMA node after warmup. A
+        # default only: `tpu_cpu_pinning: false` still turns it off.
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
 
 
