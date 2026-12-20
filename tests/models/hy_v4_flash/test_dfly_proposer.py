@@ -1,0 +1,173 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash's DFly proposer: the selections it hands the draft, its ties to
+the target's layers, and its compiled block builder."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_torchtpu.models.hy_v4_flash import dfly_proposer
+from vllm_torchtpu.models.hy_v4_flash.dfly_config import DFlySettings
+from vllm_torchtpu.models.hy_v4_flash.dfly_proposer import (
+    DFlyProposer,
+    with_block_groups,
+)
+from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
+
+BLOCK, GROUP, WORDS = 6, 4, 128
+
+
+def _bits(*groups: int) -> list[int]:
+    """`[WORDS]` int32 words with `groups` set."""
+    words = [0] * WORDS
+    for group in groups:
+        words[group // 32] |= 1 << (group % 32)
+    return [w - (1 << 32) if w >= 1 << 31 else w for w in words]
+
+
+def test_adds_the_groups_the_block_spans():
+    words = torch.tensor([_bits(3), _bits(), _bits()], dtype=torch.int32)
+    # Positions 1..6, 126..131 (across a word) and 8..13.
+    anchor = torch.tensor([1, 126, 8])
+
+    got = with_block_groups(words.unsqueeze(1), anchor, BLOCK, GROUP)
+
+    want = [_bits(0, 1, 3), _bits(31, 32), _bits(2, 3)]
+    assert got.shape == (3, 1, WORDS)
+    assert got.squeeze(1).tolist() == want
+
+
+def test_draft_layers_take_the_target_layers_cache_and_selections(monkeypatch):
+    """Each draft layer's MLA reads and writes under its target KV layer's
+    name and leaves no cache entry of its own; each index layer keeps its
+    selections once, in draft-layer order."""
+
+    def attn(name):
+        kept = []
+        return SimpleNamespace(
+            mla_attn=SimpleNamespace(layer_name=name),
+            keep_selections=lambda rows, width: kept.append((rows, width)),
+            selection_snapshot=name,
+            kept=kept,
+        )
+
+    target_layers = [SimpleNamespace(self_attn=attn(f"t{i}")) for i in range(4)]
+    draft_layers = [SimpleNamespace(self_attn=attn(f"d{i}")) for i in range(2)]
+    draft = SimpleNamespace(
+        model=SimpleNamespace(layers=draft_layers), bind_target=lambda t: None
+    )
+    registered = {"d0": "draft", "d1": "draft", "t1": "target"}
+    proposer = DFlyProposer.__new__(DFlyProposer)
+    proposer.runner = SimpleNamespace(most_model_len=None, max_num_tokens=64)
+    proposer.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=registered)
+    )
+    proposer.settings = DFlySettings(
+        block_size=BLOCK,
+        kv_layers=(1, 3),
+        index_layers=(2, 2),
+        mask_token_id=0,
+        ffn_width=None,
+        hidden_correction_width=8,
+        post_proj_norm=True,
+    )
+    proposer._words = WORDS
+    monkeypatch.setattr(
+        DFlyProposer,
+        "_load_draft_model",
+        lambda self: setattr(self, "draft_model", draft),
+    )
+
+    proposer.load_model(SimpleNamespace(model=SimpleNamespace(layers=target_layers)))
+
+    assert [layer.self_attn.mla_attn.layer_name for layer in draft_layers] == [
+        "t1",
+        "t3",
+    ]
+    assert registered == {"t1": "target"}
+    assert proposer._draft_attn_layer_names == {"t1", "t3"}
+    assert target_layers[2].self_attn.kept == [(64, WORDS)]
+    assert proposer._snapshots == ("t2", "t2")
+
+
+@pytest.mark.tpu_test
+def test_builds_each_requests_block_from_its_accepted_tokens():
+    """A verify window that accepted 2 drafts, a prompt chunk, a window whose
+    block would end past max_model_len, and a padding row."""
+    device = torch.device("tpu")
+    hidden_size, rows, padded_len = 8, 4, 24
+    proposer = DFlyProposer.__new__(DFlyProposer)
+    proposer._max_model_len = 210
+    proposer.mask_token_id = 999
+    proposer._group_size = GROUP
+    # Token rows: request 0 at 0..5, 1 at 6..9, 2 at 10..15.
+    qsl = torch.tensor([0, 6, 10, 16, 16], dtype=torch.int32)
+    positions = torch.cat(
+        (torch.arange(100, 106), torch.arange(0, 4), torch.arange(200, 206))
+    ).to(torch.int32)
+    invalid = INVALID_TOKEN_ID
+    next_tokens = torch.tensor(
+        [
+            [11, 12, 13, invalid, invalid, invalid],
+            [21, invalid, invalid, invalid, invalid, invalid],
+            [31, 32, 33, 34, 35, 36],
+        ],
+        dtype=torch.int32,
+    )
+    draft_lengths = torch.tensor([5, 0, 5, 0], dtype=torch.int32)
+    target_hidden = torch.arange(16 * hidden_size, dtype=torch.float32).view(16, -1)
+    gen = torch.Generator().manual_seed(0)
+    snapshots = tuple(
+        torch.randint(
+            -(2**31), 2**31 - 1, (32, 1, WORDS), generator=gen, dtype=torch.int32
+        )
+        for _ in range(2)
+    )
+
+    got = proposer._tpu_build_dfly_inputs_next_tokens(
+        *(t.to(device) for t in (next_tokens, draft_lengths, qsl, positions)),
+        torch.tensor(3, dtype=torch.int32).to(device),
+        target_hidden.to(device),
+        tuple(s.to(device) for s in snapshots),
+        BLOCK,
+        padded_len,
+    )
+    input_ids, block_positions, seq_lens, active, hidden, words, bonus = (
+        t.cpu() for t in got
+    )
+
+    mask = [999] * 5
+    assert input_ids.tolist() == [13, *mask, 21, *mask, 36, *mask, 999, *mask]
+    # The inactive window and the padding row draft at positions 0..5.
+    assert block_positions.view(rows, BLOCK)[:, 0].tolist() == [103, 4, 0, 0]
+    assert seq_lens.tolist() == [109, 10, 6, 6]
+    assert active.tolist() == [True, True, False, False]
+    # The live requests' bonus rows, on each token of their blocks.
+    sources = [2, 9, 15]
+    want = target_hidden[sources].repeat_interleave(BLOCK, dim=0)
+    assert hidden.shape == (padded_len, hidden_size)
+    assert torch.equal(hidden[: 3 * BLOCK], want)
+    assert bonus.tolist() == [13, 21, 36, 999]
+    block_groups = [(25, 26, 27), (1, 2), (0, 1)]
+    for layer, snapshot in enumerate(snapshots):
+        for row, (source, groups) in enumerate(zip(sources, block_groups)):
+            want = snapshot[source, 0] | torch.tensor(_bits(*groups))
+            block = words[layer, row * BLOCK : (row + 1) * BLOCK, 0]
+            assert torch.equal(block, want.expand(BLOCK, -1)), (layer, row)
+
+    tables = torch.arange(1, 4 * 3 + 1, dtype=torch.int32)
+    nulled = dfly_proposer._null_rows(tables.to(device), active.to(device), rows)
+    assert nulled.cpu().tolist() == [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]
