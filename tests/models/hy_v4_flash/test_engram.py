@@ -230,11 +230,15 @@ def test_projections_load_as_in_out_columns(monkeypatch):
         assert layer.load_weight(name, value)
     want = torch.cat([value[:, 6:12].T for value in loaded], dim=1)
     assert torch.equal(layer.proj_weight.data, want)
+    # Both ranks hold two heads: every head's rows for the gathered rows.
+    assert layer.gathers
+    want = torch.cat([value.T for value in loaded], dim=1)
+    assert torch.equal(layer.full_proj_weight.data, want)
 
 
 def test_lookup_norms_load_into_their_heads_lanes(monkeypatch):
     """This rank's heads' lookup norms fill their `head_dim` lanes of the
-    flat weight in turn; other heads' are not kept."""
+    flat weight in turn; every head's fill the gathered rows' weight."""
     from vllm_torchtpu.models.hy_v4_flash import engram
 
     monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
@@ -252,8 +256,146 @@ def test_lookup_norms_load_into_their_heads_lanes(monkeypatch):
         layer.load_weight(f"lookup_per_head_norms.{h}.weight", norms[h])
         for h in range(4)
     ]
-    assert kept == [False, False, True, True]
+    assert kept == [True] * 4
     assert torch.equal(layer.lookup_norm_weight.data, norms[2:].flatten())
+    assert torch.equal(layer.full_lookup_norm_weight.data, norms.flatten())
+
+
+def test_uneven_head_splits_keep_the_reduced_projection(monkeypatch):
+    """Ranks with different head counts cannot gather equal rows: only this
+    rank's heads are kept."""
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 0)
+    config = SimpleNamespace(
+        hidden_size=8,
+        hc_mult=2,
+        engram_n_embed_per_ngram=6,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
+    )
+    # Heads 0..2 on rank 0, head 3 on rank 1.
+    layer = engram.FlashEngram(config, [5, 5, 5, 20], "engram", tiles=1)
+    assert layer.local_width == 9 and not layer.gathers
+    assert not hasattr(layer, "full_proj_weight")
+    norm = torch.ones(3).bfloat16()
+    assert not layer.load_weight("lookup_per_head_norms.3.weight", norm)
+
+
+def _gather_config():
+    return SimpleNamespace(
+        hidden_size=128,
+        hc_mult=2,
+        engram_n_embed_per_ngram=192,
+        engram_n_head_per_ngram=2,
+        rms_norm_eps=1e-6,
+    )
+
+
+@pytest.mark.parametrize("tokens", [64, 256])
+def test_large_steps_gather_the_rows_instead_of_reducing_the_projection(
+    monkeypatch, tokens
+):
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
+    calls = []
+
+    def gather(x, dim):
+        calls.append(("gather", dim))
+        return torch.cat([torch.zeros_like(x), x], dim)
+
+    def reduce(x):
+        calls.append(("reduce",))
+        return x
+
+    monkeypatch.setattr(engram, "tensor_model_parallel_all_gather", gather)
+    monkeypatch.setattr(engram, "tensor_model_parallel_all_reduce", reduce)
+    layer = engram.FlashEngram(_gather_config(), [5, 9, 3, 7], "engram", tiles=1)
+    projected = []
+
+    def project(rows, norm, weight, bias, indices):
+        projected.append((rows, norm, weight, bias))
+        return rows.new_zeros(rows.shape[0], weight.shape[1])
+
+    layer._project_op = layer._gathered_project_op = project
+    layer._update_op = lambda *args: None
+    out = torch.zeros(tokens, 128, dtype=torch.bfloat16)
+    norm = torch.nn.RMSNorm(128, dtype=torch.bfloat16)
+    pending = (out, torch.zeros(tokens, 2), norm)
+    rows = torch.ones(tokens, layer.local_width, dtype=torch.bfloat16)
+    layer.update(
+        torch.zeros(tokens, 256, dtype=torch.bfloat16), pending, rows, out[:, :1]
+    )
+
+    ((rows, norm, weight, bias),) = projected
+    if tokens >= engram.GATHER_TOKENS:
+        assert calls == [("gather", -1)]
+        assert weight is layer.full_proj_weight
+        width = layer.total_width
+        # The bias of the whole projection: on every rank, not only rank 0's.
+        assert torch.equal(bias[0], layer.full_proj_bias)
+    else:
+        assert calls == [("reduce",)]
+        assert weight is layer.proj_weight
+        width = layer.local_width
+        assert torch.equal(bias[0], layer.proj_bias)
+    assert rows.shape == (tokens, width) and norm.shape[-1] == width
+
+
+@pytest.mark.tpu_test
+def test_gathered_projection_matches_the_reduced_one(monkeypatch):
+    """Each rank's projection of every head's rows with the whole weights is
+    the sum of the ranks' projections of their own heads' rows."""
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    config = _gather_config()
+    gen = torch.Generator().manual_seed(0)
+    weights = {}
+    for family in ("key_projs.0", "key_projs.1", "value_proj"):
+        weights[f"{family}.weight"] = torch.randn(128, 384, generator=gen) * 0.05
+        weights[f"{family}.bias"] = torch.randn(128, generator=gen)
+    for head in range(4):
+        weights[f"lookup_per_head_norms.{head}.weight"] = 1 + torch.rand(
+            96, generator=gen
+        )
+    layers = []
+    for rank in (0, 1):
+        monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        layer = engram.FlashEngram(config, [5, 9, 3, 7], "engram", tiles=1)
+        for name, value in weights.items():
+            layer.load_weight(name, value.bfloat16())
+        layers.append(layer)
+    rows = torch.randn(64, 384, generator=gen).bfloat16()
+    indices = torch.zeros(2, dtype=torch.int32).to("tpu")
+
+    def project(op, rows, norm, weight, bias):
+        args = (rows, norm[None], weight, bias[None])
+        return op(*(x.to("tpu") for x in args), indices).cpu()
+
+    reduced = sum(
+        project(
+            layer._project_op,
+            rows[:, 192 * rank : 192 * (rank + 1)],
+            layer.lookup_norm_weight.data,
+            layer.proj_weight.data,
+            layer.proj_bias.data,
+        ).float()
+        for rank, layer in enumerate(layers)
+    )
+    for layer in layers:
+        gathered = project(
+            layer._gathered_project_op,
+            rows,
+            layer.full_lookup_norm_weight.data,
+            layer.full_proj_weight.data,
+            layer.full_proj_bias.data,
+        )
+        # One bf16 rounding of the whole sum against one per rank.
+        torch.testing.assert_close(gathered.float(), reduced, rtol=1 / 64, atol=0.05)
 
 
 def test_engram_ops_take_the_banked_stacks_and_the_layers_indices(monkeypatch):

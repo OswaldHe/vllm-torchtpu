@@ -54,15 +54,30 @@ from torch.tpu import pallas
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
+
+
+# Steps of at least this many tokens all-gather every head's rows and
+# project them with the whole weights; smaller steps all-reduce the
+# projection of their own heads' rows. On a v6e-8, per Engram layer: 1,024
+# tokens move 3 MB of rows instead of 30 MB of projection (the ring
+# all-reduce took 317 us), for a 47 MB weight read and 8x the projection's
+# matmul; 64 tokens or fewer gain nothing from the smaller collective.
+GATHER_TOKENS = 256
+# Token blocks of the projection of every head's rows: its 47 MB weight
+# stays in VMEM, and taller blocks keep the MXU busier (108.5 instead of
+# 161.3 us for 1,024 tokens with 64-token blocks).
+GATHER_BLOCK_TOKENS = 256
 
 
 def head_range(sizes: Sequence[int], tp: int, rank: int) -> tuple[int, int]:
@@ -245,9 +260,11 @@ class HostEngramTable:
 
 
 @functools.cache
-def _project_op(head_dim: int):
+def _project_op(head_dim: int, block_tokens: int | None = None):
     """The Engram projection op (`engram_kernel.engram_project`) for
-    `head_dim`-lane heads."""
+    `head_dim`-lane heads, in blocks of `block_tokens` (the kernel's default
+    if None)."""
+    blocks = {} if block_tokens is None else {"block_tokens": block_tokens}
 
     def run(
         rows: jax.Array,
@@ -257,10 +274,18 @@ def _project_op(head_dim: int):
         indices: jax.Array,
     ) -> jax.Array:
         return engram_kernel.engram_project(
-            rows, lookup_norm, weight, bias, indices, head_dim=head_dim, eps=_FP32_EPS
+            rows,
+            lookup_norm,
+            weight,
+            bias,
+            indices,
+            head_dim=head_dim,
+            eps=_FP32_EPS,
+            **blocks,
         )
 
-    op = pallas.jax_op(f"pallas::hy4_flash_engram_project_h{head_dim}", run)
+    suffix = "" if block_tokens is None else f"_b{block_tokens}"
+    op = pallas.jax_op(f"pallas::hy4_flash_engram_project_h{head_dim}{suffix}", run)
     op.register_fake(
         lambda rows, lookup_norm, weight, *args: rows.new_empty(
             rows.shape[0], weight.shape[1]
@@ -363,6 +388,13 @@ class FlashEngram(nn.Module):
         self.local_width = local_heads * head_dim
         self.total_width = len(sizes) * head_dim
         self.rank = get_tensor_model_parallel_rank()
+        # The gathered rows are each rank's in turn: every rank must hold as
+        # many heads.
+        tp = get_tensor_model_parallel_world_size()
+        self.gathers = tp > 1 and all(
+            end - start == local_heads
+            for start, end in (head_range(sizes, tp, rank) for rank in range(tp))
+        )
         hidden, hc = self.hidden_size, self.hc_mult
 
         def param(*shape: int) -> nn.Parameter:
@@ -377,12 +409,18 @@ class FlashEngram(nn.Module):
         # Flat, each head's `head_dim` values in turn: the layers' copies
         # stack into rows of this chip's width, which the kernel reads.
         self.lookup_norm_weight = param(self.local_width)
+        if self.gathers:
+            # Every head's: the projection of the gathered rows.
+            self.full_proj_weight = param(self.total_width, (hc + 1) * hidden)
+            self.full_proj_bias = param(hc + 1, hidden)
+            self.full_lookup_norm_weight = param(self.total_width)
         self.key_norm_weight = param(hc, hidden)
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
         self.unified_pre_gamma = param(hidden)
         self._gather_op = _gather_op(head_dim)
         self._project_op = _project_op(head_dim)
+        self._gathered_project_op = _project_op(head_dim, GATHER_BLOCK_TOKENS)
         self._update_op = _update_op(float(config.rms_norm_eps))
 
     def load_weight(self, name: str, value: torch.Tensor) -> bool:
@@ -426,13 +464,24 @@ class FlashEngram(nn.Module):
                 self.proj_weight.data[:, columns].copy_(
                     value[:, start : start + self.local_width].T.to(torch.bfloat16)
                 )
+                if self.gathers:
+                    self.full_proj_weight.data[:, columns].copy_(
+                        value.T.to(torch.bfloat16)
+                    )
             else:
                 bias = value if self.rank == 0 else torch.zeros_like(value)
                 self.proj_bias.data[index].copy_(bias.to(torch.bfloat16))
+                if self.gathers:
+                    self.full_proj_bias.data[index].copy_(value.to(torch.bfloat16))
             return True
         if family == "lookup_per_head_norms":
+            if self.gathers:
+                lanes = self.full_lookup_norm_weight.data[
+                    index * self.head_dim : (index + 1) * self.head_dim
+                ]
+                lanes.copy_(value.to(torch.bfloat16))
             if not self.table.head_start <= index < self.table.head_end:
-                return False
+                return self.gathers
             start = (index - self.table.head_start) * self.head_dim
             lanes = self.lookup_norm_weight.data[start : start + self.head_dim]
             lanes.copy_(value.to(torch.bfloat16))
@@ -513,16 +562,33 @@ class FlashEngram(nn.Module):
             hidden: `[T, hc * hidden]` iHC residual streams.
             pending: The previous block's output before its RMSNorm, its
                 post gates `[T, hc]` and that RMSNorm (its `weight`).
-            rows: `[T, local_heads * head_dim]` table rows (zero for missing
-                buckets).
+            rows: `[T, local_heads * head_dim]` this chip's heads' table rows
+                (zero for missing buckets).
             live: `[T, 1]`, 1 for tokens that have buckets, else 0.
         """
-        # The layer's small weights as their banks' stacks and its indices.
-        (lookup_norm, bias), indices = stacked_entries(
-            rows.device, (self, "lookup_norm_weight"), (self, "proj_bias")
-        )
-        proj = self._project_op(rows, lookup_norm, self.proj_weight, bias, indices)
-        proj = tensor_model_parallel_all_reduce(proj)
+        # A branch on the token count: each side gets its own trace
+        # (`compilation/shape_variants.py`).
+        if (
+            self.gathers
+            and rows.shape[0] >= GATHER_TOKENS
+            and shape_variants.can_branch_on_token_count()
+        ):
+            rows = tensor_model_parallel_all_gather(rows, dim=-1)
+            (lookup_norm, bias), indices = stacked_entries(
+                rows.device,
+                (self, "full_lookup_norm_weight"),
+                (self, "full_proj_bias"),
+            )
+            proj = self._gathered_project_op(
+                rows, lookup_norm, self.full_proj_weight, bias, indices
+            )
+        else:
+            # The layer's small weights as their banks' stacks and its indices.
+            (lookup_norm, bias), indices = stacked_entries(
+                rows.device, (self, "lookup_norm_weight"), (self, "proj_bias")
+            )
+            proj = self._project_op(rows, lookup_norm, self.proj_weight, bias, indices)
+            proj = tensor_model_parallel_all_reduce(proj)
         out, post, out_norm = pending
         stacks, indices = stacked_entries(
             hidden.device,
