@@ -19,7 +19,9 @@ The caches use the TensorCore layout of `kernels/mla/kv_cache_utils.py`:
 zero-padded to 128 bytes, byte-interleaved). The kernel quantizes the latents
 to FP8 in VMEM, copies each (request, page) run of nope rows with one DMA,
 and rebuilds the rope tiles of the run in VMEM: only a run's first tile can
-hold earlier tokens, so that tile alone is read back.
+hold earlier tokens, so that tile alone is read back. The per-run positions
+are divided with shifts (`kernels/pow2_div.py`): the scalar core walks one
+run per request.
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+from vllm_torchtpu.kernels.pow2_div import floor_div as div
+from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
 
 FP8_MAX = 448.0
 GROUP = 4
@@ -89,8 +93,8 @@ def _kernel(
         q_len = cu_q_ref[r + 1] - q_start
         kv_len = seq_lens_ref[r]
         first_pos = kv_len - q_len
-        lo_page = first_pos // page_size
-        hi_page = jnp.where(q_len > 0, (kv_len - 1) // page_size + 1, lo_page)
+        lo_page = div(first_pos, page_size)
+        hi_page = jnp.where(q_len > 0, div(kv_len - 1, page_size) + 1, lo_page)
 
         def per_page(pg, carry):
             count, tiles = carry
@@ -98,13 +102,13 @@ def _kernel(
             stop = jnp.minimum(kv_len, (pg + 1) * page_size)
             slot = begin - pg * page_size
             n = stop - begin
-            ntiles = (slot + n - 1) // GROUP - slot // GROUP + 1
+            ntiles = div(slot + n - 1, GROUP) - div(slot, GROUP) + 1
             meta[_PAGE, count] = block_tables_ref[r * pages_per_seq + pg]
             meta[_SLOT, count] = slot
             meta[_COUNT, count] = n
             meta[_TOKEN, count] = q_start + begin - first_pos
             meta[_TILE, count] = tiles
-            rounded = (ntiles + CHUNK_TILES - 1) // CHUNK_TILES * CHUNK_TILES
+            rounded = div(ntiles + CHUNK_TILES - 1, CHUNK_TILES) * CHUNK_TILES
             return count + 1, tiles + rounded
 
         return lax.fori_loop(lo_page, hi_page, per_page, count_and_tiles)
@@ -116,7 +120,7 @@ def _kernel(
     def segment(i):
         page, slot = meta[_PAGE, i], meta[_SLOT, i]
         n, token, tile = meta[_COUNT, i], meta[_TOKEN, i], meta[_TILE, i]
-        ntiles = (slot + n - 1) // GROUP - slot // GROUP + 1
+        ntiles = div(slot + n - 1, GROUP) - div(slot, GROUP) + 1
         return page, slot, n, token, tile, ntiles
 
     def nope_copy(i):
@@ -130,7 +134,7 @@ def _kernel(
     def first_tile_copy(i):
         page, slot, _, _, _, _ = segment(i)
         return pltpu.make_async_copy(
-            rope_flat.at[page * (page_size // GROUP) + slot // GROUP],
+            rope_flat.at[page * (page_size // GROUP) + div(slot, GROUP)],
             first_tiles.at[i],
             sems.at[1],
         )
@@ -139,12 +143,12 @@ def _kernel(
         page, slot, _, _, tile, ntiles = segment(i)
         return pltpu.make_async_copy(
             tile_stage.at[pl.ds(tile, ntiles)],
-            rope_flat.at[pl.ds(page * (page_size // GROUP) + slot // GROUP, ntiles)],
+            rope_flat.at[pl.ds(page * (page_size // GROUP) + div(slot, GROUP), ntiles)],
             sems.at[2],
         )
 
     def partial_first(i):
-        return meta[_SLOT, i] % GROUP != 0
+        return mod(meta[_SLOT, i], GROUP) != 0
 
     def each(body):
         def run(i, carry):
@@ -183,7 +187,7 @@ def _kernel(
 
     def build(i):
         _, slot, _, token, tile, ntiles = segment(i)
-        phase = slot % GROUP
+        phase = mod(slot, GROUP)
         old = first_tiles[i].reshape(GROUP, 128).astype(jnp.uint32)
         old = jnp.concatenate([old, jnp.zeros((rows - GROUP, 128), jnp.uint32)], 0)
 
@@ -196,7 +200,7 @@ def _kernel(
             ).reshape(CHUNK_TILES, GROUP, 128)
             return carry
 
-        lax.fori_loop(0, (ntiles + CHUNK_TILES - 1) // CHUNK_TILES, chunk, None)
+        lax.fori_loop(0, div(ntiles + CHUNK_TILES - 1, CHUNK_TILES), chunk, None)
 
     each(build)
     each(lambda i: rope_copy(i).start())
