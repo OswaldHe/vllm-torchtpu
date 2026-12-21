@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_HY4_INDEXPOOL_SC_SHARE: int = 10
     TPU_HY4_DSA_SC_COMPACT: str = "2"
+    TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS: int = 32
     TPU_HY4_DFLY_INT8_HEAD: bool = True
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -977,6 +978,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention. 0: the windows stream every KV block of their context.
     "TPU_HY4_DSA_SC_COMPACT": env_with_choices(
         "TPU_HY4_DSA_SC_COMPACT", "2", ["0", "1", "2"]
+    ),
+    # The fewest scheduled tokens (the program's padded count) of a Hy4-Flash
+    # program whose DSA layers compact verify windows (TPU_HY4_DSA_SC_COMPACT).
+    # The 16-token programs serve one or two requests: one request's window
+    # never won back the SparseCore calls' cost at the program's start and
+    # end, two at 32k context do (16 compacts them).
+    "TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS": env_nonnegative_int(
+        "TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS", 32
     ),
     # The Hy4-Flash DFly drafter's greedy lm_head passes read an int8 copy of
     # the lm_head shard (kernels/int8_top_tokens.py): half the bytes of bf16.

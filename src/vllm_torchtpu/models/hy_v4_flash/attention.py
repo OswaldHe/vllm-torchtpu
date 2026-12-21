@@ -55,6 +55,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.hy_v4_flash import (
     dsa_compact_sc,
     indexer_projections,
@@ -249,6 +250,16 @@ def compact_runs(window: int | None) -> int:
     return runs if runs and get_sparse_core_info() is not None else 0
 
 
+def program_compact_runs(runs: int, num_tokens: int) -> int:
+    """`runs` (`compact_runs`) in a program of `num_tokens` scheduled tokens,
+    0 below `TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS`. A program with any
+    SparseCore call idles the TensorCore ~14 us at its start and ~8 us at
+    its end (the drafter's ~9 and ~8 us), and its conditionals move XLA's
+    weight prefetches; one request's window never won that back on a v6e-8,
+    not even at 32k context."""
+    return runs if num_tokens >= envs.TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS else 0
+
+
 def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     """The cache write + masked MLA op, shared by the layers with the same
     head count, scales and window."""
@@ -278,7 +289,8 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
         )
         compact_verify = None
-        if runs and words:
+        stages = program_compact_runs(runs, ql_nope.shape[0])
+        if stages and words:
             assert verify_q_len is not None and sc_info is not None
             compact_verify = functools.partial(
                 dsa_compact_sc.attend_compacted,
@@ -292,7 +304,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
                 verify_q_len=verify_q_len,
                 bkv=_COMPACT_BKV,
                 stage_pages=dsa_compact_sc.STAGE_TOKENS // nope.shape[1],
-                stages=runs,
+                stages=stages,
                 sc_info=sc_info,
             )
         out = flash_mla.hy4_flash_mla(
