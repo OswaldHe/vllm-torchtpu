@@ -29,7 +29,10 @@ draft `k` is the greedy token of the target's LM head at slot `k + 1`'s
 hidden state, corrected with the embedding of the token before it (the
 bonus, then draft `k - 1`; `DFlyHiddenCorrection`). Each rank takes the
 argmax of its vocabulary shard and only those are gathered
-(`LogitsProcessor.get_top_tokens`), not the logits.
+(`LogitsProcessor.get_top_tokens`), not the logits. With
+`TPU_HY4_DFLY_INT8_HEAD`, those passes read an int8 copy of the lm_head shard
+instead (`kernels/int8_top_tokens.py`): half the bytes of a pass that is
+HBM-bound.
 
 The weights are the checkpoint's `model.dfly_layers.*`; dense FP8 ones load
 dequantized to bf16. The embedding and the LM head are the target's.
@@ -41,10 +44,14 @@ import functools
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, cast
 
+import jax
+import jax.numpy as jnp
 import torch
 from torch import nn
+from torch.tpu import pallas
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -56,6 +63,8 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels import int8_top_tokens
 from vllm_torchtpu.models.hy_v4_flash.attention import HyFlashAttention, quant_or_none
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.dfly_config import DFlySettings
@@ -258,6 +267,22 @@ class HYV4FlashDFlyModel(nn.Module):
         return hidden
 
 
+@functools.cache
+def _int8_top_tokens_op(valid: int):
+    """`[rows, 2]` f32: each row's largest logit of an int8 lm_head shard and
+    its shard index (`kernels/int8_top_tokens.py`)."""
+
+    def run(x: jax.Array, wq: jax.Array, scale: jax.Array) -> jax.Array:
+        val, idx = int8_top_tokens.int8_top_tokens(x, wq, scale, valid=valid)
+        return jnp.concatenate([val, idx.astype(jnp.float32)], axis=1)
+
+    op = pallas.jax_op(f"pallas::int8_top_tokens_v{valid}", run)
+    op.register_fake(
+        lambda x, wq, scale: x.new_empty((x.shape[0], 2), dtype=torch.float32)
+    )
+    return op
+
+
 class HYV4FlashDFlyForCausalLM(nn.Module):
     """The DFly draft on TPU; `bind_target` gives it the target's embedding
     and LM head."""
@@ -270,10 +295,42 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "dfly")
         )
         self._target: HYV4FlashForCausalLM | None = None
+        self._int8_head: Any = None
 
     def bind_target(self, target: HYV4FlashForCausalLM) -> None:
         # Not a submodule: the target's weights stay out of the draft's.
         object.__setattr__(self, "_target", target)
+        if envs.TPU_HY4_DFLY_INT8_HEAD:
+            self._quantize_head(target)
+
+    def _quantize_head(self, target: HYV4FlashForCausalLM) -> None:
+        """An int8 copy of the target's lm_head shard for the greedy drafts,
+        as `int8_top_tokens.quantize_rows` makes it."""
+        head, processor = target.lm_head, target.logits_processor
+        if (
+            getattr(head, "bias", None) is not None
+            or processor.soft_cap is not None
+            or processor.scale <= 0.0
+        ):
+            raise NotImplementedError(
+                "TPU_HY4_DFLY_INT8_HEAD needs a bias-free lm_head without a soft "
+                "cap and a positive logit scale; set TPU_HY4_DFLY_INT8_HEAD=0"
+            )
+        shard = head.shard_indices
+        rows = head.weight.shape[0]
+        valid = min(
+            rows - shard.num_org_vocab_padding,
+            processor.org_vocab_size - shard.org_vocab_start_index,
+        )
+        w = head.weight.detach().float()
+        amax = w.abs().amax(dim=1)
+        scale = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+        wq = torch.round(w / scale[:, None]).clamp(-127, 127).to(torch.int8)
+        del w
+        # Buffers, not parameters: graph inputs that no checkpoint loads.
+        self.register_buffer("head_int8", wq, persistent=False)
+        self.register_buffer("head_scale", scale[None, :], persistent=False)
+        self._int8_head = _int8_top_tokens_op(valid)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self._target is not None, "bind_target first"
@@ -290,7 +347,20 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         token of its vocabulary shard."""
         target = self._target
         assert target is not None, "bind_target first"
-        return target.logits_processor.get_top_tokens(target.lm_head, hidden)
+        if self._int8_head is None:
+            return target.logits_processor.get_top_tokens(target.lm_head, hidden)
+        # As `get_top_tokens`: each rank's (value, index) pair, then the
+        # first rank with the largest value.
+        head = target.lm_head
+        pair = self._int8_head(hidden, self.head_int8, self.head_scale)
+        start = head.shard_indices.org_vocab_start_index
+        pair = torch.stack([pair[:, 0], pair[:, 1] + start], dim=-1)
+        if head.tp_size == 1:
+            return pair[:, 1].to(torch.int64)
+        gathered = tensor_model_parallel_all_gather(pair, dim=-1)
+        gathered = gathered.view(hidden.shape[0], head.tp_size, 2)
+        rank = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+        return gathered[:, :, 1].gather(dim=-1, index=rank).squeeze(-1).to(torch.int64)
 
     def forward(
         self,

@@ -168,7 +168,7 @@ def test_top_tokens_are_the_argmax_of_the_logits():
         lm_head=lm_head,
         compute_logits=lambda hidden: processor(lm_head, hidden),
     )
-    draft = SimpleNamespace(_target=target)
+    draft = SimpleNamespace(_target=target, _int8_head=None)
     hidden = torch.randn(6, hidden_size, generator=generator)
     hidden[0] = torch.eye(hidden_size)[0]
 
@@ -177,6 +177,62 @@ def test_top_tokens_are_the_argmax_of_the_logits():
 
     assert torch.equal(got, want)
     assert got[0] == 3
+
+
+def _int8_draft(vocab, org_vocab, weight, *, device):
+    """A draft whose target's lm_head holds `weight`, quantized to int8."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(vocab, weight.shape[1], params_dtype=torch.bfloat16)
+    head.weight.data = weight
+    with set_current_vllm_config(VllmConfig()):
+        processor = LogitsProcessor(org_vocab)
+    target = SimpleNamespace(logits_processor=processor, lm_head=head.to(device))
+    draft = torch.nn.Module()
+    draft._target = target
+    dfly.HYV4FlashDFlyForCausalLM._quantize_head(draft, target)
+    return draft
+
+
+def test_int8_head_refuses_a_soft_capped_head(tensor_parallel_group):
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(64, 16, params_dtype=torch.bfloat16)
+    target = SimpleNamespace(
+        logits_processor=SimpleNamespace(soft_cap=30.0, scale=1.0), lm_head=head
+    )
+
+    with pytest.raises(NotImplementedError, match="TPU_HY4_DFLY_INT8_HEAD=0"):
+        dfly.HYV4FlashDFlyForCausalLM._quantize_head(torch.nn.Module(), target)
+
+
+@pytest.mark.tpu_test
+def test_int8_head_drafts_the_argmax_of_the_logits(tensor_parallel_group):
+    """With `TPU_HY4_DFLY_INT8_HEAD`, drafts are the bf16 logits' argmax
+    wherever it leads by more than the int8 error, the first index on a tie,
+    and never a row past the vocabulary."""
+    vocab, org_vocab, k = 4224, 4200, 512  # 4224: a partial last block
+    gen = torch.Generator().manual_seed(0)
+    weight = torch.randn(vocab, k, generator=gen) * k**-0.5
+    hidden = torch.randn(16, k, generator=gen)
+    # Row 4210 is past the vocabulary: it must lose though it scores best.
+    weight[4210] = hidden[0] / 4
+    # Rows 5 and 3000 tie far above the rest for hidden 1.
+    weight[5] = weight[3000] = hidden[1] / 4
+    weight, hidden = weight.bfloat16(), hidden.bfloat16()
+    draft = _int8_draft(vocab, org_vocab, weight, device="tpu")
+
+    got = dfly.HYV4FlashDFlyForCausalLM.top_tokens(draft, hidden.to("tpu")).cpu()
+
+    logits = hidden.double() @ weight.double().T
+    logits[:, org_vocab:] = -torch.inf
+    top2 = logits.topk(2).values
+    clear = top2[:, 0] - top2[:, 1] > 1e-2 * top2[:, 0].abs()
+    assert got.dtype == torch.int64 and got.shape == (16,)
+    assert got[1] == 5 and bool((got < org_vocab).all())
+    assert torch.equal(got[clear], logits.argmax(-1)[clear])
 
 
 class _Loader:

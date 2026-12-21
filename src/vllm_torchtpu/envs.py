@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_HY4_INDEXPOOL_SC_SHARE: int = 10
     TPU_HY4_DSA_SC_COMPACT: str = "2"
+    TPU_HY4_DFLY_INT8_HEAD: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
     TPU_PP_LONE_PROMPT_CHUNKS: bool = True
@@ -976,6 +977,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HY4_DSA_SC_COMPACT": env_with_choices(
         "TPU_HY4_DSA_SC_COMPACT", "2", ["0", "1", "2"]
     ),
+    # The Hy4-Flash DFly drafter's greedy lm_head passes read an int8 copy of
+    # the lm_head shard (kernels/int8_top_tokens.py): half the bytes of bf16.
+    # Drafts only; the target verifies them with its bf16 lm_head.
+    "TPU_HY4_DFLY_INT8_HEAD": env_bool("TPU_HY4_DFLY_INT8_HEAD", default=True),
     # Slice the rotary cos_sin caches to max model len at load to
     # minimize xla layout data copy overhead. Text-only.
     "TPU_ROPE_CACHE_TRUNCATE": env_bool("TPU_ROPE_CACHE_TRUNCATE"),
