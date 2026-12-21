@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import functools
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, cast
 
 import jax
@@ -98,6 +98,7 @@ from vllm_torchtpu.models.hy_v4_flash.all_reduce import (
 )
 from vllm_torchtpu.models.hy_v4_flash.attention import (
     HyFlashAttention,
+    compact_runs,
     keeps_unquantized_weights,
     quant_or_none,
 )
@@ -317,6 +318,27 @@ Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
 EngramRows = tuple[list[torch.Tensor], torch.Tensor]
 # How many layers before its Engram layer each table-row read starts.
 ENGRAM_GATHER_AHEAD = 2
+
+
+# Where an Engram layer's table-row read starts: a layer, and whether after
+# its attention instead of at its input.
+GatherStart = tuple[int, bool]
+
+
+def engram_gather_start(index: int, barriers: Iterable[int]) -> GatherStart:
+    """Where the table-row read of the Engram in front of layer `index`
+    starts: at the input of the layer `ENGRAM_GATHER_AHEAD` layers before
+    it or, if any of `barriers` lie in between, after the last one's
+    attention.
+
+    XLA finishes a SparseCore call in flight before a conditional that makes
+    SparseCore calls, such as the DSA layers' KV compaction in their
+    attention (`attention.compact_runs`). A read started before one would
+    stop the TensorCore there until its copies are done.
+    """
+    start = max(index - ENGRAM_GATHER_AHEAD, 0)
+    last = max((b for b in barriers if start <= b < index), default=None)
+    return (start, False) if last is None else (last, True)
 
 
 def _engram_hash_op(
@@ -908,6 +930,7 @@ class FlashDecoderLayer(nn.Module):
         hidden: torch.Tensor,
         engram: EngramRows,
         pending: Pending | None,
+        after_attention: Callable[[torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, Pending]:
         """One layer on the streams `[T, hc * d]` (the first layer gets the
         one embedding stream `[T, d]`, which its MLP's iHC mix writes out as
@@ -915,7 +938,8 @@ class FlashDecoderLayer(nn.Module):
 
         `pending` is the previous layer's MLP output, before its RMSNorm, with
         its post gates; this layer's is returned the same way, so the norm and
-        the addition fuse into the next iHC mix.
+        the addition fuse into the next iHC mix. `after_attention` gets the
+        attention's output as soon as it exists.
         """
         if self.engram_layer is not None:
             # Engram layers follow layer 0, so a block output is pending.
@@ -928,6 +952,8 @@ class FlashDecoderLayer(nn.Module):
             pending = None
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
         x = self.self_attn(positions, x, normalize=False)
+        if after_attention is not None:
+            after_attention(x)
         hidden, x, post = self.hc_mlp_layer.mix(
             hidden,
             self.post_attention_layernorm,
@@ -996,10 +1022,16 @@ class HYV4FlashModel(nn.Module):
             )
         self.layers = nn.ModuleList(layers)
         # The Engram layers whose table rows `forward` reads from each layer.
-        self._engram_gathers: dict[int, list[FlashDecoderLayer]] = {}
+        self._engram_gathers: dict[GatherStart, list[FlashDecoderLayer]] = {}
+        compacting = compact_runs(None) > 0
+        barriers = [
+            idx
+            for idx, layer in enumerate(layers)
+            if compacting and layer.self_attn.compressed_indexer is not None
+        ]
         for idx, layer in enumerate(layers):
             if layer.engram_layer is not None:
-                start = max(idx - ENGRAM_GATHER_AHEAD, 0)
+                start = engram_gather_start(idx, barriers)
                 self._engram_gathers.setdefault(start, []).append(layer)
         # Engram hash inputs, filled by the runner hook (`hooks.py`) before
         # each forward in one host-to-device copy (`EngramStaging`).
@@ -1066,6 +1098,22 @@ class HYV4FlashModel(nn.Module):
             out = tensor_model_parallel_all_reduce(out)
         return out
 
+    @staticmethod
+    def _read_engram_rows(
+        engram_rows: list[torch.Tensor],
+        live: torch.Tensor,
+        rows: list[torch.Tensor],
+        targets: Iterable[FlashDecoderLayer],
+        after: torch.Tensor,
+    ) -> None:
+        """Start the table-row reads of the `targets`' Engram layers after
+        `after`, appending them to `rows` in Engram order."""
+        for target in targets:
+            which = cast(int, target.engram_index)
+            assert which == len(rows), (which, len(rows))
+            engram = cast(FlashEngram, target.engram_layer)
+            rows.append(engram.gather(engram_rows[which], live, after=after))
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1083,13 +1131,18 @@ class HYV4FlashModel(nn.Module):
         pending = None
         for index, layer in enumerate(self.layers):
             # The table rows of the Engram layers `ENGRAM_GATHER_AHEAD` layers
-            # on; on the SparseCores their copies overlap the layers between.
-            for target in self._engram_gathers.get(index, ()):
-                which = cast(int, target.engram_index)
-                assert which == len(rows), (which, len(rows))
-                engram = cast(FlashEngram, target.engram_layer)
-                rows.append(engram.gather(engram_rows[which], live, after=hidden))
-            hidden, pending = layer(positions, hidden, (rows, live), pending)
+            # on, from this layer's input or its attention's output; on the
+            # SparseCores their copies overlap the layers between.
+            read = functools.partial(self._read_engram_rows, engram_rows, live, rows)
+            read(self._engram_gathers.get((index, False), ()), hidden)
+            later = self._engram_gathers.get((index, True))
+            hidden, pending = layer(
+                positions,
+                hidden,
+                (rows, live),
+                pending,
+                None if later is None else functools.partial(read, later),
+            )
         assert pending is not None
         out, post, out_norm = pending
         head = self.hc_head

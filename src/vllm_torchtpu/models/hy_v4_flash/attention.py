@@ -238,6 +238,17 @@ def _mla_gated_output_op():
     return op
 
 
+def compact_runs(window: int | None) -> int:
+    """Runs in which the SparseCores compact the DSA verify windows' KV
+    (`dsa_compact_sc.attend_compacted`) for a layer with this sliding window,
+    0 for none: only DSA layers (no window), with speculative decoding, on a
+    chip with SparseCores."""
+    if window is not None or static_verify_q_len(get_current_vllm_config()) is None:
+        return 0
+    runs = sparse_core_compact_runs()
+    return runs if runs and get_sparse_core_info() is not None else 0
+
+
 def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     """The cache write + masked MLA op, shared by the layers with the same
     head count, scales and window."""
@@ -252,9 +263,8 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     verify_bq = None if verify_q_len is None else -(-verify_q_len // 8) * 8
     # DSA verify windows over their selected groups, compacted by the
     # SparseCores; the verify call's KV block is the prefill one.
-    runs = sparse_core_compact_runs() if window is None and verify_q_len else 0
+    runs = compact_runs(window)
     sc_info = get_sparse_core_info() if runs else None
-    runs = runs if sc_info is not None else 0
     key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}_w{window}_v{verify_bq}"
     key += f"_c{runs}"
     if key in _OPS:

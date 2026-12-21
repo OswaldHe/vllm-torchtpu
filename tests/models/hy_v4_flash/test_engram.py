@@ -21,6 +21,10 @@ import torch
 
 from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, head_range
+from vllm_torchtpu.models.hy_v4_flash.model import (
+    FlashDecoderLayer,
+    engram_gather_start,
+)
 
 VOCAB = 300
 PAD = 7
@@ -554,3 +558,62 @@ def test_gated_update_matches_reference():
     )
     # The kernels sum in another order: a value or a gate a bf16 step apart.
     torch.testing.assert_close(out.float(), expected.float(), rtol=2 / 128, atol=2e-2)
+
+
+# Hy4-Flash's DSA layers: the ones whose KV compaction makes SparseCore calls.
+_DSA_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
+
+
+@pytest.mark.parametrize(
+    "index, barriers, expected",
+    [
+        # No compaction: at the input of the layer two ahead.
+        (11, (), (9, False)),
+        (1, (), (0, False)),
+        # A compacting layer in between: after its attention.
+        (11, _DSA_LAYERS, (9, True)),
+        (31, _DSA_LAYERS, (29, True)),
+        (1, _DSA_LAYERS, (0, True)),
+        (6, (4, 5), (5, True)),
+        # None in between: unchanged.
+        (21, _DSA_LAYERS, (19, False)),
+    ],
+)
+def test_gather_starts_after_the_last_compacting_attention(index, barriers, expected):
+    assert engram_gather_start(index, barriers) == expected
+
+
+def test_layer_hands_the_attention_output_to_after_attention():
+    calls = []
+    attn_out = torch.full((2, 4), 7.0)
+
+    class Recorder:
+        output_norm = None
+
+        def __init__(self, name, out=None):
+            self.name, self.out = name, out
+
+        def __call__(self, *args, **kwargs):
+            calls.append(self.name)
+            return self.out
+
+        def mix(self, hidden, norm, pending):
+            calls.append(self.name)
+            return hidden, attn_out, None
+
+    layer = SimpleNamespace(
+        engram_layer=None,
+        input_layernorm=None,
+        post_attention_layernorm=None,
+        hc_attn_layer=Recorder("attn mix"),
+        self_attn=Recorder("attention", attn_out),
+        hc_mlp_layer=Recorder("mlp mix"),
+        mlp=Recorder("mlp"),
+    )
+
+    def after(x):
+        calls.append("after")
+        assert x is attn_out
+
+    FlashDecoderLayer.forward(layer, None, torch.zeros(2, 4), ([], None), None, after)
+    assert calls == ["attn mix", "attention", "after", "mlp mix", "mlp"]
