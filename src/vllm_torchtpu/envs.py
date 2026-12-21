@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
+    TPU_HY4_INDEXPOOL_SC_SHARE: int = 10
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
     TPU_PP_LONE_PROMPT_CHUNKS: bool = True
@@ -960,6 +961,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental: shard DSv4 attention wq_b/wo_a/wo_b across a chip's two
     # cores while KV and attention stay DP (deepseek_v4/attn_intra_chip.py).
     "TPU_DSV4_ATTN_INTRA_CHIP_TP": env_bool("TPU_DSV4_ATTN_INTRA_CHIP_TP"),
+    # Sixteenths of a Hy4-Flash prefill's IndexPool selection blocks that the
+    # SparseCores select while the TensorCore makes the rest
+    # (kernels/hy_v4_flash/indexpool.py `select_groups`). Only with the
+    # scheduler flag that lets them overlap (models/hy_v4_flash/entry.py);
+    # zero keeps the selection on the TensorCore.
+    "TPU_HY4_INDEXPOOL_SC_SHARE": env_nonnegative_int("TPU_HY4_INDEXPOOL_SC_SHARE", 10),
     # Slice the rotary cos_sin caches to max model len at load to
     # minimize xla layout data copy overhead. Text-only.
     "TPU_ROPE_CACHE_TRUNCATE": env_bool("TPU_ROPE_CACHE_TRUNCATE"),

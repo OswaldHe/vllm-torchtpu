@@ -73,6 +73,7 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
 )
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import gated_output_all_reduce
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
+from vllm_torchtpu.models.hy_v4_flash.entry import sparse_core_select_share
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -526,12 +527,14 @@ class HyFlashIndexer(nn.Module):
         )
 
     def _op(self):
-        # The full verify windows share selection blocks (`select_groups`).
+        # The full verify windows share selection blocks, and the SparseCores
+        # select some prefill blocks (`select_groups`).
         verify_q_len = static_verify_q_len(get_current_vllm_config())
+        sc_share = sparse_core_select_share()
         key = (
             (
                 f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
-                f"_g{self.group_topk}_v{verify_q_len}"
+                f"_g{self.group_topk}_v{verify_q_len}_sc{sc_share}"
             )
             .replace(".", "p")
             .replace("+", "")
@@ -580,6 +583,7 @@ class HyFlashIndexer(nn.Module):
                 theta=theta,
                 group_topk=group_topk,
                 verify_q_len=verify_q_len,
+                sparse_core_share=sc_share,
             )
             return words, tail_cache, pool_cache
 

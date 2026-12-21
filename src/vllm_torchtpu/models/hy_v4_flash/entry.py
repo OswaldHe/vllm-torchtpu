@@ -48,6 +48,16 @@ def sparse_core_gather() -> bool:
     return SPARSE_CORE_OVERLAP_FLAG in env_override.experimental_libtpu_init_args()
 
 
+def sparse_core_select_share() -> int:
+    """Sixteenths of a prefill's IndexPool selection blocks that the
+    SparseCores select (`kernels/hy_v4_flash/indexpool.py`):
+    `TPU_HY4_INDEXPOOL_SC_SHARE` when the served `LIBTPU_INIT_ARGS` let them
+    overlap the TensorCore (`SPARSE_CORE_OVERLAP_FLAG`), else none."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_HY4_INDEXPOOL_SC_SHARE if sparse_core_gather() else 0
+
+
 class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
     """Rejects or adjusts the engine options the TPU Hy4-Flash port needs.
 
