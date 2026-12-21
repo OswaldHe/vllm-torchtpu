@@ -1215,7 +1215,7 @@ def select_groups(
     group_topk: int,
     prefill_rows: int | None = None,
     verify_q_len: int | None = None,
-    verify_rows: int = 64,
+    verify_rows: int | None = None,
     sparse_core_share: int = 0,
     sparse_core_min_tokens: int = 256,
     num_bufs: int = 4,
@@ -1241,7 +1241,11 @@ def select_groups(
             are such windows, and `verify_rows // 8` of them share a block
             (8 rows each) instead of taking one each. Without it they go
             with the prefills.
-        verify_rows: Rows of a verify block, a multiple of 8.
+        verify_rows: Rows of a verify block, a multiple of 8. By default 8
+            for each window the step's tokens can hold, at most 64: a block's
+            selection costs nearly as much for its idle rows as for its
+            windows' (one window at 32k context on a v6e: 64 rows 41 us,
+            16 rows 33 us).
         sparse_core_share: Sixteenths of the prefill tokens whose blocks the
             SparseCores select, where the chip has them and the step has
             `sparse_core_min_tokens` tokens: a first call scores those blocks,
@@ -1275,6 +1279,13 @@ def select_groups(
         prefill_rows = 128 if fits else 64
     # Rows past the last token are read by the last block of a request.
     decode_rows = -(-min(num_slots, tokens) // DECODE_ROWS) * DECODE_ROWS
+    # The most verify windows a step can hold (a prefill request takes a
+    # token or more).
+    windows = num_slots
+    if verify_q_len is not None:
+        windows = min(num_slots, max(1, tokens // verify_q_len))
+    if verify_rows is None:
+        verify_rows = DECODE_ROWS * min(8, windows)
     if prefill_rows % DECODE_ROWS or verify_rows % DECODE_ROWS:
         raise ValueError(f"block rows must be multiples of {DECODE_ROWS}")
     if verify_q_len is not None and not 1 <= verify_q_len <= DECODE_ROWS:
@@ -1318,8 +1329,8 @@ def select_groups(
     verify_segment = jnp.stack([decode_end, distribution[1]])
     prefill_segment = jnp.stack([prefill_start, distribution[2]])
     per_block = verify_rows // DECODE_ROWS
-    verify = ("verify", verify_rows, pl.cdiv(num_slots, per_block), per_block)
-    prefill = ("prefill", prefill_rows, num_slots, 1)
+    verify = ("verify", verify_rows, pl.cdiv(windows, per_block), per_block)
+    prefill = ("prefill", prefill_rows, min(num_slots, tokens), 1)
     # (mode, rows, grid, requests per block, segment, part)
     calls = []
     if sc_info is not None:

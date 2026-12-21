@@ -152,9 +152,10 @@ def test_indexpool_restarts_inside_shortened_windows(group_topk):
     _check_steps(SPEC_PLANS, group_topk)
 
 
-@pytest.mark.parametrize("verify_rows", [8, 16])
+@pytest.mark.parametrize("verify_rows", [8, 16, None])
 def test_indexpool_packs_full_verify_windows(verify_rows):
-    # Windows of exactly 6 tokens go to the verify blocks, 1 or 2 per block.
+    # Windows of exactly 6 tokens go to the verify blocks, 1 or 2 per block,
+    # or by default as many as the step's tokens hold.
     _check_steps(SPEC_PLANS, 6, verify_q_len=6, verify_rows=verify_rows)
 
 
