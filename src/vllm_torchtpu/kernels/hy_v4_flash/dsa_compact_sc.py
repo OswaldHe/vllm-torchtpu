@@ -217,25 +217,25 @@ def _kernel(
         mine = jnp.maximum(chunks - part + per - 1, 0) // per
         dummy = scalar(table_v, 0) * gpp
 
-        def copies(i):
-            c, b = part + i * per, i % _NBUF
-            out = pl.ds(page0 * gpp + c * _CHUNK, _CHUNK)
-            gathers = (
+        def gathers(i):
+            b = i % _NBUF
+            return [
                 pltpu.make_async_copy(
-                    nope_hbm.at[index_v.at[b]], nope_v.at[b], gather_sems.at[b]
-                ),
-                pltpu.make_async_copy(
-                    rope_hbm.at[index_v.at[b]], rope_v.at[b], gather_sems.at[b]
-                ),
-            )
-            writes = (
-                pltpu.make_async_copy(nope_v.at[b], nope_out.at[out], write_sems.at[b]),
-                pltpu.make_async_copy(rope_v.at[b], rope_out.at[out], write_sems.at[b]),
-            )
-            return c, b, gathers, writes
+                    src.at[index_v.at[b]], buf.at[b], gather_sems.at[b]
+                )
+                for src, buf in ((nope_hbm, nope_v), (rope_hbm, rope_v))
+            ]
+
+        def writes(i):
+            b = i % _NBUF
+            out = pl.ds(page0 * gpp + (part + i * per) * _CHUNK, _CHUNK)
+            return [
+                pltpu.make_async_copy(buf.at[b], dst.at[out], write_sems.at[b])
+                for buf, dst in ((nope_v, nope_out), (rope_v, rope_out))
+            ]
 
         def issue(i):
-            c, b, gathers, _ = copies(i)
+            c, b = part + i * per, i % _NBUF
             for m in range(_CHUNK // lanes):
                 k0 = pl.multiple_of(c * _CHUNK + m * lanes, lanes)
                 g = groups_v[pl.ds(k0, lanes)]
@@ -243,7 +243,7 @@ def _kernel(
                 index_v[b, pl.ds(m * lanes, lanes)] = jnp.where(
                     k0 + lane < n, pg * gpp + g % gpp, dummy
                 )
-            for d in gathers:
+            for d in gathers(i):
                 d.start()
 
         for j in range(_AHEAD):
@@ -258,20 +258,19 @@ def _kernel(
             def _():
                 @pl.when(i + _AHEAD >= _NBUF)
                 def _():
-                    for d in copies(i + _AHEAD - _NBUF)[3]:
+                    for d in writes(i + _AHEAD - _NBUF):
                         d.wait()
 
                 issue(i + _AHEAD)
 
-            _, _, gathers, writes = copies(i)
-            for d in gathers:
+            for d in gathers(i):
                 d.wait()
-            for d in writes:
+            for d in writes(i):
                 d.start()
 
         @pl.loop(jnp.maximum(mine - _NBUF, 0), mine)
         def _(i):
-            for d in copies(i)[3]:
+            for d in writes(i):
                 d.wait()
 
         # Each query's selection over the compact groups, one block of
