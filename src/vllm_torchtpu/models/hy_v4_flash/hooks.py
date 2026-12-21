@@ -20,6 +20,8 @@
   compiled forward hashes from. It always returns None (the stock forward
   runs). Under async scheduling with speculative decoding, `VerifyWindows`
   then corrects on the device the lookbacks the host cannot know yet.
+- `verify_logits`, `sample_verify_chunk`: plain-temperature verify chunks
+  sample from the lm_head's vocab shards (`vocab_verify`).
 """
 
 from __future__ import annotations
@@ -33,7 +35,8 @@ import torch
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging, engram_carry
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks
+from vllm_torchtpu.models.hy_v4_flash.vocab_verify import VocabParallelVerify
+from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks, VerifyChunk
 
 logger = init_logger(__name__)
 
@@ -76,6 +79,7 @@ class HYV4FlashHooks(ModelHooks):
         # Host copy of the backbone's `engram_inputs`.
         self._staging: np.ndarray | None = None
         self._windows: VerifyWindows | None = None
+        self._vocab_verify: VocabParallelVerify | None = None
 
     def on_load(self, runner: Any) -> None:
         # 648 fewer forward inputs, each costing the host time at every launch
@@ -83,6 +87,28 @@ class HYV4FlashHooks(ModelHooks):
         from vllm_torchtpu.models.hy_v4_flash.param_bank import bank_small_tensors
 
         bank_small_tensors(runner.model)
+        self._vocab_verify = VocabParallelVerify.resolve(runner)
+
+    def verify_logits(
+        self,
+        runner: Any,
+        scheduler_output: Any,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        md: Any = None,
+        cur_start_idx: int = 0,
+        cur_end_idx: int = 0,
+    ) -> Any | None:
+        if self._vocab_verify is None:
+            return None
+        return self._vocab_verify.logits(
+            runner, hidden_states, logits_indices, cur_start_idx, cur_end_idx
+        )
+
+    def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
+        if self._vocab_verify is None:
+            return None
+        return self._vocab_verify.sample(runner, chunk)
 
     def on_kv_cache_config(self, runner: Any, kv_cache_config: Any) -> None:
         backbone = _backbone(runner)
@@ -153,6 +179,8 @@ class HYV4FlashHooks(ModelHooks):
         return None
 
     def precompile(self, runner: Any) -> None:
+        if self._vocab_verify is not None:
+            self._vocab_verify.precompile(runner)
         backbone = _backbone(runner)
         windows = self._verify_windows(runner, backbone)
         if windows is not None:
