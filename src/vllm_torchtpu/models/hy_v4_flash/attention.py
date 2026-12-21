@@ -55,11 +55,16 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_torchtpu.kernels.hy_v4_flash import indexer_projections, indexpool
+from vllm_torchtpu.kernels.hy_v4_flash import (
+    dsa_compact_sc,
+    indexer_projections,
+    indexpool,
+)
 from vllm_torchtpu.kernels.hy_v4_flash import mla as flash_mla
 from vllm_torchtpu.kernels.mla import gated_output as mla_gated_output
 from vllm_torchtpu.kernels.mla import prologue as mla_prologue
 from vllm_torchtpu.kernels.mla import tensorcore_kv_write
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     static_verify_q_len,
@@ -73,13 +78,19 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
 )
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import gated_output_all_reduce
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
-from vllm_torchtpu.models.hy_v4_flash.entry import sparse_core_select_share
+from vllm_torchtpu.models.hy_v4_flash.entry import (
+    sparse_core_compact_runs,
+    sparse_core_select_share,
+)
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
 
 _OPS: dict[str, Any] = {}
+# KV tokens per block of the MLA's prefill and verify calls (its default),
+# to which the compact verify pages are filled.
+_COMPACT_BKV = 512
 
 
 def rope_interleaved(
@@ -239,7 +250,13 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     # windows, `1 + K` queries each, and ends them at `distribution[1]`.
     verify_q_len = static_verify_q_len(get_current_vllm_config())
     verify_bq = None if verify_q_len is None else -(-verify_q_len // 8) * 8
+    # DSA verify windows over their selected groups, compacted by the
+    # SparseCores; the verify call's KV block is the prefill one.
+    runs = sparse_core_compact_runs() if window is None and verify_q_len else 0
+    sc_info = get_sparse_core_info() if runs else None
+    runs = runs if sc_info is not None else 0
     key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}_w{window}_v{verify_bq}"
+    key += f"_c{runs}"
     if key in _OPS:
         return _OPS[key]
     mesh = get_vllm_model_wrapper_context().mesh
@@ -250,6 +267,24 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
         nope, rope = tensorcore_kv_write.write_kv(
             nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
         )
+        compact_verify = None
+        if runs and words:
+            assert verify_q_len is not None and sc_info is not None
+            compact_verify = functools.partial(
+                dsa_compact_sc.attend_compacted,
+                words=words[0],
+                seq_lens=seq_lens,
+                block_tables=tables,
+                query_start_loc=qsl,
+                distribution=dist,
+                cache_nope=nope,
+                cache_rope=rope,
+                verify_q_len=verify_q_len,
+                bkv=_COMPACT_BKV,
+                stage_pages=dsa_compact_sc.STAGE_TOKENS // nope.shape[1],
+                stages=runs,
+                sc_info=sc_info,
+            )
         out = flash_mla.hy4_flash_mla(
             ql_nope,
             q_pe,
@@ -265,7 +300,9 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             window=window,
             sm_scale=sm_scale,
             k_scale=k_scale,
+            prefill_bkv=_COMPACT_BKV,
             verify_bq=verify_bq,
+            compact_verify=compact_verify,
         )
         return nope, rope, out
 

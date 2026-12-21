@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_HY4_INDEXPOOL_SC_SHARE: int = 10
+    TPU_HY4_DSA_SC_COMPACT: str = "2"
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
     TPU_PP_LONE_PROMPT_CHUNKS: bool = True
@@ -967,6 +968,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduler flag that lets them overlap (models/hy_v4_flash/entry.py);
     # zero keeps the selection on the TensorCore.
     "TPU_HY4_INDEXPOOL_SC_SHARE": env_nonnegative_int("TPU_HY4_INDEXPOOL_SC_SHARE", 10),
+    # Runs (1 or 2) in which the SparseCores copy Hy4-Flash's DSA verify
+    # windows' selected KV groups into compact pages for the verify call
+    # (kernels/hy_v4_flash/dsa_compact_sc.py), on the steps where that saves
+    # TensorCore time; with 2 a second run's copies overlap the first's
+    # attention. 0: the windows stream every KV block of their context.
+    "TPU_HY4_DSA_SC_COMPACT": env_with_choices(
+        "TPU_HY4_DSA_SC_COMPACT", "2", ["0", "1", "2"]
+    ),
     # Slice the rotary cos_sin caches to max model len at load to
     # minimize xla layout data copy overhead. Text-only.
     "TPU_ROPE_CACHE_TRUNCATE": env_bool("TPU_ROPE_CACHE_TRUNCATE"),

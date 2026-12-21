@@ -58,6 +58,17 @@ def sparse_core_select_share() -> int:
     return envs.TPU_HY4_INDEXPOOL_SC_SHARE if sparse_core_gather() else 0
 
 
+def sparse_core_compact_runs() -> int:
+    """Runs in which the SparseCores copy DSA verify windows' selected
+    groups into compact pages for their attention (`kernels/hy_v4_flash/
+    dsa_compact_sc.py`), 0 for none: `TPU_HY4_DSA_SC_COMPACT`, but one
+    unless the served `LIBTPU_INIT_ARGS` let a second run's copies overlap
+    the first's attention (`SPARSE_CORE_OVERLAP_FLAG`)."""
+    from vllm_torchtpu import envs
+
+    return min(int(envs.TPU_HY4_DSA_SC_COMPACT), 2 if sparse_core_gather() else 1)
+
+
 class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
     """Rejects or adjusts the engine options the TPU Hy4-Flash port needs.
 
