@@ -674,6 +674,7 @@ def _select_kernel(
     weight_scale: float,
     verify_q: int,
     part: str = "all",
+    aliased: bool = False,
 ):
     """Score and select a block of `rows` tokens.
 
@@ -683,17 +684,17 @@ def _select_kernel(
     request's window of `verify_q` tokens in its own 8 rows of a shared
     block, so one selection serves several requests. Prefill (one grid step
     per request): the request's tokens in blocks of `rows`, sharing the
-    request's keys. Verify and prefill write into the previous call's words
-    (taken aliased, as the first of `refs`).
+    request's keys. With `aliased`, the call writes into the previous call's
+    output (taken as the first of `refs`).
 
-    A prefill call can leave blocks to the SparseCores
+    Verify and prefill calls can leave blocks to the SparseCores
     (`indexpool_sc.select_words`), those whose first token is a row of their
     table (`_sparse_core_rows`): `part="sc_keys"` scores just those and
-    writes their rows' sort keys `[T + rows, 1, Gk]` in place of the words;
+    writes their rows' sort keys `[T + pad, 1, Gk]` in place of the words;
     `part="tc_rest"` makes the words of the other blocks.
     """
     decode = mode == "decode"
-    if part != "sc_keys" and not decode:
+    if aliased:
         refs = refs[1:]
     (
         words_hbm,  # [T, 1, W] int32, or with part="sc_keys" [T + rows, 1, Gk] f32
@@ -905,8 +906,15 @@ def _select_kernel(
         per_block = rows // DECODE_ROWS
         r0 = first_req + pl.program_id(0) * per_block
         n_req = jnp.minimum(per_block, end_req - r0)
+        if part == "all":
+            mine = n_req > 0
+        else:
+            # Blocks past the segment read a token in range, unused.
+            token = jnp.minimum(cu_ref[jnp.minimum(r0, num_slots)], num_tokens - 1)
+            to_sc = segment_ref[2 + indexpool_sc.META_HEAD + token] >= 0
+            mine = (n_req > 0) & (to_sc if part == "sc_keys" else ~to_sc)
 
-        @pl.when(n_req > 0)
+        @pl.when(mine)
         def _():
             token_row = lax.broadcasted_iota(jnp.int32, (DECODE_ROWS, 1), 0)
             out_row = lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
@@ -992,6 +1000,33 @@ def _select_kernel(
                     load=load,
                 )
                 stream(lambda k: r0 + items[0, k], count, score)
+
+            if part == "sc_keys":
+                # Their keys, for the SparseCores' selection: 8 rows a
+                # request, as VMEM rows go in 8s, one request after the
+                # other, so that the rows past a window are rewritten by the
+                # next request's.
+                @pl.when(upper_max > budget)
+                def _():
+                    _to_keys(scores, upper, div(upper_max, 128) + 1)
+
+                    def key_copy(i, carry):
+                        cp = pltpu.make_async_copy(
+                            scores.at[pl.ds(pl.multiple_of(i * DECODE_ROWS, 8), 8)],
+                            words_hbm.at[
+                                pl.ds(first_token(i), DECODE_ROWS),
+                                0,
+                                pl.ds(0, scores.shape[1]),
+                            ],
+                            sems.at[1],
+                        )
+                        cp.start()
+                        cp.wait()
+                        return carry
+
+                    lax.fori_loop(0, n_req, key_copy, None)
+
+                return
 
             def out_copy(i):
                 return pltpu.make_async_copy(
@@ -1086,11 +1121,21 @@ def _select_kernel(
 
 
 def _sparse_core_rows(
-    seq_lens, query_start_loc, segment, tokens, rows, budget, share
+    seq_lens,
+    query_start_loc,
+    distribution,
+    *,
+    tokens: int,
+    prefill_rows: int,
+    verify_rows: int | None,
+    budget: int,
+    share: int,
 ) -> jax.Array:
     """The SparseCores' rows (`indexpool_sc.select_words` meta): the tokens of
-    the prefill blocks (one request's `rows` tokens) that select and start in
-    the first `share / 16` of the prefill tokens of `segment`."""
+    the first `share / 16` of the verify blocks (`verify_rows // 8` requests
+    each, with `verify_rows`), and of the prefill blocks (one request's
+    `prefill_rows` tokens) that select and start in the first `share / 16`
+    of the prefill tokens."""
     num_slots = seq_lens.shape[0]
     cu = query_start_loc
     t = jnp.arange(tokens, dtype=jnp.int32)[:, None]
@@ -1098,22 +1143,33 @@ def _sparse_core_rows(
     # takes a loop.
     slot = jnp.arange(num_slots, dtype=jnp.int32)[None, :]
     starts, ends = cu[None, :num_slots], cu[None, 1:]
-    in_req = (starts <= t) & (t < ends) & (slot >= segment[0]) & (slot < segment[1])
+    in_req = (starts <= t) & (t < ends)
+    first_prefill = distribution[0] if verify_rows is None else distribution[1]
+    sc = (slot >= first_prefill) & (slot < distribution[2])
+    if verify_rows is not None:
+        per_block = verify_rows // DECODE_ROWS
+        num_blocks = (distribution[1] - distribution[0] + per_block - 1) // per_block
+        block = (slot - distribution[0]) // per_block
+        sc_verify = (slot >= distribution[0]) & (slot < distribution[1])
+        sc |= sc_verify & (block < num_blocks * share // 16)
+    else:
+        sc_verify = jnp.zeros_like(slot, dtype=bool)
 
-    def of_req(x):
-        return jnp.sum(jnp.where(in_req, x, 0), axis=1, keepdims=True)
+    def of_req(x, mask=in_req):
+        return jnp.sum(jnp.where(mask, x, 0), axis=1, keepdims=True)
 
     start = of_req(starts)
     q_len = of_req(ends - starts)
     p_first = of_req(seq_lens[None, :]) - q_len
-    t_first, t_end = cu[segment[0]], cu[segment[1]]
-    sc_end = t_first + (t_end - t_first) * share // 16
     i = t - start
-    b = i // rows
-    n = jnp.minimum(rows, q_len - b * rows)
-    upper_max = (p_first + b * rows + n - 1) // GROUP
-    mine = jnp.any(in_req, axis=1, keepdims=True)
-    mine &= (start + b * rows < sc_end) & (upper_max > budget)
+    b = i // prefill_rows
+    n = jnp.minimum(prefill_rows, q_len - b * prefill_rows)
+    upper_max = (p_first + b * prefill_rows + n - 1) // GROUP
+    t_first, t_end = cu[first_prefill], cu[distribution[2]]
+    sc_end = t_first + (t_end - t_first) * share // 16
+    prefill_mine = (start + b * prefill_rows < sc_end) & (upper_max > budget)
+    is_verify = of_req(sc_verify.astype(jnp.int32)) > 0
+    mine = (of_req(sc.astype(jnp.int32)) > 0) & (is_verify | prefill_mine)
     upper = jnp.where(mine, (p_first + i) // GROUP, -1)[:, 0]
     t = t[:, 0]
     end = jnp.max(jnp.where(upper >= 0, t + 1, 0))
@@ -1233,80 +1289,64 @@ def select_groups(
 
     decodes = min(num_slots, tokens)
     prefill_start = decode_end if verify_q_len is None else distribution[1]
-    prefill_segment = jnp.stack([prefill_start, distribution[2]])
     sc_info = (
         get_sparse_core_info()
         if sparse_core_share and tokens >= sparse_core_min_tokens and not interpret
         else None
     )
     sc_table = None
+    verify_segment = jnp.stack([decode_end, distribution[1]])
+    prefill_segment = jnp.stack([prefill_start, distribution[2]])
+    per_block = verify_rows // DECODE_ROWS
+    verify = ("verify", verify_rows, pl.cdiv(num_slots, per_block), per_block)
+    prefill = ("prefill", prefill_rows, num_slots, 1)
+    # (mode, rows, grid, requests per block, segment, part)
     calls = []
     if sc_info is not None:
         sc_table = _sparse_core_rows(
             seq_lens,
             query_start_loc,
-            prefill_segment,
-            tokens,
-            prefill_rows,
-            budget,
-            sparse_core_share,
+            distribution,
+            tokens=tokens,
+            prefill_rows=prefill_rows,
+            verify_rows=None if verify_q_len is None else verify_rows,
+            budget=budget,
+            share=sparse_core_share,
         )
+        verify_segment = jnp.concatenate([verify_segment, sc_table])
         prefill_segment = jnp.concatenate([prefill_segment, sc_table])
         # First, so that the SparseCores start early.
-        calls.append(
-            (
-                "prefill",
-                prefill_rows,
-                prefill_segment,
-                num_slots,
-                pages_per_seq,
-                "sc_keys",
-            )
-        )
-    calls += [
+        if verify_q_len is not None:
+            calls.append((*verify, verify_segment, "sc_keys"))
+        calls.append((*prefill, prefill_segment, "sc_keys"))
+    rest = "all" if sc_info is None else "tc_rest"
+    calls.append(
         (
             "decode",
             decode_rows,
-            jnp.stack([jnp.int32(0), decode_end]),
             1,
-            num_slots * pages_per_seq,
+            num_slots,
+            jnp.stack([jnp.int32(0), decode_end]),
             "all",
         )
-    ]
-    if verify_q_len is not None:
-        per_block = verify_rows // DECODE_ROWS
-        calls.append(
-            (
-                "verify",
-                verify_rows,
-                jnp.stack([decode_end, distribution[1]]),
-                pl.cdiv(num_slots, per_block),
-                per_block * pages_per_seq,
-                "all",
-            )
-        )
-    calls.append(
-        (
-            "prefill",
-            prefill_rows,
-            prefill_segment,
-            num_slots,
-            pages_per_seq,
-            "all" if sc_info is None else "tc_rest",
-        )
     )
-    sc_words = None
-    for mode, rows, segment, grid, max_items, part in calls:
+    if verify_q_len is not None:
+        calls.append((*verify, verify_segment, rest))
+    calls.append((*prefill, prefill_segment, rest))
+    keys = sc_words = None
+    for mode, rows, grid, requests, segment, part in calls:
         decode = mode == "decode"
-        aliased = () if words is None or part == "sc_keys" else (words,)
+        previous = keys if part == "sc_keys" else words
+        aliased = () if previous is None else (previous,)
         if part == "sc_keys":
-            assert sc_info is not None and sc_table is not None
-            # Rows of keys for whole vectors of the SparseCores' words.
+            assert sc_info is not None
+            # Rows of keys for whole vectors of the SparseCores' words, and
+            # for the rows a block's last request writes past its end.
             gk = -(-columns // (32 * sc_info.num_lanes)) * (32 * sc_info.num_lanes)
-            # Rows of one token each, as the words: at any token.
-            out_shape = pltpu.HBM((tokens + prefill_rows, 1, gk), jnp.float32)
+            out_shape = pltpu.HBM((tokens + pad, 1, gk), jnp.float32)
         else:
             out_shape = pltpu.HBM((tokens, 1, width), jnp.int32)
+        max_items = requests * pages_per_seq
         out = pl.pallas_call(
             functools.partial(
                 _select_kernel,
@@ -1316,6 +1356,7 @@ def select_groups(
                 weight_scale=heads**-0.5 * DIM**-0.5,
                 verify_q=verify_q_len or 0,
                 part=part,
+                aliased=bool(aliased),
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
@@ -1359,14 +1400,17 @@ def select_groups(
             *common,
             *aliased,
         )
-        if part == "sc_keys":
-            sc_words = indexpool_sc.select_words(
-                out, sc_table, width=width, budget=budget, sc_info=sc_info
-            )
-        else:
+        if part != "sc_keys":
             words = out
-    if sc_words is not None:
-        assert sc_table is not None
+            continue
+        keys = out
+        if mode == "prefill":  # the last keys
+            assert sc_info is not None and sc_table is not None
+            sc_words = indexpool_sc.select_words(
+                keys, sc_table, width=width, budget=budget, sc_info=sc_info
+            )
+    if sc_table is not None:
+        assert sc_words is not None
         rows_sc = sc_table[indexpool_sc.META_HEAD :] >= 0
         words = jnp.where(rows_sc[:, None, None], sc_words, words)
     return words

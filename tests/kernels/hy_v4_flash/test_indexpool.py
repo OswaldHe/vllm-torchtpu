@@ -166,6 +166,20 @@ def test_indexpool_sparse_cores_select_leading_prefill_blocks(share):
     )
 
 
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(("verify_rows", "share"), [(8, 8), (16, 8), (8, 16)])
+def test_indexpool_sparse_cores_select_leading_verify_blocks(verify_rows, share):
+    # The verify blocks of 1 or 2 windows go to the SparseCores in order, as
+    # do the prefill blocks.
+    _check_steps(
+        SPEC_PLANS,
+        6,
+        verify_q_len=6,
+        verify_rows=verify_rows,
+        sparse_core_share=share,
+    )
+
+
 def _check_steps(
     plans, group_topk, verify_q_len=None, verify_rows=64, sparse_core_share=0
 ):
