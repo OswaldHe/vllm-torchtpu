@@ -44,6 +44,7 @@ block (`raw_key_order`, which the masks follow).
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -987,6 +988,8 @@ def hy4_flash_mla(
     decode_bufs: int = 6,
     prefill_bkv: int = 512,
     verify_bq: int | None = None,
+    compact_verify: Callable[[Callable[..., jax.Array], jax.Array], jax.Array]
+    | None = None,
 ) -> jax.Array:
     """Latent MLA attention with sinks over the paged caches.
 
@@ -1017,6 +1020,12 @@ def hy4_flash_mla(
             the rest in flight).
         verify_bq: Query tokens per block of the speculative verify windows,
             or None to run them with the prefill blocks.
+        compact_verify: DSA only, with `verify_bq`: runs the verify windows
+            as `compact_verify(run, out)`, where `run(out, kv, segment)`
+            attends the requests of `segment` (default: the windows) over
+            `kv`, `(cache_nope, cache_rope, mask_words, seq_lens,
+            block_tables)` over pages holding just their selected groups, or
+            over the caches without it (`dsa_compact_sc.attend_compacted`).
 
     Returns:
         `[T, H, 512]` bf16; rows past the scheduled tokens are zero.
@@ -1050,17 +1059,40 @@ def hy4_flash_mla(
     prefill_start = decode_end
     if verify_bq is not None:
         prefill_start = distribution[1]
-        out = _call(
-            *args,
-            out,
-            *meta,
-            jnp.stack([decode_end, prefill_start]).astype(jnp.int32),
+        verify = functools.partial(
+            _call,
+            q_nope,
+            q_pe,
+            cu_q=query_start_loc,
+            sinks=sinks,
+            sink_col=sink_col,
             bq=verify_bq,
             bkv=prefill_bkv,
             zero_tail=False,
             max_q_len=verify_bq,
             **common,
         )
+        windows = jnp.stack([decode_end, prefill_start]).astype(jnp.int32)
+
+        def run(out, kv=None, segment=windows):
+            if kv is None:
+                kv = (cache_nope, cache_rope, words, seq_lens, block_tables)
+            nope, rope, kv_words, kv_lens, kv_tables = kv
+            return verify(
+                cache_nope=nope,
+                cache_rope=rope,
+                words=kv_words,
+                out=out,
+                seq_lens=kv_lens,
+                block_tables=kv_tables,
+                segment=segment.astype(jnp.int32),
+            )
+
+        if compact_verify is None:
+            out = run(out)
+        else:
+            assert window is None, "only DSA layers select groups to compact"
+            out = compact_verify(run, out)
     return _call(
         *args,
         out,

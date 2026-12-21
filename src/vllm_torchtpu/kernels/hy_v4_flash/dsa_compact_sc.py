@@ -1,0 +1,607 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash DSA verify windows' selected KV groups, compacted on the
+SparseCores.
+
+The TensorCore attention (`mla.py`) streams every KV block a query block
+covers and masks the groups IndexPool did not select. A verify window's
+`1 + K` queries select at most 512 groups each, but scattered over the whole
+context, so at 32k tokens the window reads 64 blocks of 512 for about 8 of
+selected tokens. Here the SparseCores copy the union of each window's
+selections into compact pages laid out like the caches, and the verify call
+attends over those instead: compact group `k` holds the 4 tokens of the
+`k`-th group of the union, the window's own groups last and in order, so
+every query keeps its causal position (`4 * k + pos % 4`) and the sinks,
+softmax and RoPE (applied before caching) are unchanged.
+
+Per request, the vector subcores (`max(workers // R, 1)` a request) scan the
+union's bits into a group list, then copy it in chunks of `lanes` groups:
+one indexed gather from the caches' group views (32-bit, as the indexed
+transfers need) and one contiguous write. Past the union, up to the end of
+its KV block, a valid dummy group fills the pages, so no NaN byte pattern
+meets a zero probability in `P @ V`. Each query's selection over the compact
+groups becomes its new mask words.
+
+The SparseCore calls take ~20 us plus ~5.2 ns a group they copy (~1 TB/s
+of reads and writes) and save the verify call ~0.85 us a (request, KV
+block) it skips: from 8 windows over 32k tokens with ~1,000 groups each,
+418 us of verify call become ~120 us, in two stages whose copies and
+attention overlap. `attend_compacted` decides per step
+from the union sizes and runs either the SparseCore call and the verify call
+over its pages, or the verify call over the caches.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Callable
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
+
+from vllm_torchtpu.kernels.sparse_core import core_map_helper
+
+GROUP = 4
+# Groups a selection holds at most: the IndexPool budget plus the own group.
+SELECTION_GROUPS = 512
+# Compact KV tokens a stage may use (41 MiB of 1,024-token pages); a step
+# that needs more reads the caches.
+STAGE_TOKENS = 64 * 1024
+# Ints per window in `meta`.
+_META = 8
+# Groups an indexed gather copies, and gathers buffered and in flight.
+_CHUNK = 16
+_NBUF, _AHEAD = 4, 2
+# The step's cost model, fitted to the measured steps, in the verify call's
+# (request, KV block) steps of ~0.85 us: the compacted verify takes the
+# fixed blocks, more a window, and its copies (5.2 ns a group, 0.8 blocks a
+# compact block of 128 groups) and compact blocks, serially in one run; in
+# two, a second run's fixed blocks more, but the second run's copies overlap
+# the first's verify call.
+_FIXED_BLOCKS = 18
+_WINDOW_BLOCKS = 1.4
+_COPY_BLOCKS = 0.8
+_RUN_BLOCKS = 15
+# Planning (the union sizes) takes ~7 us of small TensorCore ops: a step
+# that cannot save that much even with the smallest unions skips it.
+_PLAN_BLOCKS = 8
+
+
+class CompactKV(NamedTuple):
+    """A verify call's caches and metadata over compact pages
+    (`mla.hy4_flash_mla`'s `compact_verify`)."""
+
+    cache_nope: jax.Array  # [pages, page, 4, 128] u8
+    cache_rope: jax.Array  # [pages, page // 4, 4, 128] u8
+    words: jax.Array  # [T, 1, Wc] int32
+    seq_lens: jax.Array  # [S] int32
+    block_tables: jax.Array  # [S * pages_per_seq] int32
+
+
+def _kernel(
+    head_hbm,  # [_META] int32: this stage's first and end window
+    meta_hbm,  # [R * _META] int32
+    words_hbm,  # [T, 1, W] int32
+    tables_hbm,  # [S * pps] int32 (pps a lane multiple)
+    nope_hbm,  # [P, page, 4, 128] u8
+    rope_hbm,  # [P, page // 4, 4, 128] u8
+    nope_out,  # [Pc * gpp, 4, 4, 128] u8
+    rope_out,  # [Pc * gpp, 4, 128] u8
+    words_out,  # [T, 1, Wc] int32
+    head_v,  # [_META]
+    meta_v,  # [_META]
+    words_v,  # [Q * W]: the window's selections
+    table_v,  # [pps]
+    groups_v,  # [cap + 2 * lanes]: the compact groups' cache groups
+    out_v,  # [Q * lanes]: one block of compact words
+    index_v,  # [_NBUF, _CHUNK]
+    nope_v,  # [_NBUF, _CHUNK, 4, 1, 128] int32
+    rope_v,  # [_NBUF, _CHUNK, 1, 128] int32
+    gather_sems,  # DMA [_NBUF]
+    write_sems,  # DMA [_NBUF]
+    load_sem,  # DMA
+    *,
+    q_len: int,
+    lanes: int,
+    workers: int,
+    num_cores: int,
+    page: int,
+    bkv: int,
+):
+    width = words_v.shape[0] // q_len
+    pps = table_v.shape[0]
+    gpp = page // GROUP
+    # The caches by group, then (4, 128) u8 tiles as 128 words: the indexed
+    # transfers move 32 bits.
+    nope_hbm = nope_hbm.reshape(-1, GROUP, 4, 128).bitcast(jnp.int32)
+    rope_hbm = rope_hbm.reshape(-1, 4, 128).bitcast(jnp.int32)
+    nope_out, rope_out = nope_out.bitcast(jnp.int32), rope_out.bitcast(jnp.int32)
+    wid = lax.axis_index("subcore") * num_cores + lax.axis_index("core")
+    lane = lax.iota(jnp.int32, lanes)
+
+    def scalar(ref, i):
+        v = ref[pl.ds(pl.multiple_of(i - (i & (lanes - 1)), lanes), lanes)]
+        return jnp.sum(jnp.where(lane == (i & (lanes - 1)), v, 0))
+
+    pltpu.sync_copy(head_hbm, head_v)
+    lo, num_req = scalar(head_v, 0), scalar(head_v, 1) - scalar(head_v, 0)
+    per = jnp.maximum(workers // jnp.maximum(num_req, 1), 1)
+    part = wid % per
+    stride = workers // per
+
+    @pl.loop(0, (num_req - wid // per + stride - 1) // stride)
+    def _(it):
+        r = lo + wid // per + it * stride
+        at = pl.multiple_of(r * _META, _META)
+        pltpu.sync_copy(meta_hbm.at[pl.ds(at, _META)], meta_v)
+        t0, page0 = scalar(meta_v, 0), scalar(meta_v, 1)
+        n_ctx, g0 = scalar(meta_v, 2), scalar(meta_v, 3)
+        n, slot = scalar(meta_v, 4), scalar(meta_v, 5)
+        loads = [
+            pltpu.make_async_copy(
+                words_hbm.at[t0 + q, 0], words_v.at[pl.ds(q * width, width)], load_sem
+            )
+            for q in range(q_len)
+        ]
+        loads.append(
+            pltpu.make_async_copy(
+                tables_hbm.at[pl.ds(pl.multiple_of(slot * pps, lanes), pps)],
+                table_v,
+                load_sem,
+            )
+        )
+        for d in loads:
+            d.start()
+        for d in loads:
+            d.wait()
+
+        # The union's groups before the window (`< g0`), set bits only.
+        def scan(v, count):
+            u = words_v[pl.ds(pl.multiple_of(v * lanes, lanes), lanes)]
+            for q in range(1, q_len):
+                u = (
+                    u
+                    | words_v[
+                        pl.ds(pl.multiple_of(q * width + v * lanes, lanes), lanes)
+                    ]
+                )
+            word = v * lanes + lane
+            full = jnp.where(word < g0 // 32, -1, (1 << (g0 % 32)) - 1)
+            u = u & jnp.where(word <= g0 // 32, full, 0).astype(jnp.int32)
+
+            def take(carry):
+                u, count = carry
+                low = u & (-u)
+                bit = lax.bitcast_convert_type(low.astype(jnp.float32), jnp.int32)
+                bit = ((bit >> 23) & 255) - 127
+                live = u != 0
+                plsc.store_compressed(
+                    groups_v.at[pl.ds(count, lanes)], word * 32 + bit, mask=live
+                )
+                return u ^ low, count + jnp.sum(live.astype(jnp.int32))
+
+            def more(carry):
+                return jnp.sum(jnp.where(carry[0] != 0, 1, 0)) > 0
+
+            return lax.while_loop(more, take, (u, count))[1]
+
+        lax.fori_loop(0, (g0 + 32 * lanes - 1) // (32 * lanes), scan, jnp.int32(0))
+        # Then the window's own groups, in order: at most 3, within two
+        # vectors from the aligned base of n_ctx.
+        base = pl.multiple_of(n_ctx - (n_ctx & (lanes - 1)), lanes)
+        for c in range(2):
+            at = pl.ds(base + c * lanes, lanes)
+            k = base + c * lanes + lane
+            own = (k >= n_ctx) & (k < n)
+            groups_v[at] = jnp.where(own, g0 + k - n_ctx, groups_v[at])
+
+        # Chunks of `_CHUNK` compact groups up to the end of the union's KV
+        # block, this worker's every `per`-th; past the union, the dummy.
+        chunks = (n * GROUP + bkv - 1) // bkv * (bkv // GROUP) // _CHUNK
+        mine = jnp.maximum(chunks - part + per - 1, 0) // per
+        dummy = scalar(table_v, 0) * gpp
+
+        def copies(i):
+            c, b = part + i * per, i % _NBUF
+            out = pl.ds(page0 * gpp + c * _CHUNK, _CHUNK)
+            gathers = (
+                pltpu.make_async_copy(
+                    nope_hbm.at[index_v.at[b]], nope_v.at[b], gather_sems.at[b]
+                ),
+                pltpu.make_async_copy(
+                    rope_hbm.at[index_v.at[b]], rope_v.at[b], gather_sems.at[b]
+                ),
+            )
+            writes = (
+                pltpu.make_async_copy(nope_v.at[b], nope_out.at[out], write_sems.at[b]),
+                pltpu.make_async_copy(rope_v.at[b], rope_out.at[out], write_sems.at[b]),
+            )
+            return c, b, gathers, writes
+
+        def issue(i):
+            c, b, gathers, _ = copies(i)
+            for m in range(_CHUNK // lanes):
+                k0 = pl.multiple_of(c * _CHUNK + m * lanes, lanes)
+                g = groups_v[pl.ds(k0, lanes)]
+                pg = plsc.load_gather(table_v, [jnp.clip(g // gpp, 0, pps - 1)])
+                index_v[b, pl.ds(m * lanes, lanes)] = jnp.where(
+                    k0 + lane < n, pg * gpp + g % gpp, dummy
+                )
+            for d in gathers:
+                d.start()
+
+        for j in range(_AHEAD):
+
+            @pl.when(j < mine)
+            def _(j=j):
+                issue(j)
+
+        @pl.loop(0, mine)
+        def _(i):
+            @pl.when(i + _AHEAD < mine)
+            def _():
+                @pl.when(i + _AHEAD >= _NBUF)
+                def _():
+                    for d in copies(i + _AHEAD - _NBUF)[3]:
+                        d.wait()
+
+                issue(i + _AHEAD)
+
+            _, _, gathers, writes = copies(i)
+            for d in gathers:
+                d.wait()
+            for d in writes:
+                d.start()
+
+        @pl.loop(jnp.maximum(mine - _NBUF, 0), mine)
+        def _(i):
+            for d in copies(i)[3]:
+                d.wait()
+
+        # Each query's selection over the compact groups, one block of
+        # `lanes` words (32 * lanes groups) at a time, the blocks shared out.
+        @pl.loop(0, (n + 32 * lanes - 1) // (32 * lanes))
+        def _(jb):
+            @pl.when(jb % per == part)
+            def _():
+                for q in range(q_len):
+                    block = jnp.zeros((lanes,), jnp.int32)
+                    for jj in range(lanes):
+                        word = jnp.int32(0)
+                        for c in range(32 // lanes):
+                            k0 = (jb * lanes + jj) * 32 + c * lanes
+                            k = k0 + lane
+                            g = groups_v[pl.ds(pl.multiple_of(k0, lanes), lanes)]
+                            sel = plsc.load_gather(
+                                words_v, [q * width + jnp.clip(g >> 5, 0, width - 1)]
+                            )
+                            hit = ((sel >> (g & 31)) & 1) & (k < n).astype(jnp.int32)
+                            word = word + jnp.sum(hit << (k & 31))
+                        block = jnp.where(lane == jj, word, block)
+                    out_v[pl.ds(q * lanes, lanes)] = block
+                for q in range(q_len):
+                    pltpu.sync_copy(
+                        out_v.at[pl.ds(q * lanes, lanes)],
+                        words_out.at[
+                            t0 + q, 0, pl.ds(pl.multiple_of(jb * lanes, lanes), lanes)
+                        ],
+                    )
+
+
+def _cost(compact_blocks, windows, stages):
+    """The compacted verify's blocks over `compact_blocks` of `windows`
+    (the cost model above), and whether two runs take fewer than one."""
+    c = compact_blocks.astype(jnp.float32)
+    copy = _COPY_BLOCKS * c
+    one = _FIXED_BLOCKS + _WINDOW_BLOCKS * windows.astype(jnp.float32) + copy + c
+    if stages == 1:
+        return one, jnp.bool_(False)
+    two = one + _RUN_BLOCKS + (jnp.maximum(copy, c) - copy - c) / 2
+    return jnp.minimum(one, two), two < one
+
+
+class _Plan(NamedTuple):
+    use: jax.Array  # bool: compaction pays this step
+    bounds: jax.Array  # [stages + 1] int32: each stage's first window
+    meta: jax.Array  # [R * _META] int32, the kernel's
+    seq_lens: jax.Array  # [S] compact KV lengths
+    block_tables: jax.Array  # [S * pages_per_seq] its stage's compact pages
+
+
+def _windows(seq_lens, distribution, *, tokens, q_len):
+    """Each possible verify window's index, whether it is one, and its KV
+    length: the runner leads the verify segment, from `distribution[0]`,
+    with full windows (`static_verify_q_len`), at most `tokens // q_len`."""
+    windows = min(seq_lens.shape[0], tokens // q_len)
+    r = jnp.arange(windows, dtype=jnp.int32)
+    live = r < distribution[1] - distribution[0]
+    seq = lax.dynamic_slice(
+        jnp.pad(seq_lens, (0, windows)), (distribution[0],), (windows,)
+    )
+    return r, live, jnp.where(live, seq, q_len)
+
+
+def _plan(
+    words,
+    seq_lens,
+    query_start_loc,
+    distribution,
+    *,
+    q_len,
+    bkv,
+    page,
+    stage_pages,
+    stages,
+):
+    """Each verify window's union size, stage, compact pages and length, and
+    whether the compaction pays (the cost model above)."""
+    tokens, _, width = words.shape
+    slots = seq_lens.shape[0]
+    pages_per_seq = -(-q_len * SELECTION_GROUPS * GROUP // page)
+    first = distribution[0]
+    num_req = distribution[1] - first
+    r, live, seq = _windows(seq_lens, distribution, tokens=tokens, q_len=q_len)
+    windows = r.shape[0]
+    t0 = query_start_loc[first] + r * q_len
+    g0 = (seq - q_len) // GROUP
+    # The union of each window's selections before its own groups.
+    rows = jnp.clip(t0[:, None] + jnp.arange(q_len)[None, :], 0, tokens - 1)
+    union = jnp.bitwise_or.reduce(words[rows, 0, :], axis=1)  # [R, W]
+    word = jnp.arange(width, dtype=jnp.int32)[None, :]
+    edge = (jnp.left_shift(1, g0 % 32) - 1)[:, None]
+    before = jnp.where(
+        word < (g0 // 32)[:, None], -1, jnp.where(word == (g0 // 32)[:, None], edge, 0)
+    )
+    n_ctx = jnp.sum(lax.population_count(union & before.astype(jnp.int32)), axis=1)
+    n = jnp.where(live, n_ctx + (seq - 1) // GROUP - g0 + 1, 0)
+    blocks = (n * GROUP + bkv - 1) // bkv
+    need = (blocks * bkv + page - 1) // page
+    # Windows in `stages` runs of `per`, each run's pages from 0.
+    cost, split = _cost(jnp.sum(blocks), num_req, stages)
+    full = jnp.sum(jnp.where(live, (seq + bkv - 1) // bkv, 0))
+    # The windows in one run or two of `per`, each run's pages from 0.
+    per = jnp.maximum(jnp.where(split, (num_req + 1) // 2, num_req), 1)
+    page0 = jnp.cumsum(need) - need
+    page0 = page0 - lax.cummax(jnp.where(r % per == 0, page0, 0))
+    use = (full > cost) & (jnp.max(page0 + need) <= stage_pages)
+    meta = jnp.stack([t0, page0, n_ctx, g0, n, first + r, seq, seq], axis=1)
+    bounds = jnp.minimum(jnp.arange(stages + 1, dtype=jnp.int32) * per, num_req)
+    seq_c = jnp.where(live, GROUP * (n - 1) + (seq - 1) % GROUP + 1, 0)
+    table = page0[:, None] + jnp.arange(pages_per_seq, dtype=jnp.int32)[None, :]
+    table = jnp.where(live[:, None], jnp.minimum(table, stage_pages - 1), 0)
+    # By slot: the windows' rows from `first`, zero elsewhere.
+    seq_c = lax.dynamic_update_slice(
+        jnp.zeros(slots + windows, jnp.int32), seq_c, (first,)
+    )
+    table = lax.dynamic_update_slice(
+        jnp.zeros((slots + windows, pages_per_seq), jnp.int32), table, (first, 0)
+    )
+    return _Plan(
+        use,
+        bounds,
+        meta.astype(jnp.int32).reshape(-1),
+        seq_c[:slots],
+        table[:slots].reshape(-1),
+    )
+
+
+def _copy(
+    plan,
+    stage,
+    words,
+    block_tables,
+    cache_nope,
+    cache_rope,
+    *,
+    q_len,
+    bkv,
+    stage_pages,
+    sc_info,
+):
+    """One SparseCore call: `plan`'s compact pages and words for one stage."""
+    tokens, _, width = words.shape
+    slots = plan.seq_lens.shape[0]
+    pps = block_tables.shape[0] // slots
+    page = cache_nope.shape[1]
+    lanes = sc_info.num_lanes
+    cap = q_len * SELECTION_GROUPS
+    gpp = page // GROUP
+    pps_lanes = -(-pps // lanes) * lanes
+    tables = jnp.pad(block_tables.reshape(slots, pps), ((0, 0), (0, pps_lanes - pps)))
+    head = jnp.zeros(_META, jnp.int32).at[:2].set(plan.bounds[stage : stage + 2])
+    nope, rope, compact_words = core_map_helper.kernel(
+        functools.partial(
+            _kernel,
+            q_len=q_len,
+            lanes=lanes,
+            workers=sc_info.num_cores * sc_info.num_subcores,
+            num_cores=sc_info.num_cores,
+            page=page,
+            bkv=bkv,
+        ),
+        out_type=(
+            jax.ShapeDtypeStruct((stage_pages * gpp, GROUP, 4, 128), cache_nope.dtype),
+            jax.ShapeDtypeStruct((stage_pages * gpp, 4, 128), cache_rope.dtype),
+            jax.ShapeDtypeStruct((tokens, 1, -(-cap // 32 // 128) * 128), jnp.int32),
+        ),
+        mesh=plsc.VectorSubcoreMesh(
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            num_cores=sc_info.num_cores,
+        ),
+        scratch_types=[
+            pltpu.VMEM((_META,), jnp.int32),
+            pltpu.VMEM((_META,), jnp.int32),
+            pltpu.VMEM((q_len * width,), jnp.int32),
+            pltpu.VMEM((pps_lanes,), jnp.int32),
+            pltpu.VMEM((cap + 2 * lanes,), jnp.int32),
+            pltpu.VMEM((q_len * lanes,), jnp.int32),
+            pltpu.VMEM((_NBUF, _CHUNK), jnp.int32),
+            pltpu.VMEM((_NBUF, _CHUNK, GROUP, 1, 128), jnp.int32),
+            pltpu.VMEM((_NBUF, _CHUNK, 1, 128), jnp.int32),
+            pltpu.SemaphoreType.DMA((_NBUF,)),
+            pltpu.SemaphoreType.DMA((_NBUF,)),
+            pltpu.SemaphoreType.DMA,
+        ],
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        name="hy4_flash_dsa_compact_sc",
+    )(
+        pltpu.with_memory_space_constraint(head, pltpu.HBM),
+        pltpu.with_memory_space_constraint(plan.meta, pltpu.HBM),
+        pltpu.with_memory_space_constraint(words, pltpu.HBM),
+        pltpu.with_memory_space_constraint(tables.reshape(-1), pltpu.HBM),
+        pltpu.with_memory_space_constraint(cache_nope, pltpu.HBM),
+        pltpu.with_memory_space_constraint(cache_rope, pltpu.HBM),
+    )
+    # In HBM, where the verify call streams them, or XLA may stage the pages
+    # through VMEM between the calls.
+    return CompactKV(
+        pltpu.with_memory_space_constraint(
+            nope.reshape(stage_pages, page, 4, 128), pltpu.HBM
+        ),
+        pltpu.with_memory_space_constraint(
+            rope.reshape(stage_pages, gpp, 4, 128), pltpu.HBM
+        ),
+        compact_words,
+        plan.seq_lens,
+        plan.block_tables,
+    )
+
+
+def _check(words, cache_nope, bkv, sc_info):
+    page = cache_nope.shape[1]
+    lanes = sc_info.num_lanes
+    assert page % bkv == 0 and bkv % (GROUP * lanes) == 0, (page, bkv)
+    assert words.shape[2] % lanes == 0 and words.dtype == jnp.int32, words.shape
+
+
+def compact_verify_groups(
+    words: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    *,
+    verify_q_len: int,
+    bkv: int,
+    stage_pages: int,
+    sc_info,
+) -> tuple[CompactKV, jax.Array]:
+    """The verify windows' selected groups in compact pages, in one stage,
+    and whether the compaction pays this step.
+
+    Args:
+        words: `[T, 1, W]` int32 group bits (`mla.hy4_flash_mla`'s).
+        seq_lens, block_tables, query_start_loc, distribution: the MLA
+            metadata; the verify windows are the requests from
+            `distribution[0]` to `distribution[1]`, `verify_q_len` queries
+            each.
+        cache_nope, cache_rope: the caches, after this step's writes.
+        verify_q_len: Queries a verify window.
+        bkv: The verify call's KV block: the compact pages are filled to it.
+        stage_pages: Compact pages to allocate; a step that needs more does
+            not pay.
+        sc_info: `plsc.get_sparse_core_info()`.
+    """
+    _check(words, cache_nope, bkv, sc_info)
+    kw = dict(q_len=verify_q_len, bkv=bkv, stage_pages=stage_pages)
+    page = cache_nope.shape[1]
+    plan = _plan(
+        words, seq_lens, query_start_loc, distribution, page=page, stages=1, **kw
+    )
+    compact = _copy(
+        plan, 0, words, block_tables, cache_nope, cache_rope, sc_info=sc_info, **kw
+    )
+    return compact, plan.use
+
+
+def attend_compacted(
+    attend: Callable[..., jax.Array],
+    out: jax.Array,
+    words: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    *,
+    verify_q_len: int,
+    bkv: int,
+    stage_pages: int,
+    stages: int,
+    sc_info,
+) -> jax.Array:
+    """The verify windows' attention, `attend(out, kv, segment)` per stage
+    over their selected groups in compact pages
+    (`compact_verify_groups`) on the steps where that pays, else
+    `attend(out)` over the caches.
+
+    With `stages` 2, a step with enough groups splits its windows into two
+    runs: the second run's SparseCore call copies its groups while the
+    TensorCore attends the first run's (with
+    `--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment`). A step
+    that would not pay even with the smallest unions, each window's first
+    selection and its own groups, skips the union sizes and the SparseCore
+    calls entirely.
+    """
+    assert stages in (1, 2), stages
+    _check(words, cache_nope, bkv, sc_info)
+    kw = dict(q_len=verify_q_len, bkv=bkv, stage_pages=stage_pages)
+    _, live, seq = _windows(
+        seq_lens, distribution, tokens=words.shape[0], q_len=verify_q_len
+    )
+    g0 = (seq - verify_q_len) // GROUP
+    least = jnp.minimum(g0, SELECTION_GROUPS - 1) + (seq - 1) // GROUP - g0 + 1
+    full = jnp.sum(jnp.where(live, (seq + bkv - 1) // bkv, 0))
+    fewest = jnp.sum(jnp.where(live, (least * GROUP + bkv - 1) // bkv, 0))
+
+    def planned(out):
+        plan = _plan(
+            words,
+            seq_lens,
+            query_start_loc,
+            distribution,
+            page=cache_nope.shape[1],
+            stages=stages,
+            **kw,
+        )
+
+        def compacted(out):
+            for stage in range(stages):
+                kv = _copy(
+                    plan,
+                    stage,
+                    words,
+                    block_tables,
+                    cache_nope,
+                    cache_rope,
+                    sc_info=sc_info,
+                    **kw,
+                )
+                segment = distribution[0] + plan.bounds[stage : stage + 2]
+                out = attend(out, kv, segment)
+            return out
+
+        return lax.cond(plan.use, compacted, attend, out)
+
+    least_cost, _ = _cost(fewest, distribution[1] - distribution[0], stages)
+    return lax.cond(full > least_cost + _PLAN_BLOCKS, planned, attend, out)
