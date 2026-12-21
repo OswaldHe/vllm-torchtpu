@@ -600,31 +600,51 @@ def _select_words(scores, upper, num_chunks, budget, width, select):
         return jnp.sum(acc, axis=1, keepdims=True)
 
     def radix():
-        # The sort keys, once for the 49 passes below. The minimum key of the
+        # The sort keys, once for the passes below. The minimum key of the
         # groups a row cannot see lies below the thresholds below, so the
         # passes need no visibility mask. (Its rows have more than `budget`
         # visible keys above it, so the k-th largest is above it too.)
         _to_keys(scores, upper, num_chunks)
 
         # Radix select of the budget-th largest key (unsigned order, MSB
-        # first).
-        def bit_step(b, found):
+        # first). A row is done once exactly `budget` keys have its prefix or
+        # more: they are its selection, whatever the lower bits. Rows within
+        # the budget keep every visible group and are done from the start.
+        # `done` is int32 0/1: Mosaic loops carry no boolean vectors.
+        def bits_left(carry):
+            b, _, done = carry
+            return (b < 32) & (jnp.min(done) == 0)
+
+        def bit_step(carry):
+            b, found, done = carry
             candidate = found | (jnp.int32(1) << (31 - b))
             signed = candidate ^ _INT_MIN
-            ok = count(lambda key, g: key >= signed) >= budget
-            return jnp.where(ok, candidate, found)
+            n = count(lambda key, g: key >= signed)
+            found = jnp.where((n >= budget) & (done == 0), candidate, found)
+            return b + 1, found, jnp.where(n == budget, 1, done)
 
-        kth = lax.fori_loop(0, 32, bit_step, jnp.zeros((rows, 1), jnp.int32)) ^ _INT_MIN
-        room = budget - count(lambda key, g: key > kth)
+        zeros = jnp.zeros((rows, 1), jnp.int32)
+        _, found, done = lax.while_loop(
+            bits_left,
+            bit_step,
+            (jnp.int32(0), zeros, jnp.where(upper <= budget, 1, 0)),
+        )
+        # A done row keeps the keys from its prefix up: `key > kth`, no ties.
+        kth = (found ^ _INT_MIN) - done
 
-        # Ties at the budget-th key: keep the lowest indices.
-        def index_step(b, found):
-            candidate = found | (jnp.int32(1) << (15 - b))
-            n = count(lambda key, g: (key == kth) & (g < candidate))
-            return jnp.where(n < room, candidate, found)
+        def ties():
+            # Ties at the budget-th key: keep the lowest indices.
+            room = budget - count(lambda key, g: key > kth)
 
-        cut = lax.fori_loop(0, 16, index_step, jnp.zeros((rows, 1), jnp.int32))
-        return kth, cut
+            def index_step(b, found):
+                candidate = found | (jnp.int32(1) << (15 - b))
+                n = count(lambda key, g: (key == kth) & (g < candidate))
+                return jnp.where(n < room, candidate, found)
+
+            return lax.fori_loop(0, 16, index_step, zeros)
+
+        cut = lax.cond(jnp.min(done) == 1, lambda: zeros, ties)
+        return kth, jnp.where(done == 1, -1, cut)
 
     def keep_all():
         return jnp.zeros((rows, 1), jnp.int32), jnp.zeros((rows, 1), jnp.int32)

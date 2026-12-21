@@ -30,6 +30,8 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from tests.utils.cost_estimates import kernel_cost_estimates
@@ -156,6 +158,64 @@ def test_indexpool_packs_full_verify_windows(verify_rows):
     _check_steps(SPEC_PLANS, 6, verify_q_len=6, verify_rows=verify_rows)
 
 
+@pytest.mark.parametrize("group_topk", [6, 64])
+@pytest.mark.parametrize("verify_q_len", [None, 6])
+def test_indexpool_keeps_the_lowest_of_tied_groups(group_topk, verify_q_len):
+    # Every third token's head weights are zero: it scores each group 0 and
+    # keeps the lowest groups, in blocks whose other rows select early.
+    plans = SPEC_PLANS if verify_q_len else [[(a, b, b) for a, b in p] for p in PLANS]
+    _check_steps(
+        plans, group_topk, verify_q_len=verify_q_len, verify_rows=16, tied=True
+    )
+
+
+def _select_words(scores, upper, budget):
+    """`indexpool._select_words` over `[rows, G]` f32 scores."""
+    rows, num_groups = scores.shape
+    width = indexpool.mask_words(num_groups)
+
+    def kernel(scores_ref, upper_ref, words_ref, keys_ref):
+        keys_ref[...] = scores_ref[...]
+        words_ref[...] = indexpool._select_words(
+            keys_ref, upper_ref[...], num_groups // 128, budget, width, True
+        )
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((rows, num_groups), jnp.float32)],
+        interpret=jax.default_backend() != "tpu",
+    )(jnp.asarray(scores), jnp.asarray(upper))
+
+
+@pytest.mark.parametrize("tied_row", [False, True])
+def test_select_words_stops_at_a_prefix_with_exactly_budget_keys(tied_row):
+    # Row 0: five 2.0s, a key just below 2.0 (group 0) and 1.0s: the first
+    # bit below the sign leaves exactly 5 keys at or above the prefix, so the
+    # row is done there. Row 1: all tied (or random), row 2: within the
+    # budget, rows 3-7 random.
+    budget, num_groups = 5, 256
+    rng = np.random.default_rng(0)
+    scores = rng.normal(size=(8, num_groups)).astype(np.float32)
+    scores[0] = 1.0
+    scores[0, 1:6] = 2.0
+    scores[0, 0] = np.nextafter(np.float32(2.0), np.float32(0.0))
+    if tied_row:
+        scores[1] = 0.0
+    upper = np.full((8, 1), num_groups - 1, np.int32)
+    upper[2] = 3
+    words = np.asarray(_select_words(scores, upper, budget))
+    for r in range(8):
+        u = int(upper[r, 0])
+        visible = scores[r, :u]
+        if u <= budget:
+            want = list(range(u))
+        else:
+            want = np.argsort(-visible, kind="stable")[:budget].tolist()
+        assert _groups(words[r]) == sorted(want + [u]), r
+    assert _groups(words[0]) == [1, 2, 3, 4, 5, num_groups - 1]
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("share", [8, 16])
 def test_indexpool_sparse_cores_select_leading_prefill_blocks(share):
@@ -181,13 +241,19 @@ def test_indexpool_sparse_cores_select_leading_verify_blocks(verify_rows, share)
 
 
 def _check_steps(
-    plans, group_topk, verify_q_len=None, verify_rows=64, sparse_core_share=0
+    plans,
+    group_topk,
+    verify_q_len=None,
+    verify_rows=64,
+    sparse_core_share=0,
+    tied=False,
 ):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
     step sees: the final keys before the next start, others after it. With
     `verify_q_len`, the requests with windows of that length come right
-    after the decodes, as the verify segment."""
+    after the decodes, as the verify segment. With `tied`, every third
+    token has zero head weights."""
     # Compiled on a TPU, emulated elsewhere.
     interpret = jax.default_backend() != "tpu"
     rng = np.random.default_rng(0)
@@ -238,6 +304,8 @@ def _check_steps(
         num_tokens = total + 3  # padded
         q = _bf16(rng.normal(size=(num_tokens, HEADS, 128)))
         hw = rng.normal(size=(num_tokens, HEADS)).astype(np.float32)
+        if tied:
+            hw[::3] = 0.0
         token_keys = np.zeros((num_tokens, 128), np.float32)
         for j, i in enumerate(order):
             a, b, _ = chunks[i]
