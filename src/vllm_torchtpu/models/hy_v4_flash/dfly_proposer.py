@@ -130,6 +130,8 @@ class DFlyProposer(DFlashProposer):
         self._skip_below: torch.Tensor | None = None
         self._drafter_drafts = 0
         self._history: torch.Tensor | None = None
+        # Each request's own memory outcomes (with the memory).
+        self._local: torch.Tensor | None = None
         self._rates = self._calibration = self._route_state = torch.empty(0)
         self._slots: dfly_memory.SlotTable | None = None
         self._row_slots: tuple[tuple[int, ...], torch.Tensor] = ((), torch.empty(0))
@@ -199,6 +201,7 @@ class DFlyProposer(DFlashProposer):
                     dtype=torch.int32,
                     device=device,
                 )
+                self._local = dfly_memory.initial_local_rates(slots + 1, device)
         target_layers = target_model.model.layers
         registered = self.vllm_config.compilation_config.static_forward_context
         names = []
@@ -338,10 +341,13 @@ class DFlyProposer(DFlashProposer):
             )
         row_slots = self._row_slots[1]
         if new and self._history is not None:
+            assert self._local is not None
             cleared = torch.tensor(
                 new + [scratch] * (rows - len(new)), dtype=torch.int32
             ).to(device)
-            self._history = _tpu_clear_rows(self._history, cleared)
+            self._history, self._local = _tpu_clear_rows(
+                self._history, self._local, cleared
+            )
         _, positions, _, active, _, _, bonus = inputs
         lengths = chunk.draft_lengths
         if lengths is None:
@@ -350,6 +356,7 @@ class DFlyProposer(DFlashProposer):
             self._history,
             self._rates,
             self._calibration,
+            self._local,
             self._route_state,
             row_slots,
             chunk.input_ids,
@@ -365,12 +372,13 @@ class DFlyProposer(DFlashProposer):
             lengths,
             block,
         )
-        self._history, self._rates, self._calibration = out
+        self._history, self._rates, self._calibration, self._local = out
         return (
             self._skip_below,
             self._history,
             self._rates,
             self._calibration,
+            self._local,
             self._route_state,
             row_slots,
         )
@@ -437,7 +445,7 @@ class DFlyProposer(DFlashProposer):
             out = draft(input_ids, positions, hidden, words)
             return draft.draft_tokens(out, bonus)
         k = self.speculative_config.num_speculative_tokens
-        skip_below, history, rates, calibration, state, slots = route
+        skip_below, history, rates, calibration, local, state, slots = route
         rows = bonus.shape[0]
         if history is None:
             zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
@@ -464,6 +472,7 @@ class DFlyProposer(DFlashProposer):
             rates,
             calibration,
             slots < state.shape[0] - 1,
+            None if local is None else local[slots.to(torch.int64)],
             skip_below=skip_below,
             skipped_token=self.mask_token_id,
         )
@@ -508,6 +517,7 @@ class DFlyProposer(DFlashProposer):
                 self._history,
                 self._rates,
                 self._calibration,
+                self._local,
                 self._route_state,
                 torch.full((rows,), scratch, dtype=torch.int32, device=device),
             )
@@ -654,8 +664,10 @@ class DFlyProposer(DFlashProposer):
 
 
 @tpu_compile
-def _tpu_clear_rows(history: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
-    return dfly_memory.clear_rows(history, slots)
+def _tpu_clear_rows(
+    history: torch.Tensor, local: torch.Tensor, slots: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return dfly_memory.clear_rows(history, local, slots)
 
 
 @tpu_compile
@@ -663,6 +675,7 @@ def _tpu_memory_write(
     history: torch.Tensor | None,
     rates: torch.Tensor,
     calibration: torch.Tensor,
+    local: torch.Tensor | None,
     route_state: torch.Tensor,
     row_slots: torch.Tensor,
     input_ids: torch.Tensor,
@@ -675,10 +688,11 @@ def _tpu_memory_write(
     next_tokens: torch.Tensor | None,
     draft_lengths: torch.Tensor,
     block_size: int,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
-    """The routing state after a target forward (`dfly_memory`): the rates
-    and calibration updated with the step's verify outcomes, and with a
-    token `history` the step's tokens and each block's bonus written."""
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """The routing state after a target forward (`dfly_memory`): the rates,
+    calibration and requests' own memory rates (`local`, with the memory)
+    updated with the step's verify outcomes, and with a token `history` the
+    step's tokens and each block's bonus written."""
     rows = bonus.shape[0]
     scratch = route_state.shape[0] - 1
     slots = torch.where(active, row_slots, scratch)
@@ -687,18 +701,18 @@ def _tpu_memory_write(
         truth = fit_rows(next_tokens, rows, INVALID_TOKEN_ID).to(torch.int32)
         known = (truth != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
         verified = fit_rows(draft_lengths, rows, 0) > 0
-        rates, calibration = dfly_memory.calibrate(
-            rates, calibration, route_state, slots, truth, known, verified
+        rates, calibration, local = dfly_memory.calibrate(
+            rates, calibration, route_state, slots, truth, known, verified, local
         )
     if history is None:
-        return history, rates, calibration
+        return history, rates, calibration, local
     # The blocks' positions run to the token bucket, past the last block.
     anchor = block_positions[: rows * block_size].view(rows, block_size)[:, 0]
     history = dfly_memory.write_tokens(
         history, row_slots, input_ids, position_ids, query_start_loc, num_reqs
     )
     history = dfly_memory.write_bonus(history, slots, anchor, bonus)
-    return history, rates, calibration
+    return history, rates, calibration, local
 
 
 @tpu_compile

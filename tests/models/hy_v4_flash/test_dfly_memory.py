@@ -89,9 +89,13 @@ def test_writes_land_by_position_and_padding_on_the_scratch_row():
     assert history[0, 9:11].tolist() == [14, 22]
     assert (history[1] == -1).all()
     assert int((history[:3] == 99).sum()) == 0
-    cleared = dfly_memory.clear_rows(history, torch.tensor([2, 3], dtype=torch.int32))
+    local = torch.ones(4, dfly_memory.NUM_RATES, 2)
+    cleared, local = dfly_memory.clear_rows(
+        history, local, torch.tensor([2, 3], dtype=torch.int32)
+    )
     assert (cleared[2] == -1).all()
     assert cleared[0, 9] == 14
+    assert local.sum(dim=(1, 2)).tolist() == [18.0, 18.0, 0.0, 0.0]
 
 
 def _decayed(value):
@@ -120,7 +124,7 @@ def test_calibrate_scores_both_routes_against_the_committed_tokens():
         dtype=torch.int32,
     )
     truth = torch.tensor([[5, 6, 7, -1], [7, 1, -1, -1], [3, -1, -1, -1]])
-    rates, calibration = dfly_memory.calibrate(
+    rates, calibration, local = dfly_memory.calibrate(
         rates,
         calibration,
         state,
@@ -128,7 +132,12 @@ def test_calibrate_scores_both_routes_against_the_committed_tokens():
         truth.to(torch.int32),
         torch.tensor([3, 2, 1], dtype=torch.int32),
         torch.tensor([True, True, False]),
+        dfly_memory.initial_local_rates(3, cpu),
     )
+    # Each request's own memory outcomes, undecayed.
+    assert local[0, 4].tolist() == [2.0, 3.0]
+    assert local[1, 8].tolist() == [2.0, 2.0]
+    assert local.sum() == 9.0
     assert rates[4].tolist() == pytest.approx([_decayed(2.0) + 2, _decayed(4.0) + 3])
     assert rates[8].tolist() == pytest.approx([_decayed(2.0) + 2, _decayed(4.0) + 2])
     assert rates[0].tolist() == [2.0, 4.0]
@@ -149,26 +158,45 @@ def test_calibrate_scores_both_routes_against_the_committed_tokens():
     assert changed == [[0, 12], [0, 14], [1, 10], [1, 12]]
 
 
-def test_route_takes_the_longer_expected_run_and_skips_unlikely_drafts():
+def _route_two_rows(local=None):
+    """`route` of a confident drafter's row without a match and an unsure
+    one's against a memory match of 5 (a shared rate of 0.9)."""
     cpu = torch.device("cpu")
     drafts = torch.tensor([[1, 2, 0, 0], [5, 6, 0, 0]], dtype=torch.int32)
     probs = torch.tensor([[0.9, 0.9], [0.3, 0.3]])
     tokens = torch.tensor([[7, 7, 7, 7], [8, 9, 10, 11]], dtype=torch.int32)
     rates = dfly_memory.initial_rates(cpu)
     rates[5] = torch.tensor([9.0, 10.0])
-    calibration = dfly_memory.initial_calibration(4, cpu)
-    out, state = dfly_memory.route(
+    return dfly_memory.route(
         drafts,
         probs,
         tokens,
         torch.tensor([0, 5], dtype=torch.int32),
         torch.tensor([0, 3], dtype=torch.int32),
         rates,
-        calibration,
+        dfly_memory.initial_calibration(4, cpu),
         torch.tensor([True, True]),
+        local,
         skip_below=torch.tensor(0.2),
         skipped_token=-7,
     )
+
+
+@pytest.mark.parametrize("own", [(0.0, 40.0), (40.0, 40.0)])
+def test_route_trusts_each_requests_own_memory_outcomes(own):
+    local = dfly_memory.initial_local_rates(2, torch.device("cpu"))
+    local[1, 5] = torch.tensor(own)
+    out, _ = _route_two_rows(local)
+    if own[0] == 0:
+        # Its memory never right: (0.9 * 8 + 0) / (8 + 40) = 0.15, and the
+        # drafter's 0.28 wins.
+        assert out[1].tolist() == [5, -7, -7, -7]
+    else:
+        assert out[1].tolist() == [8, 9, 10, -7]
+
+
+def test_route_takes_the_longer_expected_run_and_skips_unlikely_drafts():
+    out, state = _route_two_rows()
     # Row 0 has no match: the drafter's 2 drafts (bucket 14, ~0.91 each),
     # the rest skipped. Row 1's memory (0.9, 0.81, 0.73 over 3 valid tokens)
     # beats the drafter's 0.28 + 0.08.

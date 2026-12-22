@@ -31,7 +31,11 @@ by expected accepted length, and skips the drafts unlikely to survive. Both
 estimates are learned online from the verify outcomes (`calibrate`), as a
 test-time state update with no gradient:
 - the memory's acceptance rate per match length: its k-th draft survives
-  with `rate ** k`;
+  with `rate ** k`. Each request also counts its own memory's outcomes
+  (`initial_local_rates`), against which the shared rate weighs as
+  `LOCAL_PRIOR_TRIALS` trials: a request whose text repeats itself exactly
+  (code) comes to trust its memory more than one that only echoes its
+  structure (json);
 - the drafter's acceptance rate per draft position and bucket of its
   softmax probability (a calibration table): its k-th draft survives with
   the product of its first k drafts' rates.
@@ -64,6 +68,8 @@ NUM_RATES = 9
 DECAY = 0.995
 # Prior per match length: (accepted, trials), a rate of 0.5 over 4 trials.
 PRIOR = (2.0, 4.0)
+# Trials the shared memory rate weighs as against a request's own outcomes.
+LOCAL_PRIOR_TRIALS = 8.0
 # Probability buckets of the drafter's calibration, and the trials of each
 # bucket's prior (at its midpoint: an unseen bucket trusts the drafter).
 NUM_BUCKETS = 16
@@ -109,6 +115,12 @@ def initial_rates(device: torch.device) -> torch.Tensor:
     """`[NUM_RATES, 2]` f32 (accepted, trials) running sums at the prior."""
     rates = torch.tensor(PRIOR, dtype=torch.float32, device=device)
     return rates.expand(NUM_RATES, 2).clone()
+
+
+def initial_local_rates(slots: int, device: torch.device) -> torch.Tensor:
+    """`[slots, NUM_RATES, 2]` f32 (accepted, trials) sums of each request's
+    own memory outcomes, none yet (`clear_rows` resets a slot's)."""
+    return torch.zeros(slots, NUM_RATES, 2, dtype=torch.float32, device=device)
 
 
 def initial_calibration(drafts: int, device: torch.device) -> torch.Tensor:
@@ -187,13 +199,17 @@ def write_bonus(
     return out.view_as(history)
 
 
-def clear_rows(history: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
-    """`history` with rows `slots` (`[n]`, the scratch row for none) at -1."""
+def clear_rows(
+    history: torch.Tensor, local: torch.Tensor, slots: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`history` with rows `slots` (`[n]`, the scratch row for none) at -1,
+    and `local` with their rates at none."""
     cleared = torch.zeros(history.shape[0], dtype=torch.bool, device=history.device)
     cleared = cleared.index_put(
         (slots.to(torch.int64),), torch.ones_like(slots, dtype=torch.bool)
     )
-    return torch.where(cleared.unsqueeze(1), -1, history)
+    history = torch.where(cleared.unsqueeze(1), -1, history)
+    return history, torch.where(cleared.view(-1, 1, 1), 0.0, local)
 
 
 def lookup(
@@ -272,13 +288,14 @@ def calibrate(
     truth: torch.Tensor,
     known: torch.Tensor,
     verified: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(rates, calibration)` after scoring each `verified` row's last
+    local: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """`(rates, calibration, local)` after scoring each `verified` row's last
     proposals (`route_state[slot]`) against its committed tokens (`truth`
     `[rows, >= K]`, the first `known` of them real). The memory's adds a
     geometric trial per right token and one for its first wrong one to its
-    match length's rate; the drafter's adds each draft scored to its
-    position and bucket."""
+    match length's rate, and to its request's in `local`; the drafter's adds
+    each draft scored to its position and bucket."""
     state = route_state[row_slots]
     k = (state.shape[1] - _STATE) // 3
     match, valid = state[:, 0].to(torch.int64), state[:, 1:2]
@@ -295,6 +312,9 @@ def calibrate(
     index = torch.clamp(match, max=NUM_RATES - 1)
     prior = torch.tensor(PRIOR, dtype=rates.dtype, device=rates.device)
     rates = _accumulate(rates, index, sums, prior)
+    if local is not None:
+        at = row_slots.to(torch.int64) * NUM_RATES + index
+        local = local.view(-1, 2).index_add(0, at, sums).view(local.shape)
     proposed = buckets >= 0
     right = (drafts == truth) & reach & proposed
     md = torch.cumprod(right.to(torch.int32), dim=1).sum(dim=1, keepdim=True)
@@ -306,7 +326,7 @@ def calibrate(
     flat_prior = initial_calibration(k, calibration.device).reshape(-1, 2)
     flat = _accumulate(flat, index, sums, flat_prior)
     calibration = torch.cat([flat.view(k, NUM_BUCKETS, 2), calibration[k:]])
-    return rates, calibration
+    return rates, calibration, local
 
 
 def _accumulate(
@@ -329,6 +349,7 @@ def route(
     rates: torch.Tensor,
     calibration: torch.Tensor,
     live: torch.Tensor,
+    local: torch.Tensor | None = None,
     *,
     skip_below: torch.Tensor,
     skipped_token: int,
@@ -337,10 +358,12 @@ def route(
 
     `drafts` `[rows, K]` holds the drafter's first `D = probs.shape[1]`
     drafts, `probs` `[rows, D]` their probabilities; `tokens`, `match` and
-    `valid` are `lookup`'s. Each row takes the route with the longer expected
-    accepted length, and the drafts whose survival is below `skip_below`
-    become `skipped_token`. The state holds both routes' proposals, as
-    `initial_route_state` lays them out, for the next step's `calibrate`.
+    `valid` are `lookup`'s; `local` `[rows, NUM_RATES, 2]` holds each row's
+    request's own memory outcomes. Each row takes the route with the longer
+    expected accepted length, and the drafts whose survival is below
+    `skip_below` become `skipped_token`. The state holds both routes'
+    proposals, as `initial_route_state` lays them out, for the next step's
+    `calibrate`.
 
     `skip_below` 0 adapts the threshold to the step (`live` `[rows]` marks
     its requests): a draft pays when its survival, in tokens, beats what its
@@ -357,7 +380,12 @@ def route(
         rate_d = torch.nn.functional.pad(rate_d, (0, k - d))
         buckets = torch.nn.functional.pad(buckets, (0, k - d), value=-1)
     rate = rates[:, 0] / rates[:, 1]
-    q = rate[torch.clamp(match.to(torch.int64), max=NUM_RATES - 1)].unsqueeze(1)
+    index = torch.clamp(match.to(torch.int64), max=NUM_RATES - 1)
+    q = rate[index]
+    if local is not None:
+        own = local.gather(1, index.view(-1, 1, 1).expand(-1, 1, 2)).squeeze(1)
+        q = (q * LOCAL_PRIOR_TRIALS + own[:, 0]) / (LOCAL_PRIOR_TRIALS + own[:, 1])
+    q = q.unsqueeze(1)
     j = torch.arange(k, device=device).unsqueeze(0)
     has_m = (j < valid.unsqueeze(1)) & (match > 0).unsqueeze(1)
     rate_m = torch.where(has_m, q, 0.0)
