@@ -392,14 +392,20 @@ def insert_ngrams(
     min_n: int,
 ) -> torch.Tensor:
     """`table` with the n-grams of `history` ending at rows `slots`,
-    positions `ends` (`[T]`, where `keep`) as their hashes' latest."""
+    positions `ends` (`[T]`, where `keep`) as their hashes' latest. Of the
+    inserts on one entry, the largest `slot * width + end` stays: a row's
+    latest, and the same on every chip (a scatter's winner among equal
+    indices is not, and the tensor-parallel ranks must draft alike)."""
     n_tables, cols = table.shape
     keys = _ngram_keys(_windows(history, slots, ends, min_n + n_tables - 1), min_n)
     keys = torch.where(keep.unsqueeze(1) & (keys >= 0), keys, cols - 1)
     index = torch.arange(n_tables, device=table.device) * cols + keys
     entry = slots.to(torch.int64) * history.shape[1] + ends.to(torch.int64)
     entry = entry.to(torch.int32).unsqueeze(1).expand_as(index)
-    return table.flatten().index_put((index.flatten(),), entry.flatten()).view_as(table)
+    out = table.flatten().scatter_reduce(
+        0, index.flatten(), entry.flatten(), reduce="amax", include_self=False
+    )
+    return out.view_as(table)
 
 
 def table_lookup(

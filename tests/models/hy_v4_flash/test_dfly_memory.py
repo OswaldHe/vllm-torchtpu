@@ -428,6 +428,23 @@ def test_table_continues_from_other_requests_texts(rows):
         assert tokens[0, : len(want)].tolist() == want
 
 
+def test_table_keeps_a_steps_latest_occurrence_whatever_the_insert_order():
+    history = _texts()
+    history[1, :9] = torch.tensor([9, 7, 8, 30, 31, 32, 7, 8, 33])
+    # One step's inserts of [7, 8] ending at 7 and 2, in that order.
+    ends = torch.tensor([7, 2], dtype=torch.int32)
+    table = dfly_memory.insert_ngrams(
+        dfly_memory.initial_table(MIN_N, MAX_N, CPU),
+        history,
+        torch.ones(2, dtype=torch.int32),
+        ends,
+        torch.ones(2, dtype=torch.bool),
+        min_n=MIN_N,
+    )
+    tokens, match, valid = _table_lookup(history, table)
+    assert (int(match[0]), int(valid[0]), int(tokens[0, 0])) == (2, 1, 33)
+
+
 def test_table_skips_texts_since_replaced():
     history = _texts()
     table = _insert(dfly_memory.initial_table(MIN_N, MAX_N, CPU), history, [1, 2])
@@ -684,7 +701,8 @@ def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests):
 @pytest.mark.tpu_test
 def test_table_on_the_chip_matches_the_host(device):
     """The table's inserts and lookups compiled for the chip (int64 hashes,
-    gathers and scatters) give what they give on the host."""
+    gathers and scatters) give what they give on the host, an entry many
+    inserts share included."""
     from torch_tpu._internal import compile as tpu_compile
 
     gen = torch.Generator().manual_seed(0)
@@ -702,32 +720,16 @@ def test_table_on_the_chip_matches_the_host(device):
     def insert(table, history, owner, ends, keep):
         return dfly_memory.insert_ngrams(table, history, owner, ends, keep, min_n=2)
 
-    # Inserts: distinct tokens, so that no two inserts share an entry.
-    history = torch.full((slots + 1, width), -1, dtype=torch.int32)
-    for slot, n in enumerate(lengths):
-        history[slot, :n] = torch.arange(n) + 1000 * slot
-    inputs = (dfly_memory.initial_table(2, 8, CPU), history, owner, ends, keep)
-    got = chip(insert)(*(x.to(device) for x in inputs)).cpu()
-    want = insert(*inputs)
-    # Entries two n-grams hash to keep either insert.
-    keys = dfly_memory._ngram_keys(
-        dfly_memory._windows(history, owner, ends, 8), min_n=2
-    )
-    keys = torch.where(keep.unsqueeze(1) & (keys >= 0), keys, want.shape[1] - 1)
-    flat = torch.arange(keys.shape[1]) * want.shape[1] + keys
-    inserts = torch.bincount(flat.flatten(), minlength=want.numel()).view_as(want)
-    once = inserts <= 1
-    assert (got[once] == want[once]).all()
-    entry = (owner * width + ends).to(torch.int32).unsqueeze(1).expand_as(flat)
-    for index in (~once).flatten().nonzero().flatten().tolist():
-        if index % want.shape[1] != want.shape[1] - 1:
-            assert int(got.flatten()[index]) in entry[flat == index].tolist()
-
-    # Lookups in a table of a small vocabulary's text, built on the host.
+    # A small vocabulary's text: many inserts share an entry.
     history = torch.randint(0, 5, (slots + 1, width), generator=gen, dtype=torch.int32)
     for slot, n in enumerate(lengths):
         history[slot, n:] = -1
-    table = insert(dfly_memory.initial_table(2, 8, CPU), history, owner, ends, keep)
+    inputs = (dfly_memory.initial_table(2, 8, CPU), history, owner, ends, keep)
+    table = insert(*inputs)
+    got = chip(insert)(*(x.to(device) for x in inputs)).cpu()
+    assert (got == table).all()
+
+    # Lookups in that table.
     rows = torch.tensor([0, 2, 3, 4, 8], dtype=torch.int32)
     anchor = torch.tensor([lengths[r] - 1 for r in rows.tolist()], dtype=torch.int32)
     drafts = torch.randint(0, 5, (rows.shape[0], 3), generator=gen, dtype=torch.int32)
