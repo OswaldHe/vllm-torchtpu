@@ -471,9 +471,10 @@ class DFlyProposer(DFlashProposer):
         the token memory's and skipped (`dfly_memory.route`), and the new
         route state. The memory's search at the anchor runs first: on the
         SparseCores it overlaps the drafter's forward; its continuation of the
-        drafts (the splice) follows them. Where a request's own text has no
-        match, both take the n-gram table's continuation from another
-        request's text."""
+        drafts (the splice) follows them. Both also look the n-gram table
+        over all requests' texts up; the route weighs every continuation
+        found, of the anchor or of the drafts from a splice point, against
+        the drafter's drafts."""
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
         if route is None:
             out = draft(input_ids, positions, hidden, words)
@@ -485,9 +486,10 @@ class DFlyProposer(DFlashProposer):
         if history is None:
             zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
             proposals = (zeros.new_zeros((rows, k)), zeros, zeros)
+            from_table = proposals
         else:
             assert table is not None
-            # The request's own text (on the SparseCores), then the n-gram
+            # The request's own text (on the SparseCores), and the n-gram
             # table over all requests' texts.
             proposals = dfly_memory.lookup(
                 history,
@@ -498,7 +500,7 @@ class DFlyProposer(DFlashProposer):
                 length=k,
                 sc_op=self._memory_sc,
             )
-            shared = dfly_memory.table_lookup(
+            from_table = dfly_memory.table_lookup(
                 history,
                 table,
                 dfly_memory.text_windows(history, slots, anchor, MEMORY_MAX_N),
@@ -506,48 +508,64 @@ class DFlyProposer(DFlashProposer):
                 min_n=MEMORY_MIN_N,
                 length=k,
             )
-            proposals = dfly_memory.with_table(proposals, shared)
         out = draft(input_ids, positions, hidden, words)
         drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)
-        splice, points = None, self._splice_points
-        if history is not None and points:
-            # The memory's continuations of the drafts from each splice
-            # point, one query per row and point: after the forward, on the
-            # SparseCores where they are.
+        splice, points = None, ()
+        if history is not None:
             assert table is not None
-            n = len(points)
-            used = torch.tensor(points, dtype=torch.int32, device=drafts.device)
-            used = used.repeat_interleave(rows)
-            found = dfly_memory.lookup(
-                history,
-                slots.repeat(n),
-                anchor.repeat(n),
-                min_n=MEMORY_MIN_N,
-                max_n=MEMORY_MAX_N,
-                length=k - min(points),
-                sc_op=self._splice_sc,
-                tail=drafts.repeat(n, 1),
-                tail_len=used,
+            # The route's candidates after the drafter's first `points[i]`
+            # drafts: the table's continuation of the anchor (0 drafts), and
+            # the own text's and the table's continuations of the drafts from
+            # each splice point, one query per row and point: after the
+            # forward, on the SparseCores where they are.
+            candidates, points = [from_table], (0,)
+            n = len(self._splice_points)
+            if n:
+                used = torch.tensor(
+                    self._splice_points, dtype=torch.int32, device=drafts.device
+                ).repeat_interleave(rows)
+                length = k - min(self._splice_points)
+                own = dfly_memory.lookup(
+                    history,
+                    slots.repeat(n),
+                    anchor.repeat(n),
+                    min_n=MEMORY_MIN_N,
+                    max_n=MEMORY_MAX_N,
+                    length=length,
+                    sc_op=self._splice_sc,
+                    tail=drafts.repeat(n, 1),
+                    tail_len=used,
+                )
+                window = dfly_memory.text_windows(
+                    history,
+                    slots.repeat(n),
+                    anchor.repeat(n),
+                    MEMORY_MAX_N,
+                    drafts.repeat(n, 1),
+                    used,
+                )
+                shared = dfly_memory.table_lookup(
+                    history,
+                    table,
+                    window,
+                    slots.repeat(n),
+                    min_n=MEMORY_MIN_N,
+                    length=length,
+                )
+                for i, point in enumerate(self._splice_points):
+                    part = slice(i * rows, (i + 1) * rows)
+                    candidates += [
+                        tuple(x[part] for x in own),
+                        tuple(x[part] for x in shared),
+                    ]
+                    points += (point, point)
+            splice = (
+                torch.stack(
+                    [F.pad(c[0], (0, k - c[0].shape[1])) for c in candidates], 1
+                ),
+                torch.stack([c[1].to(torch.int32) for c in candidates], 1),
+                torch.stack([c[2].to(torch.int32) for c in candidates], 1),
             )
-            window = dfly_memory.text_windows(
-                history,
-                slots.repeat(n),
-                anchor.repeat(n),
-                MEMORY_MAX_N,
-                drafts.repeat(n, 1),
-                used,
-            )
-            shared = dfly_memory.table_lookup(
-                history,
-                table,
-                window,
-                slots.repeat(n),
-                min_n=MEMORY_MIN_N,
-                length=k - min(points),
-            )
-            found = dfly_memory.with_table(found, shared)
-            splice = tuple(x.view(n, rows, -1).transpose(0, 1) for x in found)
-            splice = (splice[0], splice[1][..., 0], splice[2][..., 0])
         drafts = F.pad(drafts, (0, k - drafts.shape[1]))
         drafts, new_state = dfly_memory.route(
             drafts,

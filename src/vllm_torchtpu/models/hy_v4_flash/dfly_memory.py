@@ -417,7 +417,8 @@ def table_lookup(
     min_n: int,
     length: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """`(tokens [Q, length], match [Q], valid [Q])` as `lookup` gives them:
+    """`(tokens [Q, length], match [Q], valid [Q])` as `lookup` gives them,
+    the match length plus `SHARED` (another text's, for the route's rates):
     the continuation, in another row of `history` than `own` (`[Q]`), after
     the latest inserted occurrence of the longest n-gram (min_n and up)
     ending `window` (`[Q, W]`) that `table` holds, its tokens checked
@@ -442,7 +443,7 @@ def table_lookup(
     found = found & (end + 1 < width)
     # The longest n-gram found.
     best = torch.where(found, n, 0).argmax(dim=1, keepdim=True)
-    match = torch.where(found.gather(1, best), n[best], 0)[:, 0]
+    match = torch.where(found.gather(1, best), n[best] + SHARED, 0)[:, 0]
     slot, end = slot.gather(1, best)[:, 0], end.gather(1, best)[:, 0]
     j = torch.arange(1, length + 1, device=table.device)
     p = end.unsqueeze(1) + j
@@ -473,21 +474,6 @@ def text_windows(
         size, device=history.device
     )
     return joined.gather(1, start)
-
-
-def with_table(
-    own: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """`own` (`lookup`'s), or where it found nothing the n-gram table's
-    `shared` (`table_lookup`'s), its match length plus `SHARED`."""
-    tokens, match, valid = own
-    s_tokens, s_match, s_valid = shared
-    use = (match == 0) & (s_match > 0)
-    width = min(tokens.shape[1], s_tokens.shape[1])
-    tokens = torch.where(use.unsqueeze(1), s_tokens[:, :width], tokens[:, :width])
-    match = torch.where(use, s_match + SHARED, match)
-    return tokens, match.to(torch.int32), torch.where(use, s_valid, valid)
 
 
 def _rate_index(match: torch.Tensor) -> torch.Tensor:
@@ -644,15 +630,17 @@ def route(
     `drafts` `[rows, K]` holds the drafter's first `D = probs.shape[1]`
     drafts, `probs` `[rows, D]` their probabilities; `tokens`, `match` and
     `valid` are `lookup`'s; `local` `[rows, 2 * NUM_RATES, 2]` holds each row's
-    request's own memory outcomes; `splice` holds `lookup`'s `(tokens [rows,
-    S, >= K - min(splice_points)], match [rows, S], valid [rows, S])` for the
-    anchor's text continued by the first `splice_points[i]` drafts. The
-    drafter's branch is its drafts, or its first `splice_points[i]` followed
-    by that splice; of it and the memory's route, each row takes the one
-    with the longest expected accepted length, and the drafts whose survival
-    is below `skip_below` become `skipped_token`. The state holds the
-    proposals, as `initial_route_state` lays them out, for the next step's
-    `calibrate`.
+    request's own memory outcomes; `splice` holds candidate continuations
+    (`lookup`'s or `table_lookup`'s) `(tokens [rows, S, >= K -
+    min(splice_points)], match [rows, S], valid [rows, S])` of the anchor's
+    text continued by the first `splice_points[i]` drafts (0 for none; a
+    point may have several, from different texts). The drafter's branch is
+    its drafts, or its first `splice_points[i]` followed by that candidate,
+    which its drafts after the point weigh for or against; of all of them
+    and the memory's route, each row takes the one with the longest
+    expected accepted length, and the drafts whose survival is below
+    `skip_below` become `skipped_token`. The state holds the proposals, as
+    `initial_route_state` lays them out, for the next step's `calibrate`.
 
     `skip_below` 0 adapts the threshold to the step (`live` `[rows]` marks
     its requests): a draft pays when its survival, in tokens, beats what its
@@ -673,19 +661,10 @@ def route(
     has_m = (j < valid.unsqueeze(1)) & (match > 0).unsqueeze(1)
     rate_m = torch.where(has_m, q, 0.0)
     # Each route's rate at a position given the other's proposal there, as
-    # two independent experts': while both propose the same continuation,
-    # it is right unless both are wrong; at their first difference at most
-    # one is right.
+    # two independent experts' (`_with_drafter`).
     tokens = tokens[:, :k].to(drafts.dtype)
-    same = torch.cumprod(((tokens == drafts) & has_m & (j < d)).to(torch.int32), 1)
-    split = (j == same.sum(dim=1, keepdim=True)) & has_m & (j < d)
-    both = rate_d * rate_m
-    agreed = both / torch.clamp(both + (1 - rate_d) * (1 - rate_m), min=1e-6)
-    differ = torch.clamp(1 - both, min=1e-6)
-    split_m = rate_m * (1 - rate_d) / differ
-    split_d = rate_d * (1 - rate_m) / differ
-    rate_m = torch.where(same > 0, agreed, torch.where(split, split_m, rate_m))
-    rate_d = torch.where(same > 0, agreed, torch.where(split, split_d, rate_d))
+    drafter = rate_d
+    rate_m, rate_d = _with_drafter(tokens, rate_m, has_m, drafts, drafter, 0, d)
     survival_d = torch.cumprod(rate_d, dim=1)
     survival_m = torch.cumprod(rate_m, dim=1)
     # The drafter's branch: its drafts, or its first drafts up to a splice
@@ -694,7 +673,7 @@ def route(
     branch, survival_b, spliced = drafts, survival_d, torch.full_like(drafts, -1)
     at, smatch, svalid = torch.full_like(match, d), match * 0, match * 0
     for i, point in enumerate(splice_points if splice is not None else ()):
-        assert splice is not None and 0 < point <= d
+        assert splice is not None and 0 <= point <= d
         s_tokens, s_match, s_valid = (x[:, i] for x in splice)
         qs = _memory_rate(rates, local, s_match).unsqueeze(1)
         has = (
@@ -704,7 +683,12 @@ def route(
         )
         cont = torch.nn.functional.pad(s_tokens[:, : k - point], (point, 0))
         cont = torch.where(has, cont.to(drafts.dtype), drafts)
-        rate = torch.where(j < point, rate_d, torch.where(has, qs, 0.0))
+        # Up to the drafter's last draft, its drafts after the splice point
+        # weigh for or against the splice's tokens.
+        rate_s, _ = _with_drafter(
+            cont, qs.expand_as(drafter), has, drafts, drafter, point, d
+        )
+        rate = torch.where(j < point, rate_d, torch.where(has, rate_s, 0.0))
         survival_s = torch.cumprod(rate, dim=1)
         better = survival_s.sum(1) > survival_b.sum(1)
         b = better.unsqueeze(1)
@@ -735,6 +719,36 @@ def route(
         spliced,
     ]
     return out, torch.cat([x.to(torch.int32) for x in state], dim=1)
+
+
+def _with_drafter(
+    tokens: torch.Tensor,
+    rate: torch.Tensor,
+    has: torch.Tensor,
+    drafts: torch.Tensor,
+    rate_d: torch.Tensor,
+    start: int,
+    d: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(rate, rate_d)` `[rows, K]`: the rates of a memory proposal
+    (`tokens` where `has`, from position `start`) and of the drafter's
+    drafts, each given the other's proposal at the positions both propose
+    (`start` to the drafter's `d` drafts), as two independent experts':
+    while both propose the same continuation, it is right unless both are
+    wrong; at their first difference at most one is right."""
+    j = torch.arange(drafts.shape[1], device=drafts.device).unsqueeze(0)
+    both_propose = has & (j >= start) & (j < d)
+    agree = ((tokens == drafts) & both_propose) | (j < start)
+    same = (torch.cumprod(agree.to(torch.int32), 1) > 0) & (j >= start)
+    split = (j == start + same.sum(dim=1, keepdim=True)) & both_propose
+    both = rate_d * rate
+    agreed = both / torch.clamp(both + (1 - rate_d) * (1 - rate), min=1e-6)
+    differ = torch.clamp(1 - both, min=1e-6)
+    split_m = rate * (1 - rate_d) / differ
+    split_d = rate_d * (1 - rate) / differ
+    rate = torch.where(same, agreed, torch.where(split, split_m, rate))
+    rate_d = torch.where(same, agreed, torch.where(split, split_d, rate_d))
+    return rate, rate_d
 
 
 def _memory_rate(

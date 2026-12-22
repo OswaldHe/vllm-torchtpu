@@ -196,6 +196,45 @@ def test_route_continues_the_drafts_with_the_memorys_splice(spliced):
         assert out.tolist() == [[1, 2, -7, -7, -7, -7]]
 
 
+@pytest.mark.parametrize("cont", [[3, 4, 9, 10], [5, 4, 9, 10]])
+def test_route_weighs_a_splice_against_the_drafts_after_its_point(cont):
+    """Drafts 3 and 4 (rate 0.59) after the splice point 2, and a splice
+    (rate 0.45) beyond them: agreeing with both, its four tokens outlast
+    the drafter's two (survival 1.03 against 0.89 after the first two
+    drafts); at its own rate it would not (0.74), nor where it differs at
+    once (0.41)."""
+    cpu = torch.device("cpu")
+    k = 6
+    drafts = torch.tensor([[1, 2, 3, 4, 0, 0]], dtype=torch.int32)
+    rates = dfly_memory.initial_rates(cpu)
+    rates[5] = torch.tensor([45.0, 100.0])
+    splice = (
+        torch.tensor([[cont]], dtype=torch.int32),
+        torch.tensor([[5]], dtype=torch.int32),
+        torch.tensor([[4]], dtype=torch.int32),
+    )
+    zeros = torch.zeros(1, dtype=torch.int32)
+    out, _ = dfly_memory.route(
+        drafts,
+        torch.tensor([[0.97, 0.97, 0.6, 0.6]]),
+        torch.zeros((1, k), dtype=torch.int32),
+        zeros,
+        zeros,
+        rates,
+        dfly_memory.initial_calibration(k, cpu),
+        torch.tensor([True]),
+        None,
+        splice,
+        skip_below=torch.tensor(0.01),
+        skipped_token=-7,
+        splice_points=(2,),
+    )
+    if cont[0] == 3:
+        assert out.tolist() == [[1, 2, 3, 4, 9, 10]]
+    else:
+        assert out.tolist() == [[1, 2, 3, 4, -7, -7]]
+
+
 @pytest.mark.parametrize("point", [2, 4])
 def test_route_splices_where_the_continuation_runs_furthest(point):
     """Drafts sure for 2 positions, then not: the splice after 2 drafts
@@ -375,6 +414,7 @@ def test_slot_table_reuses_the_row_freed_longest_ago():
 
 
 MIN_N, MAX_N = 2, 6
+SHARED = dfly_memory.SHARED
 
 
 def _texts():
@@ -419,12 +459,12 @@ def test_table_continues_from_other_requests_texts(rows):
         assert int(match[0]) == 0
     elif 2 in rows:
         # The longest n-gram, wherever it is.
-        assert (int(match[0]), int(valid[0])) == (4, 3)
+        assert (int(match[0]), int(valid[0])) == (4 + SHARED, 3)
         assert tokens[0, :3].tolist() == [40, 41, 42]
     else:
         # Equal n-grams: the latest inserted.
         want = [50, 51] if rows[-1] == 3 else [30, 31, 32]
-        assert (int(match[0]), int(valid[0])) == (2, len(want))
+        assert (int(match[0]), int(valid[0])) == (2 + SHARED, len(want))
         assert tokens[0, : len(want)].tolist() == want
 
 
@@ -442,7 +482,7 @@ def test_table_keeps_a_steps_latest_occurrence_whatever_the_insert_order():
         min_n=MIN_N,
     )
     tokens, match, valid = _table_lookup(history, table)
-    assert (int(match[0]), int(valid[0]), int(tokens[0, 0])) == (2, 1, 33)
+    assert (int(match[0]), int(valid[0]), int(tokens[0, 0])) == (2 + SHARED, 1, 33)
 
 
 def test_table_skips_texts_since_replaced():
@@ -456,7 +496,7 @@ def test_table_skips_texts_since_replaced():
     assert int(match[0]) == 0
     table = _insert(table, history, [1])
     tokens, match, _ = _table_lookup(history, table)
-    assert (int(match[0]), tokens[0, :3].tolist()) == (2, [30, 31, 32])
+    assert (int(match[0]), tokens[0, :3].tolist()) == (2 + SHARED, [30, 31, 32])
 
 
 def test_table_leaves_the_requests_own_text_to_its_own_search():
@@ -517,24 +557,42 @@ def test_text_windows_continue_the_text_with_the_drafts():
     tokens, match, _ = dfly_memory.table_lookup(
         history, table, window, torch.tensor([0]), min_n=MIN_N, length=2
     )
-    assert (int(match[0]), tokens[0].tolist()) == (5, [41, 42])
+    assert (int(match[0]), tokens[0].tolist()) == (5 + SHARED, [41, 42])
 
 
-def test_with_table_prefers_the_requests_own_text():
-    own = (
-        torch.tensor([[1, 2, 3], [0, 0, 0]]),
-        torch.tensor([3, 0], dtype=torch.int32),
-        torch.tensor([3, 0], dtype=torch.int32),
+@pytest.mark.parametrize("table_rate", [0.95, 0.2])
+def test_route_takes_another_texts_continuation_where_it_runs_further(table_rate):
+    """The own text's short match (rate 0.5) and the table's longer one in
+    another text, a candidate at splice point 0: the route weighs both."""
+    cpu = torch.device("cpu")
+    k = 4
+    rates = dfly_memory.initial_rates(cpu)
+    rates[dfly_memory.NUM_RATES + 5] = torch.tensor([100 * table_rate, 100.0])
+    splice = (
+        torch.tensor([[[8, 9, 10, 11]]], dtype=torch.int32),
+        torch.tensor([[5 + dfly_memory.SHARED]], dtype=torch.int32),
+        torch.tensor([[4]], dtype=torch.int32),
     )
-    shared = (
-        torch.tensor([[7, 8, 9], [4, 5, 6]]),
-        torch.tensor([5, 2], dtype=torch.int32),
-        torch.tensor([3, 2], dtype=torch.int32),
+    out, state = dfly_memory.route(
+        torch.tensor([[5, 6, 0, 0]], dtype=torch.int32),
+        torch.tensor([[0.3, 0.3]]),
+        torch.tensor([[7, 7, 0, 0]], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        rates,
+        dfly_memory.initial_calibration(k, cpu),
+        torch.tensor([True]),
+        None,
+        splice,
+        skip_below=torch.tensor(0.05),
+        skipped_token=-7,
+        splice_points=(0,),
     )
-    tokens, match, valid = dfly_memory.with_table(own, shared)
-    assert tokens.tolist() == [[1, 2, 3], [4, 5, 6]]
-    assert match.tolist() == [3, 2 + dfly_memory.SHARED]
-    assert valid.tolist() == [3, 2]
+    if table_rate > 0.5:
+        assert out.tolist() == [[8, 9, 10, 11]]
+        assert state[0, 2:5].tolist() == [5 + dfly_memory.SHARED, 4, 0]
+    else:
+        assert out.tolist() == [[7, 7, -7, -7]]
 
 
 def test_matches_in_other_texts_have_rates_of_their_own():
