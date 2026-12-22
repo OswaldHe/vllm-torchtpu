@@ -68,11 +68,14 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 # other requests' (`SHARED`).
 NUM_RATES = 9
 # Added to the match length of a continuation found in another request's
-# text; the shared memory searches the texts of the SHARED_ROWS most
-# recently finished requests, in steps of up to SHARED_MAX_ROWS requests.
+# text (the n-gram table, `table_lookup`).
 SHARED = 16
-SHARED_ROWS = 32
-SHARED_MAX_ROWS = 8
+# The n-gram table's entries per n-gram length (2**TABLE_BITS), and its hash:
+# a polynomial over the tokens, then a multiplicative mix whose top bits are
+# the entry (both in 32 bits, computed in int64 so that no step overflows).
+TABLE_BITS = 18
+_HASH_MUL = 1000003
+_HASH_MIX = 0x45D9F3B
 # Weight of the past in the rates' running sums, per step with outcomes.
 DECAY = 0.995
 # Prior per match length: (accepted, trials), a rate of 0.5 over 4 trials.
@@ -101,36 +104,24 @@ VERIFY_TOKEN_US = 50.0
 class SlotTable:
     """Host map of request ids to rows of `history`, reused as requests
     finish: the row freed longest ago first, so that finished requests'
-    texts stay for the shared memory (`retired`) as long as they can."""
+    texts stay for the n-gram table as long as they can."""
 
     def __init__(self, num_slots: int) -> None:
         self.num_slots = num_slots
         self._slot: dict[str, int] = {}
         self._free = collections.deque(range(num_slots))
-        # Rows of finished requests still holding their text, oldest first.
-        self._retired: list[int] = []
-
-    def retired(self, count: int) -> list[int]:
-        """Up to `count` rows of finished requests' texts, the newest first,
-        padded with the scratch row (`num_slots`)."""
-        rows = self._retired[::-1][:count]
-        return rows + [self.num_slots] * (count - len(rows))
 
     def rows(self, live: object, req_ids: list[str]) -> tuple[list[int], list[int]]:
         """Each of `req_ids`' rows, and the rows newly given out. Rows of
         requests not in `live` (a container of request ids) are freed
         first."""
         for req_id in [r for r in self._slot if r not in live]:  # type: ignore[operator]
-            slot = self._slot.pop(req_id)
-            self._free.append(slot)
-            self._retired.append(slot)
+            self._free.append(self._slot.pop(req_id))
         out, new = [], []
         for req_id in req_ids:
             slot = self._slot.get(req_id)
             if slot is None:
                 slot = self._free.popleft()
-                if slot in self._retired:
-                    self._retired.remove(slot)
                 self._slot[req_id] = slot
                 new.append(slot)
             out.append(slot)
@@ -211,10 +202,28 @@ def write_tokens(
 
     `row_slots` is `[rows]` (padding rows on the scratch row), `input_ids`
     and `positions` `[T]`, `query_start_loc` `[rows + 1]` or longer."""
-    tokens = input_ids.shape[0]
-    rows = row_slots.shape[0]
+    slot, pos, _ = token_slots(
+        history, row_slots, positions[: input_ids.shape[0]], query_start_loc, num_reqs
+    )
+    flat = slot.to(torch.int64) * history.shape[1] + pos.to(torch.int64)
+    out = history.flatten().index_put((flat,), input_ids.to(torch.int32))
+    return out.view_as(history)
+
+
+def token_slots(
+    history: torch.Tensor,
+    row_slots: torch.Tensor,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`(slot, position, row)` `[T]` int32 of each of the step's tokens
+    (`positions` `[T]`): its request's row of `history` (the scratch row
+    for padding), its position there and its request's row in the step
+    (`rows` for padding)."""
+    tokens, rows = positions.shape[0], row_slots.shape[0]
     scratch = history.shape[0] - 1
-    t = torch.arange(tokens, dtype=torch.int32, device=input_ids.device)
+    t = torch.arange(tokens, dtype=torch.int32, device=positions.device)
     ends = query_start_loc[1 : rows + 1]
     # The request of each token: how many requests end at or before it.
     row = (t.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1, dtype=torch.int32)
@@ -222,10 +231,8 @@ def write_tokens(
     last = torch.clamp(num_reqs, max=rows).reshape(1)
     live = (row < num_reqs) & (t < query_start_loc.index_select(0, last))
     slot = torch.where(live, row_slots[torch.clamp(row, max=rows - 1)], scratch)
-    pos = torch.clamp(positions[:tokens].to(torch.int32), 0, history.shape[1] - 1)
-    flat = slot.to(torch.int64) * history.shape[1] + pos.to(torch.int64)
-    out = history.flatten().index_put((flat,), input_ids.to(torch.int32))
-    return out.view_as(history)
+    pos = torch.clamp(positions.to(torch.int32), 0, history.shape[1] - 1)
+    return slot, pos, torch.where(live, row, rows)
 
 
 def write_bonus(
@@ -233,11 +240,22 @@ def write_bonus(
     row_slots: torch.Tensor,
     anchor: torch.Tensor,
     bonus: torch.Tensor,
+    erase: int = 0,
 ) -> torch.Tensor:
-    """`history` with each row's bonus token at its anchor (`[rows]`)."""
-    pos = torch.clamp(anchor.to(torch.int64), 0, history.shape[1] - 1)
-    flat = row_slots.to(torch.int64) * history.shape[1] + pos
-    out = history.flatten().index_put((flat,), bonus.to(torch.int32))
+    """`history` with each row's bonus token at its anchor (`[rows]`) and
+    the `erase` positions after it at -1 (the step's rejected drafts), so
+    that each request's row holds only its verified text."""
+    width = history.shape[1]
+    j = torch.arange(1 + erase, device=history.device)
+    pos = torch.clamp(anchor.to(torch.int64), 0, width - 1).unsqueeze(1) + j
+    # Positions past the row's end go to the scratch row.
+    inside = pos < width
+    slot = torch.where(
+        inside, row_slots.to(torch.int64).unsqueeze(1), history.shape[0] - 1
+    )
+    flat = slot * width + torch.where(inside, pos, 0)
+    value = torch.where(j == 0, bonus.to(torch.int32).unsqueeze(1), -1)
+    out = history.flatten().index_put((flat.flatten(),), value.flatten())
     return out.view_as(history)
 
 
@@ -324,59 +342,146 @@ def lookup(
     return tokens, match, valid.to(torch.int32)
 
 
-def shared_lookup(
+def initial_table(min_n: int, max_n: int, device: torch.device) -> torch.Tensor:
+    """`[max_n - min_n + 1, 2**TABLE_BITS + 1]` int32 n-gram table, -1 for
+    no entry: per n-gram length, `slot * width + end` of the latest inserted
+    n-gram of each hash (`insert_ngrams`); the last column takes the inserts
+    of n-grams with unknown tokens."""
+    shape = (max_n - min_n + 1, (1 << TABLE_BITS) + 1)
+    return torch.full(shape, -1, dtype=torch.int32, device=device)
+
+
+def _ngram_keys(window: torch.Tensor, min_n: int) -> torch.Tensor:
+    """`[..., W - min_n + 1]` int64 table columns of the n-grams (n = min_n
+    to W) ending at the last token of `window` `[..., W]`; -1 for one with
+    an unknown (negative) token."""
+    w = window.to(torch.int64)
+    h = torch.zeros_like(w[..., 0])
+    known = torch.ones_like(h, dtype=torch.bool)
+    keys = []
+    for n in range(1, w.shape[-1] + 1):
+        token = w[..., -n]
+        known = known & (token >= 0)
+        h = (h * _HASH_MUL + token + 1) & 0xFFFFFFFF
+        if n >= min_n:
+            mixed = ((h * _HASH_MIX) & 0xFFFFFFFF) >> (32 - TABLE_BITS)
+            keys.append(torch.where(known, mixed, -1))
+    return torch.stack(keys, dim=-1)
+
+
+def _windows(
+    history: torch.Tensor, slots: torch.Tensor, ends: torch.Tensor, size: int
+) -> torch.Tensor:
+    """`[..., size]` int32: the `size` tokens of rows `slots` of `history`
+    up to positions `ends` (both `[...]`), -1 before a row's start."""
+    width = history.shape[1]
+    p = ends.to(torch.int64).unsqueeze(-1) + torch.arange(
+        1 - size, 1, device=history.device
+    )
+    flat = slots.to(torch.int64).unsqueeze(-1) * width + torch.clamp(p, 0, width - 1)
+    return torch.where(p >= 0, history.flatten()[flat], -1)
+
+
+def insert_ngrams(
+    table: torch.Tensor,
     history: torch.Tensor,
-    row_slots: torch.Tensor,
-    anchor: torch.Tensor,
-    shared_rows: torch.Tensor,
+    slots: torch.Tensor,
+    ends: torch.Tensor,
+    keep: torch.Tensor,
     *,
     min_n: int,
-    max_n: int,
+) -> torch.Tensor:
+    """`table` with the n-grams of `history` ending at rows `slots`,
+    positions `ends` (`[T]`, where `keep`) as their hashes' latest."""
+    n_tables, cols = table.shape
+    keys = _ngram_keys(_windows(history, slots, ends, min_n + n_tables - 1), min_n)
+    keys = torch.where(keep.unsqueeze(1) & (keys >= 0), keys, cols - 1)
+    index = torch.arange(n_tables, device=table.device) * cols + keys
+    entry = slots.to(torch.int64) * history.shape[1] + ends.to(torch.int64)
+    entry = entry.to(torch.int32).unsqueeze(1).expand_as(index)
+    return table.flatten().index_put((index.flatten(),), entry.flatten()).view_as(table)
+
+
+def table_lookup(
+    history: torch.Tensor,
+    table: torch.Tensor,
+    window: torch.Tensor,
+    own: torch.Tensor,
+    *,
+    min_n: int,
     length: int,
-    sc_op: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`(tokens [Q, length], match [Q], valid [Q])` as `lookup` gives them:
+    the continuation, in another row of `history` than `own` (`[Q]`), after
+    the latest inserted occurrence of the longest n-gram (min_n and up)
+    ending `window` (`[Q, W]`) that `table` holds, its tokens checked
+    against the row (a hash's entry may be another n-gram's, or one its
+    row no longer holds). Rows hold only verified text (`write_bonus`), so
+    a continuation runs to the row's first unknown token."""
+    n_tables, cols = table.shape
+    width = history.shape[1]
+    keys = _ngram_keys(window, min_n)  # [Q, N]
+    index = torch.arange(n_tables, device=table.device) * cols + keys.clamp(min=0)
+    entry = torch.where(keys >= 0, table.flatten()[index], -1).to(torch.int64)
+    slot = torch.where(entry >= 0, entry // width, own.to(torch.int64).unsqueeze(1))
+    end = torch.where(entry >= 0, entry % width, 0)
+    size = window.shape[1]
+    got = _windows(history, slot, end, size)  # [Q, N, W]
+    n = torch.arange(min_n, min_n + n_tables, device=table.device)
+    tail = torch.arange(size - 1, -1, -1, device=table.device)  # from the end
+    inside = tail.unsqueeze(0) < n.unsqueeze(1)  # [N, W]: the n-gram's tokens
+    same = ((got == window.unsqueeze(1)) | ~inside).all(dim=-1)
+    after = history.flatten()[slot * width + torch.clamp(end + 1, max=width - 1)]
+    found = same & (slot != own.to(torch.int64).unsqueeze(1)) & (after >= 0)
+    found = found & (end + 1 < width)
+    # The longest n-gram found.
+    best = torch.where(found, n, 0).argmax(dim=1, keepdim=True)
+    match = torch.where(found.gather(1, best), n[best], 0)[:, 0]
+    slot, end = slot.gather(1, best)[:, 0], end.gather(1, best)[:, 0]
+    j = torch.arange(1, length + 1, device=table.device)
+    p = end.unsqueeze(1) + j
+    tokens = history.flatten()[
+        slot.unsqueeze(1) * width + torch.clamp(p, max=width - 1)
+    ]
+    run = torch.cumprod(((tokens >= 0) & (p < width)).to(torch.int32), dim=1)
+    valid = torch.where(match > 0, run.sum(dim=1), 0)
+    return tokens, match.to(torch.int32), valid.to(torch.int32)
+
+
+def text_windows(
+    history: torch.Tensor,
+    slots: torch.Tensor,
+    anchor: torch.Tensor,
+    size: int,
     tail: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """`lookup` in each row's own text and, where that finds nothing, in the
-    texts of `shared_rows` (`[R]` rows of finished requests, the newest
-    first; the scratch row, which padding writes to, for none): their longest
-    match, the newest row's on a tie, its match length plus `SHARED`. All in
-    one search, one query per row and text."""
-    rows, r = row_slots.shape[0], shared_rows.shape[0]
-    kw = dict(min_n=min_n, max_n=max_n, length=length, sc_op=sc_op)
-    if r == 0:
-        return lookup(history, row_slots, anchor, tail=tail, tail_len=tail_len, **kw)
-    width = history.shape[1]
-    positions = torch.arange(width, device=history.device)
-    ends = torch.where(history[shared_rows] >= 0, positions, -1).max(dim=1).values
-    ends = torch.where(shared_rows == history.shape[0] - 1, -1, ends)
-
-    def every(x: torch.Tensor) -> torch.Tensor:
-        """`x`'s rows, then each repeated for every shared text."""
-        return torch.cat([x, x.repeat_interleave(r, dim=0)])
-
-    tokens, match, valid = lookup(
-        history,
-        every(row_slots),
-        every(anchor),
-        tail=None if tail is None else every(tail),
-        tail_len=None if tail_len is None else every(tail_len),
-        sources=torch.cat([row_slots, shared_rows.repeat(rows)]),
-        source_ends=torch.cat([anchor.to(ends.dtype), ends.repeat(rows)]),
-        **kw,
+) -> torch.Tensor:
+    """`[rows, size]` int32: the last `size` tokens of each row's text up
+    to its anchor, continued by its first `tail_len[i]` tokens of `tail`
+    (`[rows, T]`), for `table_lookup`."""
+    text = _windows(history, slots, anchor, size)
+    if tail is None or tail_len is None:
+        return text
+    joined = torch.cat([text, tail.to(torch.int32)], dim=1)  # [rows, size + T]
+    start = tail_len.to(torch.int64).unsqueeze(1) + torch.arange(
+        size, device=history.device
     )
-    found = match[rows:].view(rows, r).to(torch.int64)
-    newest = torch.arange(r - 1, -1, -1, device=found.device)
-    best = (found * r + newest).argmax(dim=1, keepdim=True)
-    s_match = found.gather(1, best)[:, 0]
-    s_valid = valid[rows:].view(rows, r).gather(1, best)[:, 0]
-    s_tokens = tokens[rows:].view(rows, r, -1)
-    s_tokens = s_tokens.gather(1, best.unsqueeze(2).expand(-1, 1, s_tokens.shape[2]))
-    shared = (match[:rows] == 0) & (s_match > 0)
-    match = torch.where(shared, s_match + SHARED, match[:rows].to(torch.int64))
-    valid = torch.where(shared, s_valid, valid[:rows])
-    tokens = torch.where(shared.unsqueeze(1), s_tokens[:, 0], tokens[:rows])
-    return tokens, match.to(torch.int32), valid
+    return joined.gather(1, start)
+
+
+def with_table(
+    own: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`own` (`lookup`'s), or where it found nothing the n-gram table's
+    `shared` (`table_lookup`'s), its match length plus `SHARED`."""
+    tokens, match, valid = own
+    s_tokens, s_match, s_valid = shared
+    use = (match == 0) & (s_match > 0)
+    width = min(tokens.shape[1], s_tokens.shape[1])
+    tokens = torch.where(use.unsqueeze(1), s_tokens[:, :width], tokens[:, :width])
+    match = torch.where(use, s_match + SHARED, match)
+    return tokens, match.to(torch.int32), torch.where(use, s_valid, valid)
 
 
 def _rate_index(match: torch.Tensor) -> torch.Tensor:

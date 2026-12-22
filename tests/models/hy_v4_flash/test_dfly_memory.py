@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu.models.hy_v4_flash import dfly_memory
 
 WIDTH = 64
+CPU = torch.device("cpu")
 
 
 def _reference(
@@ -364,25 +365,22 @@ def test_slot_table_reuses_rows_of_finished_requests():
     assert table.rows({"b", "c"}, ["c", "b"]) == ([0, 1], [0])
 
 
-def test_slot_table_keeps_finished_requests_texts_longest():
+def test_slot_table_reuses_the_row_freed_longest_ago():
     table = dfly_memory.SlotTable(4)
     assert table.rows({"a", "b"}, ["a", "b"]) == ([0, 1], [0, 1])
-    # a finished: its row is reused last, and listed as a finished text.
     assert table.rows({"b", "c"}, ["b", "c"]) == ([1, 2], [2])
-    assert table.retired(3) == [0, 4, 4]
     assert table.rows({"c"}, ["c"]) == ([2], [])
-    assert table.retired(3) == [1, 0, 4]
-    # New requests take the never-used row, then the oldest freed one.
+    # New requests take the never-used row, then the one freed first.
     assert table.rows({"c", "d", "e"}, ["d", "e", "c"]) == ([3, 0, 2], [3, 0])
-    assert table.retired(3) == [1, 4, 4]
 
 
-def _shared_history():
+MIN_N, MAX_N = 2, 6
+
+
+def _texts():
     """Row 0: a request whose own text never repeats its suffix [7, 8];
-    rows 1-3: finished requests' texts; row 4, the scratch row, holds
-    padding's writes."""
+    rows 1-3: other requests' texts; row 4 is the scratch row."""
     history = torch.full((5, WIDTH), -1, dtype=torch.int32)
-    history[4, :8] = torch.tensor([1, 2, 3, 4, 7, 8, 70, 71])  # match 6
     history[0, :6] = torch.tensor([1, 2, 3, 4, 7, 8])
     history[1, :6] = torch.tensor([9, 7, 8, 30, 31, 32])  # match 2
     history[2, :7] = torch.tensor([3, 4, 7, 8, 40, 41, 42])  # match 4
@@ -390,44 +388,136 @@ def _shared_history():
     return history
 
 
-@pytest.mark.parametrize("shared", [[1, 2, 3], [3, 1, 4, 4], []])
-def test_shared_lookup_continues_from_finished_requests_texts(shared):
-    history = _shared_history()
-    tokens, match, valid = dfly_memory.shared_lookup(
-        history,
-        torch.tensor([0], dtype=torch.int32),
-        torch.tensor([5], dtype=torch.int32),
-        torch.tensor(shared, dtype=torch.int32),
-        min_n=2,
-        max_n=6,
-        length=4,
+def _insert(table, history, rows, keep=None):
+    """`table` with every n-gram of `rows`' texts, in that order."""
+    for row in rows:
+        n = int((history[row] >= 0).sum())
+        slots = torch.full((n,), row, dtype=torch.int32)
+        ends = torch.arange(n, dtype=torch.int32)
+        mask = torch.ones(n, dtype=torch.bool) if keep is None else keep
+        table = dfly_memory.insert_ngrams(
+            table, history, slots, ends, mask, min_n=MIN_N
+        )
+    return table
+
+
+def _table_lookup(history, table, slot=0, anchor=5, length=4):
+    window = dfly_memory.text_windows(
+        history, torch.tensor([slot]), torch.tensor([anchor]), MAX_N
     )
-    if not shared:
+    return dfly_memory.table_lookup(
+        history, table, window, torch.tensor([slot]), min_n=MIN_N, length=length
+    )
+
+
+@pytest.mark.parametrize("rows", [[1, 2, 3], [2, 3, 1], [1, 3], [3, 1], []])
+def test_table_continues_from_other_requests_texts(rows):
+    history = _texts()
+    table = _insert(dfly_memory.initial_table(MIN_N, MAX_N, CPU), history, rows)
+    tokens, match, valid = _table_lookup(history, table)
+    if not rows:
         assert int(match[0]) == 0
-    elif 2 in shared:
-        # The longest match, whatever the row's age.
-        assert int(match[0]) == 4 + dfly_memory.SHARED
-        assert (int(valid[0]), tokens[0, :3].tolist()) == (3, [40, 41, 42])
+    elif 2 in rows:
+        # The longest n-gram, wherever it is.
+        assert (int(match[0]), int(valid[0])) == (4, 3)
+        assert tokens[0, :3].tolist() == [40, 41, 42]
     else:
-        # Equal matches: the newest text (first in the list).
-        assert int(match[0]) == 2 + dfly_memory.SHARED
-        assert (int(valid[0]), tokens[0, :2].tolist()) == (2, [50, 51])
+        # Equal n-grams: the latest inserted.
+        want = [50, 51] if rows[-1] == 3 else [30, 31, 32]
+        assert (int(match[0]), int(valid[0])) == (2, len(want))
+        assert tokens[0, : len(want)].tolist() == want
 
 
-def test_shared_lookup_prefers_the_requests_own_text():
-    history = _shared_history()
+def test_table_skips_texts_since_replaced():
+    history = _texts()
+    table = _insert(dfly_memory.initial_table(MIN_N, MAX_N, CPU), history, [1, 2])
+    # Row 2's request finished and its row holds another's text: its
+    # entries (the latest of [7, 8] among them) no longer match it.
+    history[2] = -1
+    history[2, :7] = 5
+    _, match, _ = _table_lookup(history, table)
+    assert int(match[0]) == 0
+    table = _insert(table, history, [1])
+    tokens, match, _ = _table_lookup(history, table)
+    assert (int(match[0]), tokens[0, :3].tolist()) == (2, [30, 31, 32])
+
+
+def test_table_leaves_the_requests_own_text_to_its_own_search():
+    history = _texts()
     history[0, :9] = torch.tensor([7, 8, 60, 1, 2, 3, 4, 7, 8])
-    tokens, match, _ = dfly_memory.shared_lookup(
+    # Inserted before the anchor, as a step inserts: [7, 8] continues
+    # with 60 in the request's own text, which its own search finds.
+    keep = torch.arange(9) < 8
+    table = _insert(dfly_memory.initial_table(MIN_N, MAX_N, CPU), history, [0], keep)
+    _, match, _ = _table_lookup(history, table, anchor=8)
+    assert int(match[0]) == 0
+
+
+def test_table_takes_only_the_kept_tokens():
+    history = _texts()
+    keep = torch.tensor([True, True, True, False, True, True, True])
+    table = _insert(dfly_memory.initial_table(MIN_N, MAX_N, CPU), history, [2], keep)
+    # The n-grams ending at row 2's [7, 8] were not inserted.
+    _, match, _ = _table_lookup(history, table)
+    assert int(match[0]) == 0
+
+
+def test_bonus_write_erases_the_rejected_drafts():
+    history = _texts()
+    history[1, 6:12] = torch.tensor([60, 61, 62, 63, 64, 65])
+    out = dfly_memory.write_bonus(
         history,
-        torch.tensor([0], dtype=torch.int32),
-        torch.tensor([8], dtype=torch.int32),
-        torch.tensor([2], dtype=torch.int32),
-        min_n=2,
-        max_n=6,
-        length=4,
+        torch.tensor([1, 4], dtype=torch.int32),
+        torch.tensor([6, WIDTH - 2], dtype=torch.int32),
+        torch.tensor([70, 71], dtype=torch.int32),
+        3,
     )
-    assert int(match[0]) == 2
-    assert int(tokens[0, 0]) == 60
+    assert out[1, :11].tolist() == [9, 7, 8, 30, 31, 32, 70, -1, -1, -1, 64]
+    assert out[0].tolist() == history[0].tolist()
+
+
+def test_text_windows_continue_the_text_with_the_drafts():
+    history = _texts()
+    window = dfly_memory.text_windows(
+        history,
+        torch.tensor([0, 0, 2]),
+        torch.tensor([5, 1, 6]),
+        4,
+        torch.tensor([[90, 91, 92], [90, 91, 92], [90, 91, 92]]),
+        torch.tensor([2, 0, 3]),
+    )
+    assert window.tolist() == [[4, 7, 8, 90, 91][-4:], [-1, -1, 1, 2], [42, 90, 91, 92]]
+    # The longest n-gram in other texts ending the window [8, 40]: row 2's.
+    table = _insert(dfly_memory.initial_table(MIN_N, MAX_N, CPU), history, [2])
+    window = dfly_memory.text_windows(
+        history,
+        torch.tensor([0]),
+        torch.tensor([5]),
+        MAX_N,
+        torch.tensor([[40, 99]]),
+        torch.tensor([1]),
+    )
+    tokens, match, _ = dfly_memory.table_lookup(
+        history, table, window, torch.tensor([0]), min_n=MIN_N, length=2
+    )
+    assert (int(match[0]), tokens[0].tolist()) == (5, [41, 42])
+
+
+def test_with_table_prefers_the_requests_own_text():
+    own = (
+        torch.tensor([[1, 2, 3], [0, 0, 0]]),
+        torch.tensor([3, 0], dtype=torch.int32),
+        torch.tensor([3, 0], dtype=torch.int32),
+    )
+    shared = (
+        torch.tensor([[7, 8, 9], [4, 5, 6]]),
+        torch.tensor([5, 2], dtype=torch.int32),
+        torch.tensor([3, 2], dtype=torch.int32),
+    )
+    tokens, match, valid = dfly_memory.with_table(own, shared)
+    assert tokens.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert match.tolist() == [3, 2 + dfly_memory.SHARED]
+    assert valid.tolist() == [3, 2]
 
 
 def test_matches_in_other_texts_have_rates_of_their_own():
@@ -508,9 +598,8 @@ def test_route_weighs_each_route_by_where_the_other_differs(first):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("tails", [0, 7])
-def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails, shared):
+def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
     from torch_tpu._internal import compile as tpu_compile
 
     from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
@@ -536,17 +625,11 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails, shared):
     length = 13 - tails
     sc_op = dfly_memory.sc_lookup_op(2, 8, length, tails)
 
-    # Rows 5-7 (and the scratch row) as finished requests' texts: the short
-    # rows find nothing in their own and fall back to them.
-    shared_rows = torch.tensor([7, 5, slots, 6] if shared else [], dtype=torch.int32)
-    shared_rows = shared_rows.to(device)
-
     def search(history, row_slots, anchor, op):
-        return dfly_memory.shared_lookup(
+        return dfly_memory.lookup(
             history,
             row_slots,
             anchor,
-            shared_rows,
             min_n=2,
             max_n=8,
             length=length,
@@ -565,8 +648,6 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails, shared):
     inputs = (history.to(device), row_slots.to(device), anchor.to(device))
     got, want = compiled(*inputs), search(*inputs, op=None)
     match, valid = want[1].cpu(), want[2].cpu()
-    if shared:
-        assert (match >= dfly_memory.SHARED).any()
     assert got[1].cpu().tolist() == match.tolist()
     assert got[2].cpu().tolist() == valid.tolist()
     for r, count in enumerate(valid.tolist()):
@@ -598,3 +679,67 @@ def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests):
     # 14.7 tokens a 12.2 ms step, 0.06.
     kept = 4 if requests == 1 else 3
     assert out[0].tolist() == [1, 2, 3, 4][:kept] + [-7] * (k - kept)
+
+
+@pytest.mark.tpu_test
+def test_table_on_the_chip_matches_the_host(device):
+    """The table's inserts and lookups compiled for the chip (int64 hashes,
+    gathers and scatters) give what they give on the host."""
+    from torch_tpu._internal import compile as tpu_compile
+
+    gen = torch.Generator().manual_seed(0)
+    slots, width = 9, 256
+    lengths = [1, 3, 40, 200, 256, 150, 9, 2, 100]
+    owner = torch.cat([torch.full((n,), s) for s, n in enumerate(lengths)])
+    ends = torch.cat([torch.arange(n) for n in lengths]).to(torch.int32)
+    keep = torch.rand(ends.shape[0], generator=gen) < 0.8
+
+    def chip(fn):
+        return torch.compile(
+            fn, fullgraph=True, dynamic=False, backend=tpu_compile.TpuBackend()
+        )
+
+    def insert(table, history, owner, ends, keep):
+        return dfly_memory.insert_ngrams(table, history, owner, ends, keep, min_n=2)
+
+    # Inserts: distinct tokens, so that no two inserts share an entry.
+    history = torch.full((slots + 1, width), -1, dtype=torch.int32)
+    for slot, n in enumerate(lengths):
+        history[slot, :n] = torch.arange(n) + 1000 * slot
+    inputs = (dfly_memory.initial_table(2, 8, CPU), history, owner, ends, keep)
+    got = chip(insert)(*(x.to(device) for x in inputs)).cpu()
+    want = insert(*inputs)
+    # Entries two n-grams hash to keep either insert.
+    keys = dfly_memory._ngram_keys(
+        dfly_memory._windows(history, owner, ends, 8), min_n=2
+    )
+    keys = torch.where(keep.unsqueeze(1) & (keys >= 0), keys, want.shape[1] - 1)
+    flat = torch.arange(keys.shape[1]) * want.shape[1] + keys
+    inserts = torch.bincount(flat.flatten(), minlength=want.numel()).view_as(want)
+    once = inserts <= 1
+    assert (got[once] == want[once]).all()
+    entry = (owner * width + ends).to(torch.int32).unsqueeze(1).expand_as(flat)
+    for index in (~once).flatten().nonzero().flatten().tolist():
+        if index % want.shape[1] != want.shape[1] - 1:
+            assert int(got.flatten()[index]) in entry[flat == index].tolist()
+
+    # Lookups in a table of a small vocabulary's text, built on the host.
+    history = torch.randint(0, 5, (slots + 1, width), generator=gen, dtype=torch.int32)
+    for slot, n in enumerate(lengths):
+        history[slot, n:] = -1
+    table = insert(dfly_memory.initial_table(2, 8, CPU), history, owner, ends, keep)
+    rows = torch.tensor([0, 2, 3, 4, 8], dtype=torch.int32)
+    anchor = torch.tensor([lengths[r] - 1 for r in rows.tolist()], dtype=torch.int32)
+    drafts = torch.randint(0, 5, (rows.shape[0], 3), generator=gen, dtype=torch.int32)
+    used = torch.tensor([0, 3, 1, 2, 3], dtype=torch.int32)
+
+    def lookup(history, table, rows, anchor, drafts, used):
+        window = dfly_memory.text_windows(history, rows, anchor, 8, drafts, used)
+        return dfly_memory.table_lookup(history, table, window, rows, min_n=2, length=6)
+
+    inputs = (history, table, rows, anchor, drafts, used)
+    want = lookup(*inputs)
+    got = chip(lookup)(*(x.to(device) for x in inputs))
+    assert int((want[1] > 0).sum()) >= 2
+    for g, w in zip(got, want):
+        assert g.cpu().tolist() == w.tolist()
