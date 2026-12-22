@@ -36,7 +36,6 @@ the draft forward replaces DFlash's context-KV pass and forward.
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -48,6 +47,8 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.hy_v4_flash.indexpool import mask_words
+from vllm_torchtpu.kernels.hy_v4_flash.token_memory_sc import CHUNK
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.models.hy_v4_flash import dfly_memory
 from vllm_torchtpu.models.hy_v4_flash.dfly import HYV4FlashDFlyForCausalLM
@@ -129,6 +130,7 @@ class DFlyProposer(DFlashProposer):
         self._rates = self._calibration = self._route_state = torch.empty(0)
         self._slots: dfly_memory.SlotTable | None = None
         self._row_slots: tuple[tuple[int, ...], torch.Tensor] = ((), torch.empty(0))
+        self._memory_sc = False
 
     def _query_block_size(self, K: int) -> int:
         """1 anchor + a mask slot per draft the drafter proposes: K, or with
@@ -181,8 +183,13 @@ class DFlyProposer(DFlashProposer):
                 slots + 1, num_drafts, device
             )
             if envs.TPU_HY4_DFLY_MEMORY:
+                self._memory_sc = (
+                    envs.TPU_HY4_DFLY_MEMORY_SC and get_sparse_core_info() is not None
+                )
+                # Rows of whole SparseCore scan chunks.
+                width = -(-self._max_model_len // CHUNK) * CHUNK
                 self._history = torch.full(
-                    (slots + 1, self._max_model_len),
+                    (slots + 1, width),
                     -1,
                     dtype=torch.int32,
                     device=device,
@@ -305,9 +312,9 @@ class DFlyProposer(DFlashProposer):
         inputs: tuple[torch.Tensor, ...],
     ) -> tuple[torch.Tensor, ...]:
         """The drafter program's inputs for routing and skipping: the skip
-        threshold, the token memory's proposals (zeros without it), the
-        learned rates, the per-slot route state and each row's slot, after
-        this step's memory update and calibration."""
+        threshold, the token memory's history (or None), the learned rates,
+        the per-slot route state and each row's slot, after this step's
+        memory writes and calibration."""
         assert self._skip_below is not None and self._slots is not None
         block, padded_len = args[-2], args[-1]
         rows = padded_len // block
@@ -334,7 +341,7 @@ class DFlyProposer(DFlashProposer):
         lengths = chunk.draft_lengths
         if lengths is None:
             lengths = self._zero_draft_lengths(chunk.num_reqs)
-        out = _tpu_memory_step(
+        out = _tpu_memory_write(
             self._history,
             self._rates,
             self._calibration,
@@ -352,12 +359,11 @@ class DFlyProposer(DFlashProposer):
             next_tokens,
             lengths,
             block,
-            self.speculative_config.num_speculative_tokens,
         )
-        self._history, self._rates, self._calibration, *proposals = out
+        self._history, self._rates, self._calibration = out
         return (
             self._skip_below,
-            *proposals,
+            self._history,
             self._rates,
             self._calibration,
             self._route_state,
@@ -417,21 +423,36 @@ class DFlyProposer(DFlashProposer):
         route: tuple[torch.Tensor, ...] | None = None,
     ) -> Any:
         """The draft forward and its greedy drafts, as one program; with
-        `route`, the drafter's first drafts, routed against the memory's and
-        skipped (`dfly_memory.route`), and the new route state."""
+        `route` (`_route_inputs`), the drafter's first drafts, routed against
+        the token memory's and skipped (`dfly_memory.route`), and the new
+        route state. The memory's search runs first: on the SparseCores it
+        overlaps the drafter's forward."""
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
-        out = draft(input_ids, positions, hidden, words)
         if route is None:
+            out = draft(input_ids, positions, hidden, words)
             return draft.draft_tokens(out, bonus)
         k = self.speculative_config.num_speculative_tokens
+        skip_below, history, rates, calibration, state, slots = route
+        rows = bonus.shape[0]
+        if history is None:
+            zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
+            proposals = (zeros.new_zeros((rows, k)), zeros, zeros)
+        else:
+            block = self.block_size
+            anchor = positions[: rows * block].view(rows, block)[:, 0]
+            proposals = dfly_memory.lookup(
+                history, slots, anchor, min_n=2, max_n=8, length=k, sc=self._memory_sc
+            )
+        out = draft(input_ids, positions, hidden, words)
         drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)
         drafts = F.pad(drafts, (0, k - drafts.shape[1]))
-        *memory, state, slots = route[1:]
         drafts, new_state = dfly_memory.route(
             drafts,
             probs,
-            *memory,
-            skip_below=route[0],
+            *proposals,
+            rates,
+            calibration,
+            skip_below=skip_below,
             skipped_token=self.mask_token_id,
         )
         return drafts, state.index_put((slots.to(torch.int64),), new_state)
@@ -469,14 +490,10 @@ class DFlyProposer(DFlashProposer):
         layers = self.settings.num_layers
         route = None
         if self._skip_below is not None:
-            k = self.speculative_config.num_speculative_tokens
-            ints = functools.partial(torch.zeros, dtype=torch.int32, device=device)
             scratch = self._route_state.shape[0] - 1
             route = (
                 self._skip_below,
-                ints((rows, k)),
-                ints(rows),
-                ints(rows),
+                self._history,
                 self._rates,
                 self._calibration,
                 self._route_state,
@@ -630,7 +647,7 @@ def _tpu_clear_rows(history: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
 
 
 @tpu_compile
-def _tpu_memory_step(
+def _tpu_memory_write(
     history: torch.Tensor | None,
     rates: torch.Tensor,
     calibration: torch.Tensor,
@@ -646,12 +663,10 @@ def _tpu_memory_step(
     next_tokens: torch.Tensor | None,
     draft_lengths: torch.Tensor,
     block_size: int,
-    num_drafts: int,
-) -> tuple[torch.Tensor, ...]:
-    """The routing state's step after a target forward (`dfly_memory`): the
-    rates and calibration updated with the step's verify outcomes, then with
-    a token `history` the step's tokens and each block's bonus written and
-    the proposals at each block's anchor (zeros without)."""
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """The routing state after a target forward (`dfly_memory`): the rates
+    and calibration updated with the step's verify outcomes, and with a
+    token `history` the step's tokens and each block's bonus written."""
     rows = bonus.shape[0]
     scratch = route_state.shape[0] - 1
     slots = torch.where(active, row_slots, scratch)
@@ -664,19 +679,14 @@ def _tpu_memory_step(
             rates, calibration, route_state, slots, truth, known, verified
         )
     if history is None:
-        ints = functools.partial(torch.zeros, dtype=torch.int32, device=bonus.device)
-        zeros = ints(rows)
-        return history, rates, calibration, ints((rows, num_drafts)), zeros, zeros
+        return history, rates, calibration
     # The blocks' positions run to the token bucket, past the last block.
     anchor = block_positions[: rows * block_size].view(rows, block_size)[:, 0]
     history = dfly_memory.write_tokens(
         history, row_slots, input_ids, position_ids, query_start_loc, num_reqs
     )
     history = dfly_memory.write_bonus(history, slots, anchor, bonus)
-    tokens, match, valid = dfly_memory.lookup(
-        history, slots, anchor, min_n=2, max_n=8, length=num_drafts
-    )
-    return history, rates, calibration, tokens, match, valid
+    return history, rates, calibration
 
 
 @tpu_compile

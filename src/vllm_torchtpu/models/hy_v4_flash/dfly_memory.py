@@ -47,7 +47,15 @@ The last row of `history` is a scratch row for padding rows and tokens.
 
 from __future__ import annotations
 
+import functools
+
+import jax
+import jax.numpy as jnp
 import torch
+from torch.tpu import pallas
+
+from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 # Match lengths the rates are kept for (index = n; 0 is unused).
 NUM_RATES = 9
@@ -188,11 +196,17 @@ def lookup(
     min_n: int,
     max_n: int,
     length: int,
+    sc: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`(tokens [rows, length], match [rows], valid [rows])`: the
     continuation of the most recent earlier occurrence of the longest suffix
     (`min_n..max_n` tokens) ending at each row's anchor, its match length (0:
-    none) and how many of its tokens are committed ones."""
+    none) and how many of its tokens are committed ones. With `sc`, searched
+    on the SparseCores (`kernels/hy_v4_flash/token_memory_sc.py`)."""
+    if sc:
+        op = _sc_lookup_op(min_n, max_n, length)
+        out = op(history, row_slots.to(torch.int32), anchor.to(torch.int32))
+        return out[:, :length], out[:, length], out[:, length + 1]
     h = history[row_slots]  # [rows, L]
     rows, width = h.shape
     a = torch.clamp(anchor.to(torch.int64), 0, width - 1).reshape(rows, 1)
@@ -212,6 +226,34 @@ def lookup(
     tokens = h.gather(1, torch.clamp(end + j, max=width - 1))
     valid = torch.where(match > 0, torch.clamp(a - end, 0, length)[:, 0], 0)
     return tokens, match, valid.to(torch.int32)
+
+
+@functools.cache
+def _sc_lookup_op(min_n: int, max_n: int, length: int):
+    """`lookup` on the SparseCores as one op: `[rows, length + 2]` int32,
+    the tokens, then the match and the valid count."""
+    info = get_sparse_core_info()
+    assert info is not None, "no SparseCore on this chip"
+
+    def run(history: jax.Array, slots: jax.Array, anchor: jax.Array) -> jax.Array:
+        tokens, match, valid = token_memory_sc.token_memory_lookup(
+            history,
+            slots,
+            anchor,
+            min_n=min_n,
+            max_n=max_n,
+            length=length,
+            sc_info=info,
+        )
+        return jnp.concatenate([tokens, match[:, None], valid[:, None]], axis=1)
+
+    op = pallas.jax_op(f"pallas::hy4_token_memory_sc_{min_n}_{max_n}_{length}", run)
+    op.register_fake(
+        lambda history, slots, anchor: history.new_empty(
+            (slots.shape[0], length + 2), dtype=torch.int32
+        )
+    )
+    return op
 
 
 def calibrate(

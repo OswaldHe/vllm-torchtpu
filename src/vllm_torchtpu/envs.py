@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_SKIP_BELOW: float = 0.15
     TPU_HY4_DFLY_DRAFTER_DRAFTS: int = 0
     TPU_HY4_DFLY_MEMORY: bool = False
+    TPU_HY4_DFLY_MEMORY_SC: bool = True
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
@@ -1017,6 +1018,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens wherever that is expected to outlast the drafter's drafts
     # (models/hy_v4_flash/dfly_memory.py).
     "TPU_HY4_DFLY_MEMORY": env_bool("TPU_HY4_DFLY_MEMORY", default=False),
+    # With TPU_HY4_DFLY_MEMORY, search the token memory on the SparseCores
+    # (kernels/hy_v4_flash/token_memory_sc.py) while the TensorCore computes
+    # the drafter's forward, where the chip has them; else on the TensorCore.
+    "TPU_HY4_DFLY_MEMORY_SC": env_bool("TPU_HY4_DFLY_MEMORY_SC", default=True),
     # Hy4-Flash verifies the drafts of plain-temperature requests from the
     # lm_head's vocab shards (models/hy_v4_flash/vocab_verify.py) instead of
     # all-gathering each verify chunk's logits for the rejection sampler.

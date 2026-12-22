@@ -221,3 +221,37 @@ def test_route_weighs_each_route_by_where_the_other_differs(first):
     else:
         # Agreeing on 4 tokens, the memory's 8 outlast the drafter's 4.
         assert out[0, :5].tolist() == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.tpu_test
+def test_sparse_core_lookup_matches_the_tensor_core_one(device):
+    from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
+    from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+
+    if get_sparse_core_info() is None:
+        pytest.skip("needs a SparseCore")
+    gen = torch.Generator().manual_seed(0)
+    slots, width = 9, token_memory_sc.CHUNK
+    history = torch.randint(0, 4, (slots + 1, width), generator=gen, dtype=torch.int32)
+    lengths = torch.tensor([1, 3, 40, 700, 2048, 1500, 9, 2, 300])
+    for slot, n in enumerate(lengths.tolist()):
+        history[slot, n:] = -1
+    row_slots = torch.tensor([4, 0, 8, 2, 3, 1], dtype=torch.int32)
+    anchor = lengths[row_slots.long()] - 1
+    got, want = (
+        dfly_memory.lookup(
+            history.to(device),
+            row_slots.to(device),
+            anchor.to(device),
+            min_n=2,
+            max_n=8,
+            length=13,
+            sc=sc,
+        )
+        for sc in (True, False)
+    )
+    match, valid = want[1].cpu(), want[2].cpu()
+    assert got[1].cpu().tolist() == match.tolist()
+    assert got[2].cpu().tolist() == valid.tolist()
+    for r, count in enumerate(valid.tolist()):
+        assert got[0][r, :count].cpu().tolist() == want[0][r, :count].cpu().tolist()
