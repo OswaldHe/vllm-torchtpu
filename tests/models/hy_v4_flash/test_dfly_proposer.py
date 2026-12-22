@@ -252,3 +252,32 @@ def test_warm_up_leaves_the_routing_as_at_start(monkeypatch, memory):
             assert torch.equal(getattr(proposer, name), value)
     # The first request takes the first slot again.
     assert proposer._slots.rows({"b"}, ["b"]) == ([0], [0])
+
+
+def test_routes_the_memory_only_where_its_drafts_are_verified():
+    """Under vLLM's batch-size draft schedule, one request verifies 13 drafts
+    and more requests 7, the drafter's own. The drafter's 8-token blocks of
+    one or two requests pad to bucket 16, which routes the memory's drafts;
+    bucket 32 serves three or four requests and the larger ones more, which
+    do not. Without a schedule every bucket does."""
+    spec = SimpleNamespace(
+        num_speculative_tokens=13,
+        num_speculative_tokens_per_batch_size=[(1, 1, 13), (2, 64, 7)],
+    )
+    proposer = SimpleNamespace(
+        speculative_config=spec,
+        _drafter_drafts=7,
+        block_size=8,
+        _draft_token_paddings=lambda: [16, 32, 64, 128],
+    )
+
+    def routes(num_tokens):
+        return DFlyProposer._memory_drafts_verified(proposer, num_tokens)
+
+    assert [routes(b) for b in (16, 32, 64, 128)] == [True, False, False, False]
+    spec.num_speculative_tokens_per_batch_size = [(1, 2, 13), (3, 64, 7)]
+    assert [routes(b) for b in (16, 32)] == [True, False]
+    spec.num_speculative_tokens_per_batch_size = [(1, 3, 13), (4, 64, 7)]
+    assert [routes(b) for b in (16, 32, 64)] == [True, True, False]
+    spec.num_speculative_tokens_per_batch_size = None
+    assert routes(128)

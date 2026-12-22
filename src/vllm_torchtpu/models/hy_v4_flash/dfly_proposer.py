@@ -450,6 +450,25 @@ class DFlyProposer(DFlashProposer):
             out, self._route_state = out
         return out
 
+    def _memory_drafts_verified(self, num_tokens: int) -> bool:
+        """Whether the draft program of the `num_tokens` bucket routes the
+        token memory's drafts: always, but under vLLM's batch-size draft
+        schedule only if the fewest requests whose blocks pad to the bucket
+        verify more drafts than the drafter makes (the memory's drafts
+        continue past them, `dfly_memory.splice_points`; at or below them it
+        adds no acceptance and costs its SparseCore calls)."""
+        spec = self.speculative_config
+        schedule = getattr(spec, "num_speculative_tokens_per_batch_size", None)
+        if not schedule:
+            return True
+        smaller = [p for p in self._draft_token_paddings() if p < num_tokens]
+        fewest = (smaller[-1] // self.block_size if smaller else 0) + 1
+        verified = next(
+            (k for first, last, k in schedule if first <= fewest <= last),
+            spec.num_speculative_tokens,
+        )
+        return verified > self._drafter_drafts
+
     @tpu_compile
     def _tpu_draft_and_sample(
         self,
@@ -474,6 +493,10 @@ class DFlyProposer(DFlashProposer):
         skip_below, history, rates, calibration, local, state, slots = route
         rows, block = bonus.shape[0], self.block_size
         anchor = positions[: rows * block].view(rows, block)[:, 0]
+        if not self._memory_drafts_verified(input_ids.shape[0]):
+            # The target verifies no more drafts than the drafter makes:
+            # route the drafter's alone, without the SparseCore calls.
+            history = None
         if history is None:
             zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
             proposals = (zeros.new_zeros((rows, k)), zeros, zeros)
@@ -489,7 +512,8 @@ class DFlyProposer(DFlashProposer):
             )
         out = draft(input_ids, positions, hidden, words)
         drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)
-        splice, points = None, self._splice_points
+        splice = None
+        points = self._splice_points if history is not None else ()
         if history is not None and points:
             # The memory's continuations of the drafts from each splice
             # point, one query per row and point: after the forward, on the
