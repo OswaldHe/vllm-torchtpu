@@ -24,13 +24,17 @@ from vllm_torchtpu.models.hy_v4_flash import dfly_memory
 WIDTH = 64
 
 
-def _reference(row: list[int], anchor: int, min_n: int, max_n: int, length: int):
-    """The continuation after the most recent earlier end of the longest
-    suffix (min_n..max_n tokens) ending at `anchor`."""
+def _reference(
+    row: list[int], anchor: int, min_n: int, max_n: int, length: int, tail=()
+):
+    """The continuation after the most recent earlier end (before `anchor`)
+    of the longest suffix (min_n..max_n tokens) of the text up to `anchor`
+    followed by `tail`."""
+    text = row[: anchor + 1] + list(tail)
     for n in range(max_n, min_n - 1, -1):
-        if anchor + 1 < n:
+        if len(text) < n:
             continue
-        key = row[anchor - n + 1 : anchor + 1]
+        key = text[-n:]
         for end in range(anchor - 1, n - 2, -1):
             if row[end - n + 1 : end + 1] == key:
                 valid = min(anchor - end, length)
@@ -39,8 +43,9 @@ def _reference(row: list[int], anchor: int, min_n: int, max_n: int, length: int)
     return 0, [], 0
 
 
+@pytest.mark.parametrize("tail", [0, 3])
 @pytest.mark.parametrize("seed", range(6))
-def test_lookup_finds_the_longest_most_recent_suffix(seed):
+def test_lookup_finds_the_longest_most_recent_suffix(seed, tail):
     rng = np.random.default_rng(seed)
     rows, slots = 5, 7
     history = torch.full((slots + 1, WIDTH), -1, dtype=torch.int32)
@@ -52,6 +57,13 @@ def test_lookup_finds_the_longest_most_recent_suffix(seed):
         history[slot, :n] = torch.tensor(tokens, dtype=torch.int32)
         anchors.append(n - 1)
         lists.append(tokens + [-1] * (WIDTH - n))
+    # Drafts after the anchor: copied from earlier in the row, so that long
+    # suffixes recur, or random.
+    tails = rng.integers(0, 3, size=(rows, tail)).tolist()
+    for r in range(0, rows, 2):
+        if tail:
+            start = int(rng.integers(0, anchors[r] - tail))
+            tails[r] = lists[r][start : start + tail]
     tokens, match, valid = dfly_memory.lookup(
         history,
         torch.arange(rows, dtype=torch.int32),
@@ -59,9 +71,10 @@ def test_lookup_finds_the_longest_most_recent_suffix(seed):
         min_n=2,
         max_n=6,
         length=5,
+        tail=torch.tensor(tails, dtype=torch.int32) if tail else None,
     )
     for r in range(rows):
-        n, want, count = _reference(lists[r], anchors[r], 2, 6, 5)
+        n, want, count = _reference(lists[r], anchors[r], 2, 6, 5, tails[r])
         assert int(match[r]) == n
         assert int(valid[r]) == count
         assert tokens[r, :count].tolist() == want
@@ -102,8 +115,71 @@ def _decayed(value):
     return dfly_memory.DECAY * value + (1 - dfly_memory.DECAY) * value
 
 
-def _state(match, valid, memory, drafts, buckets):
-    return [match, valid, *memory, *drafts, *buckets]
+def _state(match, valid, memory, drafts, buckets, splice=(0, 0)):
+    return [match, valid, *splice, *memory, *drafts, *buckets]
+
+
+def test_calibrate_scores_the_splice_where_the_drafts_before_it_were_right():
+    cpu = torch.device("cpu")
+    state = torch.tensor(
+        [
+            # 2 drafts, both right, then the splice (match 6): right, wrong.
+            _state(0, 0, [0] * 4, [5, 6, 7, 9], [14, 14, -1, -1], (6, 2)),
+            # The second draft wrong: the splice after it is not scored.
+            _state(0, 0, [0] * 4, [5, 4, 7, 8], [14, 14, -1, -1], (6, 2)),
+        ],
+        dtype=torch.int32,
+    )
+    truth = torch.tensor([[5, 6, 7, 8, 1]] * 2, dtype=torch.int32)
+    rates, _, local = dfly_memory.calibrate(
+        dfly_memory.initial_rates(cpu),
+        dfly_memory.initial_calibration(4, cpu),
+        state,
+        torch.tensor([0, 1], dtype=torch.int32),
+        truth,
+        torch.tensor([5, 5], dtype=torch.int32),
+        torch.tensor([True, True]),
+        dfly_memory.initial_local_rates(2, cpu),
+    )
+    assert rates[6].tolist() == pytest.approx([_decayed(2.0) + 1, _decayed(4.0) + 2])
+    assert (rates[:6] == dfly_memory.initial_rates(cpu)[:6]).all()
+    assert local[0, 6].tolist() == [1.0, 2.0]
+    assert local[1].sum() == 0
+
+
+@pytest.mark.parametrize("spliced", [False, True])
+def test_route_continues_the_drafts_with_the_memorys_splice(spliced):
+    cpu = torch.device("cpu")
+    k = 6
+    drafts = torch.tensor([[1, 2, 0, 0, 0, 0]], dtype=torch.int32)
+    rates = dfly_memory.initial_rates(cpu)
+    rates[5] = torch.tensor([9.0, 10.0])
+    splice = (
+        torch.tensor([[7, 8, 9, 3]], dtype=torch.int32),
+        torch.tensor([5], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+    )
+    zeros = torch.zeros(1, dtype=torch.int32)
+    out, state = dfly_memory.route(
+        drafts,
+        torch.full((1, 2), 0.97),
+        torch.zeros((1, k), dtype=torch.int32),
+        zeros,
+        zeros,
+        rates,
+        dfly_memory.initial_calibration(k, cpu),
+        torch.tensor([True]),
+        None,
+        splice if spliced else None,
+        skip_below=torch.tensor(0.2),
+        skipped_token=-7,
+    )
+    if spliced:
+        # Survival 0.97, 0.94, then x 0.9 for each of the 3 spliced tokens.
+        assert out.tolist() == [[1, 2, 7, 8, 9, -7]]
+        assert state[0, :4].tolist() == [0, 0, 5, 3]
+    else:
+        assert out.tolist() == [[1, 2, -7, -7, -7, -7]]
 
 
 def test_calibrate_scores_both_routes_against_the_committed_tokens():
@@ -256,7 +332,8 @@ def test_route_weighs_each_route_by_where_the_other_differs(first):
 
 
 @pytest.mark.tpu_test
-def test_sparse_core_lookup_matches_the_tensor_core_one(device):
+@pytest.mark.parametrize("tails", [0, 7])
+def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
     from torch_tpu._internal import compile as tpu_compile
 
     from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
@@ -272,11 +349,25 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device):
         history[slot, n:] = -1
     row_slots = torch.tensor([4, 0, 8, 2, 3, 1], dtype=torch.int32)
     anchor = lengths[row_slots.long()] - 1
-    sc_op = dfly_memory.sc_lookup_op(2, 8, 13)
+    tail = None
+    if tails:
+        tail = torch.randint(0, 4, (row_slots.shape[0], tails), generator=gen)
+        # Copied from earlier in the longer rows, so that long suffixes recur.
+        tail[2:5] = history[row_slots[2:5].long(), 10 : 10 + tails]
+        tail = tail.to(device)
+    length = 13 - tails
+    sc_op = dfly_memory.sc_lookup_op(2, 8, length, tails)
 
     def search(history, row_slots, anchor, op):
         return dfly_memory.lookup(
-            history, row_slots, anchor, min_n=2, max_n=8, length=13, sc_op=op
+            history,
+            row_slots,
+            anchor,
+            min_n=2,
+            max_n=8,
+            length=length,
+            sc_op=op,
+            tail=tail,
         )
 
     # The drafter's program traces the search: so does this.

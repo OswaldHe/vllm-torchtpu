@@ -135,8 +135,10 @@ class DFlyProposer(DFlashProposer):
         self._rates = self._calibration = self._route_state = torch.empty(0)
         self._slots: dfly_memory.SlotTable | None = None
         self._row_slots: tuple[tuple[int, ...], torch.Tensor] = ((), torch.empty(0))
-        # The token memory's SparseCore search op, if it searches there.
+        # The token memory's SparseCore search ops, if it searches there: at
+        # the anchor, and continuing the drafter's drafts (the splice).
         self._memory_sc: Any = None
+        self._splice_sc: Any = None
 
     def _query_block_size(self, K: int) -> int:
         """1 anchor + a mask slot per draft the drafter proposes: K, or with
@@ -193,6 +195,11 @@ class DFlyProposer(DFlashProposer):
                     self._memory_sc = dfly_memory.sc_lookup_op(
                         MEMORY_MIN_N, MEMORY_MAX_N, num_drafts
                     )
+                    tail = self._drafter_drafts
+                    if tail < num_drafts:
+                        self._splice_sc = dfly_memory.sc_lookup_op(
+                            MEMORY_MIN_N, MEMORY_MAX_N, num_drafts - tail, tail
+                        )
                 # Rows of whole SparseCore scan chunks.
                 width = -(-self._max_model_len // CHUNK) * CHUNK
                 self._history = torch.full(
@@ -438,21 +445,21 @@ class DFlyProposer(DFlashProposer):
         """The draft forward and its greedy drafts, as one program; with
         `route` (`_route_inputs`), the drafter's first drafts, routed against
         the token memory's and skipped (`dfly_memory.route`), and the new
-        route state. The memory's search runs first: on the SparseCores it
-        overlaps the drafter's forward."""
+        route state. The memory's search at the anchor runs first: on the
+        SparseCores it overlaps the drafter's forward; its continuation of the
+        drafts (the splice) follows them."""
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
         if route is None:
             out = draft(input_ids, positions, hidden, words)
             return draft.draft_tokens(out, bonus)
         k = self.speculative_config.num_speculative_tokens
         skip_below, history, rates, calibration, local, state, slots = route
-        rows = bonus.shape[0]
+        rows, block = bonus.shape[0], self.block_size
+        anchor = positions[: rows * block].view(rows, block)[:, 0]
         if history is None:
             zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
             proposals = (zeros.new_zeros((rows, k)), zeros, zeros)
         else:
-            block = self.block_size
-            anchor = positions[: rows * block].view(rows, block)[:, 0]
             proposals = dfly_memory.lookup(
                 history,
                 slots,
@@ -464,6 +471,20 @@ class DFlyProposer(DFlashProposer):
             )
         out = draft(input_ids, positions, hidden, words)
         drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)
+        splice = None
+        if history is not None and drafts.shape[1] < k:
+            # The memory's continuation of the drafts: after the forward, on
+            # the SparseCores where they are.
+            splice = dfly_memory.lookup(
+                history,
+                slots,
+                anchor,
+                min_n=MEMORY_MIN_N,
+                max_n=MEMORY_MAX_N,
+                length=k - drafts.shape[1],
+                sc_op=self._splice_sc,
+                tail=drafts,
+            )
         drafts = F.pad(drafts, (0, k - drafts.shape[1]))
         drafts, new_state = dfly_memory.route(
             drafts,
@@ -473,6 +494,7 @@ class DFlyProposer(DFlashProposer):
             calibration,
             slots < state.shape[0] - 1,
             None if local is None else local[slots.to(torch.int64)],
+            splice,
             skip_below=skip_below,
             skipped_token=self.mask_token_id,
         )
