@@ -604,6 +604,27 @@ def _verify_step_bucket(runner: Any, num_tokens: int, q_len: int | None = None) 
     return _get_padded_token_len(pads, num_tokens)
 
 
+def _smaller_mixed_prefills(
+    runner: Any, verify_tokens: int, shortest: int, longest: int, k: int
+) -> list[list[int]]:
+    """One-prefill variants of a warm-up mixed step whose `verify_tokens`
+    verify windows (of 1 + `k` tokens) share it with a prefill of `shortest`
+    to `longest` tokens: one per target bucket below the full step's, each
+    filling its bucket. A bucketed drafter's input programs read the target
+    step's tokens next to the draft rows, so serving's mixed steps, whose
+    prompts fill any bucket, key one program per target and draft bucket."""
+    q_len = 1 + k
+    seen = {_verify_step_bucket(runner, verify_tokens + longest, q_len)}
+    prefills = []
+    for bucket in runner.num_tokens_paddings:
+        prefill = bucket - verify_tokens
+        padded = _verify_step_bucket(runner, bucket, q_len)
+        if shortest <= prefill < longest and padded not in seen:
+            seen.add(padded)
+            prefills.append([prefill])
+    return prefills
+
+
 def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
     """Report each synthetic request's current output length.
 
@@ -10113,10 +10134,11 @@ class TPUModelRunner(GPUModelRunner):
                 variants = [[P_mix]]
                 if max_seqs >= R + 2 and P_mix >= 2 * P:
                     variants.append([P_mix // 2, P_mix - P_mix // 2])
+                variants += _smaller_mixed_prefills(self, R * (1 + K), P, P_mix, K)
                 prev_ids: list[str] = []
                 base_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
-                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
+                    if top <= base_lo + (vi * 2 + len(plist)) * mix_nblk + 1:
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):

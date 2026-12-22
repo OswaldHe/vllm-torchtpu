@@ -897,6 +897,7 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
@@ -940,6 +941,7 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
@@ -961,8 +963,9 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
 
     TPUModelRunner._warmup_spec_batch(runner, R, 16, short=True, mixed=True)
 
-    # R decoders plus the mixed extras (one, then two prefill requests).
-    assert len(new_reqs) == R + 3
+    # R decoders plus the mixed extras: one, then two prefill requests at the
+    # full step, then one filling each smaller target bucket (32, 64, 128).
+    assert len(new_reqs) == R + 6
     flat = [i for r in new_reqs for ids in r.block_ids for i in ids]
     assert len(set(flat)) == len(flat)
     assert min(flat) >= 1 and max(flat) < runner.kv_cache_config.num_blocks
@@ -5403,6 +5406,7 @@ def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
@@ -5726,6 +5730,7 @@ def test_spec_batch_warmup_runs_the_scheduled_window_length():
     runner = SimpleNamespace(
         max_model_len=256,
         max_num_tokens=256,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(
@@ -5754,3 +5759,31 @@ def test_spec_batch_warmup_runs_the_scheduled_window_length():
         assert all(
             so.num_scheduled_tokens[r] == 8 for r in so.scheduled_spec_decode_tokens
         )
+
+
+def test_mixed_warmup_fills_each_smaller_target_bucket():
+    """Beside the mixed step that fills the token budget, the warm-up runs
+    one whose prefill fills each smaller target bucket, so a bucketed
+    drafter's input programs meet every target bucket. Under a verify plan
+    (verify_window_plan) a step pads to a bucket of its window length: one
+    14-token window beside any prefill pads to 1024, the full step's bucket,
+    so it needs no smaller step."""
+    runner = SimpleNamespace(num_tokens_paddings=[16, 32, 64, 128, 256, 512, 1024])
+    full = 1024 - 8
+    assert tpu_runner._smaller_mixed_prefills(runner, 8, 16, full, 7) == [
+        [24],
+        [56],
+        [120],
+        [248],
+        [504],
+    ]
+    runner._verify_plan = {16: 14, 32: 8, 64: 8, 128: 8, 256: 8, 512: 8}
+    runner._static_verify_q_len = 14
+    assert tpu_runner._smaller_mixed_prefills(runner, 14, 16, 1024 - 14, 13) == []
+    assert tpu_runner._smaller_mixed_prefills(runner, 16, 16, 1024 - 16, 7) == [
+        [16],
+        [48],
+        [112],
+        [240],
+        [496],
+    ]
