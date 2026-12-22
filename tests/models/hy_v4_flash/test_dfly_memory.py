@@ -64,6 +64,8 @@ def test_lookup_finds_the_longest_most_recent_suffix(seed, tail):
         if tail:
             start = int(rng.integers(0, anchors[r] - tail))
             tails[r] = lists[r][start : start + tail]
+    # Each row continues its text with its own number of the tail's tokens.
+    used = rng.integers(0, tail + 1, size=rows).tolist()
     tokens, match, valid = dfly_memory.lookup(
         history,
         torch.arange(rows, dtype=torch.int32),
@@ -72,9 +74,10 @@ def test_lookup_finds_the_longest_most_recent_suffix(seed, tail):
         max_n=6,
         length=5,
         tail=torch.tensor(tails, dtype=torch.int32) if tail else None,
+        tail_len=torch.tensor(used, dtype=torch.int32) if tail else None,
     )
     for r in range(rows):
-        n, want, count = _reference(lists[r], anchors[r], 2, 6, 5, tails[r])
+        n, want, count = _reference(lists[r], anchors[r], 2, 6, 5, tails[r][: used[r]])
         assert int(match[r]) == n
         assert int(valid[r]) == count
         assert tokens[r, :count].tolist() == want
@@ -115,18 +118,26 @@ def _decayed(value):
     return dfly_memory.DECAY * value + (1 - dfly_memory.DECAY) * value
 
 
-def _state(match, valid, memory, drafts, buckets, splice=(0, 0)):
-    return [match, valid, *splice, *memory, *drafts, *buckets]
+def _state(match, valid, memory, drafts, buckets, splice=(0, 0), at=None, spliced=None):
+    """A route state row: the splice point defaults to the drafter's count."""
+    at = sum(b >= 0 for b in buckets) if at is None else at
+    spliced = [-1] * len(drafts) if spliced is None else spliced
+    return [match, valid, *splice, at, *memory, *drafts, *buckets, *spliced]
 
 
 def test_calibrate_scores_the_splice_where_the_drafts_before_it_were_right():
     cpu = torch.device("cpu")
     state = torch.tensor(
         [
-            # 2 drafts, both right, then the splice (match 6): right, wrong.
-            _state(0, 0, [0] * 4, [5, 6, 7, 9], [14, 14, -1, -1], (6, 2)),
+            # Drafts 5, 6 right, then the splice after the first 2 (match
+            # 6): right, wrong.
+            _state(
+                0, 0, [0] * 4, [5, 6, 0, 0], [14, 14, -1, -1], (6, 2), 2, [-1, -1, 7, 9]
+            ),
             # The second draft wrong: the splice after it is not scored.
-            _state(0, 0, [0] * 4, [5, 4, 7, 8], [14, 14, -1, -1], (6, 2)),
+            _state(
+                0, 0, [0] * 4, [5, 4, 0, 0], [14, 14, -1, -1], (6, 2), 2, [-1, -1, 7, 8]
+            ),
         ],
         dtype=torch.int32,
     )
@@ -155,9 +166,9 @@ def test_route_continues_the_drafts_with_the_memorys_splice(spliced):
     rates = dfly_memory.initial_rates(cpu)
     rates[5] = torch.tensor([9.0, 10.0])
     splice = (
-        torch.tensor([[7, 8, 9, 3]], dtype=torch.int32),
-        torch.tensor([5], dtype=torch.int32),
-        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([[[7, 8, 9, 3]]], dtype=torch.int32),
+        torch.tensor([[5]], dtype=torch.int32),
+        torch.tensor([[3]], dtype=torch.int32),
     )
     zeros = torch.zeros(1, dtype=torch.int32)
     out, state = dfly_memory.route(
@@ -173,13 +184,67 @@ def test_route_continues_the_drafts_with_the_memorys_splice(spliced):
         splice if spliced else None,
         skip_below=torch.tensor(0.2),
         skipped_token=-7,
+        splice_points=(2,),
     )
     if spliced:
         # Survival 0.97, 0.94, then x 0.9 for each of the 3 spliced tokens.
         assert out.tolist() == [[1, 2, 7, 8, 9, -7]]
-        assert state[0, :4].tolist() == [0, 0, 5, 3]
+        assert state[0, :5].tolist() == [0, 0, 5, 3, 2]
+        assert state[0, -k:].tolist() == [-1, -1, 7, 8, 9, -1]
     else:
         assert out.tolist() == [[1, 2, -7, -7, -7, -7]]
+
+
+@pytest.mark.parametrize("point", [2, 4])
+def test_route_splices_where_the_continuation_runs_furthest(point):
+    """Drafts sure for 2 positions, then not: the splice after 2 drafts
+    (match 6, 4 tokens) beats the drafter's; with only a splice after all 4,
+    the drafter's own drafts come first."""
+    cpu = torch.device("cpu")
+    k = 6
+    drafts = torch.tensor([[1, 2, 3, 4, 0, 0]], dtype=torch.int32)
+    rates = dfly_memory.initial_rates(cpu)
+    rates[6] = torch.tensor([9.0, 10.0])
+    first = point == 2
+    splice = (
+        torch.tensor([[[7, 8, 9, 10], [11, 12, 0, 0]]], dtype=torch.int32),
+        torch.tensor([[6 if first else 0, 0 if first else 6]], dtype=torch.int32),
+        torch.tensor([[4 if first else 0, 0 if first else 2]], dtype=torch.int32),
+    )
+    zeros = torch.zeros(1, dtype=torch.int32)
+    out, state = dfly_memory.route(
+        drafts,
+        torch.tensor([[0.97, 0.97, 0.3, 0.3]]),
+        torch.zeros((1, k), dtype=torch.int32),
+        zeros,
+        zeros,
+        rates,
+        dfly_memory.initial_calibration(k, cpu),
+        torch.tensor([True]),
+        None,
+        splice,
+        skip_below=torch.tensor(0.01),
+        skipped_token=-7,
+        splice_points=(2, 4),
+    )
+    if first:
+        assert out.tolist() == [[1, 2, 7, 8, 9, 10]]
+        assert state[0, :5].tolist() == [0, 0, 6, 4, 2]
+    else:
+        # 0.97, 0.94, then ~0.26 and 0.07: the splice after them, x 0.9 per
+        # token, still adds to the drafter's.
+        assert out.tolist() == [[1, 2, 3, 4, 11, 12]]
+        assert state[0, :5].tolist() == [0, 0, 6, 2, 4]
+    # The drafter's own drafts stay scored, whichever splice is taken.
+    assert state[0, 5 + k : 5 + 2 * k].tolist() == [1, 2, 3, 4, 0, 0]
+
+
+def test_splice_points_end_at_the_drafters_last_draft():
+    assert dfly_memory.splice_points(7, 13, 8) == (3, 5, 7)
+    assert dfly_memory.splice_points(2, 13, 8) == (1, 2)
+    # The drafter fills the window, or its drafts a whole suffix.
+    assert dfly_memory.splice_points(7, 7, 8) == ()
+    assert dfly_memory.splice_points(8, 13, 8) == ()
 
 
 def test_calibrate_scores_both_routes_against_the_committed_tokens():
@@ -349,12 +414,13 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
         history[slot, n:] = -1
     row_slots = torch.tensor([4, 0, 8, 2, 3, 1], dtype=torch.int32)
     anchor = lengths[row_slots.long()] - 1
-    tail = None
+    tail = tail_len = None
     if tails:
         tail = torch.randint(0, 4, (row_slots.shape[0], tails), generator=gen)
         # Copied from earlier in the longer rows, so that long suffixes recur.
         tail[2:5] = history[row_slots[2:5].long(), 10 : 10 + tails]
         tail = tail.to(device)
+        tail_len = torch.tensor([7, 3, 7, 5, 0, 7], dtype=torch.int32).to(device)
     length = 13 - tails
     sc_op = dfly_memory.sc_lookup_op(2, 8, length, tails)
 
@@ -368,6 +434,7 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
             length=length,
             sc_op=op,
             tail=tail,
+            tail_len=tail_len,
         )
 
     # The drafter's program traces the search: so does this.

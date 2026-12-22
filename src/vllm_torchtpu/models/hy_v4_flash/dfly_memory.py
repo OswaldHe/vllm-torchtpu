@@ -74,8 +74,12 @@ LOCAL_PRIOR_TRIALS = 8.0
 # bucket's prior (at its midpoint: an unseen bucket trusts the drafter).
 NUM_BUCKETS = 16
 BUCKET_PRIOR_TRIALS = 4.0
-# Columns of the route state before the drafter's buckets.
-_STATE = 4
+# Columns of the route state before its blocks of proposed tokens.
+_STATE = 5
+# Splice points the route searches: the drafter's last draft and earlier ones
+# every SPLICE_STRIDE (`splice_points`).
+NUM_SPLICES = 3
+SPLICE_STRIDE = 2
 # The adaptive skip threshold's cost model, measured for Hy4-Flash FP8 on a
 # v6e-8 (TP8 + EP): a step of B requests takes about STEP_US + B *
 # STEP_REQUEST_US, and each draft it verifies about VERIFY_TOKEN_US more
@@ -111,6 +115,18 @@ class SlotTable:
         return out, new
 
 
+def splice_points(drafts: int, window: int, max_n: int) -> tuple[int, ...]:
+    """The drafter's draft counts after which the route weighs the memory's
+    continuation of its drafts: its last draft and up to `NUM_SPLICES - 1`
+    earlier ones, every `SPLICE_STRIDE`; none when its drafts fill the
+    window or, with the anchor's token, a whole suffix (`max_n`)."""
+    if drafts >= min(window, max_n):
+        return ()
+    return tuple(
+        sorted({max(drafts - SPLICE_STRIDE * i, 1) for i in range(NUM_SPLICES)})
+    )
+
+
 def initial_rates(device: torch.device) -> torch.Tensor:
     """`[NUM_RATES, 2]` f32 (accepted, trials) running sums at the prior."""
     rates = torch.tensor(PRIOR, dtype=torch.float32, device=device)
@@ -134,13 +150,14 @@ def initial_calibration(drafts: int, device: torch.device) -> torch.Tensor:
 
 
 def initial_route_state(slots: int, drafts: int, device: torch.device):
-    """`[slots, 4 + 3 * drafts]` int32 per-slot proposals of the last step,
+    """`[slots, 5 + 4 * drafts]` int32 per-slot proposals of the last step,
     for `calibrate` to score: the memory's match length (0: none) and valid
-    tokens, the splice's (the memory's continuation of the drafter's
-    drafts), the memory's tokens, then the drafter's drafts followed by the
-    splice's, and the drafts' buckets (-1: none)."""
+    tokens, the splice's (the memory's continuation of the drafter's first
+    drafts) and its splice point, then the memory's tokens, the drafter's
+    drafts, their buckets (-1: none) and the splice's tokens (-1: none), by
+    position."""
     state = torch.full(
-        (slots, _STATE + 3 * drafts), -1, dtype=torch.int32, device=device
+        (slots, _STATE + 4 * drafts), -1, dtype=torch.int32, device=device
     )
     state[:, :_STATE] = 0
     return state
@@ -223,20 +240,24 @@ def lookup(
     length: int,
     sc_op: Any = None,
     tail: torch.Tensor | None = None,
+    tail_len: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`(tokens [rows, length], match [rows], valid [rows])`: the
     continuation of the most recent earlier occurrence of the longest suffix
     (`min_n..max_n` tokens) ending at each row's anchor, its match length (0:
     none) and how many of its tokens are committed ones. With `tail`
     (`[rows, T]`, T < `max_n`), the suffix is that of the anchor's text
-    continued by the tail's tokens. With `sc_op` (`sc_lookup_op(min_n,
-    max_n, length, T)`, made outside the traced code), searched on the
-    SparseCores (`kernels/hy_v4_flash/token_memory_sc.py`)."""
+    continued by the first `tail_len` (`[rows]`, default T) tokens of the
+    tail. With `sc_op` (`sc_lookup_op(min_n, max_n, length, T)`, made outside
+    the traced code), searched on the SparseCores
+    (`kernels/hy_v4_flash/token_memory_sc.py`)."""
     num_tail = 0 if tail is None else tail.shape[1]
+    if tail is not None and tail_len is None:
+        tail_len = torch.full_like(row_slots, num_tail)
     if sc_op is not None:
         args = [history, row_slots.to(torch.int32), anchor.to(torch.int32)]
-        if tail is not None:
-            args.append(tail.to(torch.int32))
+        if tail is not None and tail_len is not None:
+            args += [tail.to(torch.int32), tail_len.to(torch.int32)]
         out = sc_op(*args)
         return out[:, :length], out[:, length], out[:, length + 1]
     h = history[row_slots]  # [rows, L]
@@ -245,14 +266,17 @@ def lookup(
     e = torch.arange(width, device=h.device).unsqueeze(0)  # candidate ends
     run = (e < a) & (h >= 0)
     score = torch.zeros((rows, width), dtype=torch.int32, device=h.device)
+    used = torch.zeros_like(a)
+    if tail is not None and tail_len is not None:
+        used = torch.clamp(tail_len.to(torch.int64), 0, num_tail).reshape(rows, 1)
     for k in range(max_n):
-        if k < num_tail:
-            assert tail is not None
-            want = tail[:, num_tail - 1 - k : num_tail - k].to(h.dtype)
-            known = torch.ones_like(a, dtype=torch.bool)
-        else:
-            want = h.gather(1, torch.clamp(a - (k - num_tail), min=0))  # [rows, 1]
-            known = a >= k - num_tail
+        # The suffix's k-th last token: from the tail, or the history.
+        want = h.gather(1, torch.clamp(a - (k - used), 0, width - 1))  # [rows, 1]
+        known = a >= k - used
+        if tail is not None and k < num_tail:
+            drafted = tail.gather(1, torch.clamp(used - 1 - k, 0, num_tail - 1))
+            want = torch.where(k < used, drafted.to(h.dtype), want)
+            known = known | (k < used)
         shifted = torch.nn.functional.pad(h, (k, 0), value=-1)[:, :width]
         run = run & (shifted == want) & known
         score = score + run.to(torch.int32)
@@ -270,11 +294,12 @@ def lookup(
 def sc_lookup_op(min_n: int, max_n: int, length: int, tail: int = 0):
     """`lookup` on the SparseCores as one op: `[rows, length + 2]` int32,
     the tokens, then the match and the valid count; with `tail`, the op
-    takes the `[rows, tail]` tail after the anchors."""
+    takes the `[rows, tail]` tail after the anchors and each row's `[rows]`
+    tail length."""
     info = get_sparse_core_info()
     assert info is not None, "no SparseCore on this chip"
 
-    def search(history, slots, anchor, tail_tokens):
+    def search(history, slots, anchor, tail_tokens, tail_len=None):
         tokens, match, valid = token_memory_sc.token_memory_lookup(
             history,
             slots,
@@ -284,6 +309,7 @@ def sc_lookup_op(min_n: int, max_n: int, length: int, tail: int = 0):
             length=length,
             sc_info=info,
             tail=tail_tokens,
+            tail_len=tail_len,
         )
         return jnp.concatenate([tokens, match[:, None], valid[:, None]], axis=1)
 
@@ -291,9 +317,13 @@ def sc_lookup_op(min_n: int, max_n: int, length: int, tail: int = 0):
         return search(history, slots, anchor, None)
 
     def run_tail(
-        history: jax.Array, slots: jax.Array, anchor: jax.Array, tail: jax.Array
+        history: jax.Array,
+        slots: jax.Array,
+        anchor: jax.Array,
+        tail: jax.Array,
+        tail_len: jax.Array,
     ) -> jax.Array:
-        return search(history, slots, anchor, tail)
+        return search(history, slots, anchor, tail, tail_len)
 
     def fake(history: torch.Tensor, slots: torch.Tensor, *_: torch.Tensor):
         return history.new_empty((slots.shape[0], length + 2), dtype=torch.int32)
@@ -322,10 +352,10 @@ def calibrate(
     does where the drafts before it were all right; the drafter's adds each
     draft scored to its position and bucket."""
     state = route_state[row_slots]
-    k = (state.shape[1] - _STATE) // 3
+    k = (state.shape[1] - _STATE) // 4
     match, valid = state[:, 0].to(torch.int64), state[:, 1:2]
-    smatch, svalid = state[:, 2].to(torch.int64), state[:, 3:4]
-    memory, drafts, buckets = state[:, _STATE:].split(k, dim=1)
+    smatch, svalid, d = state[:, 2].to(torch.int64), state[:, 3:4], state[:, 4:5]
+    memory, drafts, buckets, spliced = state[:, _STATE:].split(k, dim=1)
     truth = truth[:, :k]
     j = torch.arange(k, device=state.device).unsqueeze(0)
     reach = j < known.unsqueeze(1)
@@ -338,11 +368,10 @@ def calibrate(
     proposed = buckets >= 0
     right = (drafts == truth) & reach & proposed
     md = torch.cumprod(right.to(torch.int32), dim=1).sum(dim=1, keepdim=True)
-    # The splice after the drafter's d drafts, scored only where all d were
-    # right (as its own match length's memory continuation).
-    d = proposed.sum(dim=1, keepdim=True)
-    spliced = (j >= d) & (j < d + svalid)
-    right_s = ((drafts == truth) & reach & spliced) | (j < d)
+    # The splice after the drafter's first d drafts, scored only where all d
+    # were right (as its own match length's memory continuation).
+    in_splice = (j >= d) & (j < d + svalid)
+    right_s = ((spliced == truth) & reach & in_splice) | (j < d)
     ms = torch.cumprod(right_s.to(torch.int32), dim=1).sum(dim=1) - d[:, 0]
     limit_s = torch.clamp(torch.minimum(svalid, known.unsqueeze(1) - d), 0, k)[:, 0]
     trials_s = ms + (ms < limit_s).to(ms.dtype)
@@ -390,18 +419,20 @@ def route(
     *,
     skip_below: torch.Tensor,
     skipped_token: int,
+    splice_points: tuple[int, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(drafts [rows, K], route state [rows, 2 + 3 * K])`.
+    """`(drafts [rows, K], route state [rows, 5 + 4 * K])`.
 
     `drafts` `[rows, K]` holds the drafter's first `D = probs.shape[1]`
     drafts, `probs` `[rows, D]` their probabilities; `tokens`, `match` and
     `valid` are `lookup`'s; `local` `[rows, NUM_RATES, 2]` holds each row's
-    request's own memory outcomes; `splice` is `lookup`'s `(tokens [rows,
-    K - D], match, valid)` for the anchor's text continued by the drafts,
-    which then follow the drafter's. Of the memory's route and the drafter's
-    (spliced), each row takes the one with the longer expected accepted
-    length, and the drafts whose survival is below `skip_below` become
-    `skipped_token`. The state holds both routes'
+    request's own memory outcomes; `splice` holds `lookup`'s `(tokens [rows,
+    S, >= K - min(splice_points)], match [rows, S], valid [rows, S])` for the
+    anchor's text continued by the first `splice_points[i]` drafts. The
+    drafter's branch is its drafts, or its first `splice_points[i]` followed
+    by that splice; of it and the memory's route, each row takes the one
+    with the longest expected accepted length, and the drafts whose survival
+    is below `skip_below` become `skipped_token`. The state holds the
     proposals, as `initial_route_state` lays them out, for the next step's
     `calibrate`.
 
@@ -423,14 +454,6 @@ def route(
     j = torch.arange(k, device=device).unsqueeze(0)
     has_m = (j < valid.unsqueeze(1)) & (match > 0).unsqueeze(1)
     rate_m = torch.where(has_m, q, 0.0)
-    smatch = svalid = torch.zeros_like(match)
-    if splice is not None and d < k:
-        s_tokens, smatch, svalid = splice
-        qs = _memory_rate(rates, local, smatch).unsqueeze(1)
-        has_s = (j >= d) & (j < d + svalid.unsqueeze(1)) & (smatch > 0).unsqueeze(1)
-        s_tokens = torch.nn.functional.pad(s_tokens[:, : k - d], (d, 0))
-        drafts = torch.where(has_s, s_tokens.to(drafts.dtype), drafts)
-        rate_d = torch.where(has_s, qs, rate_d)
     # Each route's rate at a position given the other's proposal there, as
     # two independent experts': while both propose the same continuation,
     # it is right unless both are wrong; at their first difference at most
@@ -447,9 +470,35 @@ def route(
     rate_d = torch.where(same > 0, agreed, torch.where(split, split_d, rate_d))
     survival_d = torch.cumprod(rate_d, dim=1)
     survival_m = torch.cumprod(rate_m, dim=1)
-    memory = (match > 0) & (survival_m.sum(1) > survival_d.sum(1))
-    out = torch.where(memory.unsqueeze(1), tokens, drafts)
-    survival = torch.where(memory.unsqueeze(1), survival_m, survival_d)
+    # The drafter's branch: its drafts, or its first drafts up to a splice
+    # point followed by the memory's continuation of them, whichever is
+    # expected to be accepted furthest.
+    branch, survival_b, spliced = drafts, survival_d, torch.full_like(drafts, -1)
+    at, smatch, svalid = torch.full_like(match, d), match * 0, match * 0
+    for i, point in enumerate(splice_points if splice is not None else ()):
+        assert splice is not None and 0 < point <= d
+        s_tokens, s_match, s_valid = (x[:, i] for x in splice)
+        qs = _memory_rate(rates, local, s_match).unsqueeze(1)
+        has = (
+            (j >= point)
+            & (j < point + s_valid.unsqueeze(1))
+            & (s_match > 0).unsqueeze(1)
+        )
+        cont = torch.nn.functional.pad(s_tokens[:, : k - point], (point, 0))
+        cont = torch.where(has, cont.to(drafts.dtype), drafts)
+        rate = torch.where(j < point, rate_d, torch.where(has, qs, 0.0))
+        survival_s = torch.cumprod(rate, dim=1)
+        better = survival_s.sum(1) > survival_b.sum(1)
+        b = better.unsqueeze(1)
+        branch = torch.where(b, cont, branch)
+        survival_b = torch.where(b, survival_s, survival_b)
+        spliced = torch.where(b, torch.where(has, cont, -1), spliced)
+        at = torch.where(better, point, at)
+        smatch = torch.where(better, s_match.to(match.dtype), smatch)
+        svalid = torch.where(better, s_valid.to(match.dtype), svalid)
+    memory = (match > 0) & (survival_m.sum(1) > survival_b.sum(1))
+    out = torch.where(memory.unsqueeze(1), tokens, branch)
+    survival = torch.where(memory.unsqueeze(1), survival_m, survival_b)
     live = live.to(torch.float32)
     tokens_per_step = (live * (1 + survival.sum(dim=1))).sum()
     step_us = STEP_US + STEP_REQUEST_US * live.sum()
@@ -461,9 +510,11 @@ def route(
         valid.unsqueeze(1),
         smatch.unsqueeze(1),
         svalid.unsqueeze(1),
+        at.unsqueeze(1),
         tokens[:, :k],
         drafts,
         buckets,
+        spliced,
     ]
     return out, torch.cat([x.to(torch.int32) for x in state], dim=1)
 
