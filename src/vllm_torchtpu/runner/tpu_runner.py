@@ -87,6 +87,7 @@ from vllm.v1.outputs import (
     LogprobsTensors,
     ModelRunnerOutput,
 )
+from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
@@ -572,6 +573,35 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
         len(items),
     )
     return items[start:] + items[:start]
+
+
+def _scheduled_num_spec_tokens(speculative_config: Any, num_reqs: int) -> int:
+    """The drafts vLLM's scheduler gives each request of a step that schedules
+    `num_reqs` requests: num_speculative_tokens, or the entry of its
+    batch-size draft schedule (num_speculative_tokens_per_batch_size)."""
+    k = speculative_config.num_speculative_tokens
+    schedule = getattr(
+        speculative_config, "num_speculative_tokens_per_batch_size", None
+    )
+    if not schedule:
+        return k
+    return build_dynamic_sd_schedule_lookup(schedule, num_reqs, k)[num_reqs]
+
+
+def _verify_step_bucket(runner: Any, num_tokens: int, q_len: int | None = None) -> int:
+    """The token bucket a step of `num_tokens` tokens pads to (the largest past
+    it); with `q_len`, one whose programs verify windows of that length
+    (`verify_window_plan`)."""
+    pads = runner.num_tokens_paddings
+    plan = getattr(runner, "_verify_plan", None)
+    longest = getattr(runner, "_static_verify_q_len", None)
+    if plan is not None and longest is not None and q_len is not None:
+        bucket = verify_window_bucket(plan, pads, num_tokens, q_len, longest)
+        if bucket is not None:
+            return bucket
+    if num_tokens > pads[-1]:
+        return pads[-1]
+    return _get_padded_token_len(pads, num_tokens)
 
 
 def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
@@ -9714,32 +9744,35 @@ class TPUModelRunner(GPUModelRunner):
         of a verify step changes (request pad, token bucket, logits-row bucket,
         draft-row bucket), for decode-only steps and, with `mixed`,
         verify+prefill steps. With bucketed drafts the programs are keyed on
-        these buckets only, so one count per combination covers every count."""
-        assert self.speculative_config is not None
-        K = self.speculative_config.num_speculative_tokens
+        these buckets only, so one count per combination covers every count.
+        Under a batch-size draft schedule each count verifies its own number
+        of drafts, in the bucket of its window length (`verify_window_plan`)."""
+        spec = self.speculative_config
+        assert spec is not None
         drafter = self.drafter
-        block = int(getattr(drafter, "block_size", K + 1))
+        block = int(getattr(drafter, "block_size", spec.num_speculative_tokens + 1))
         # A step holds at most max_num_seqs requests, and the input batch may
         # hold no more. self.max_num_reqs is raised to MIN_NUM_SEQS for request
         # padding, so it caps the pad, as in serving, but not the count.
         max_seqs = int(self.scheduler_config.max_num_seqs)
         max_reqs = int(self.max_num_reqs)
         budget = int(self.max_num_tokens)
-        pads = list(self.num_tokens_paddings)
 
-        def tok_bucket(n: int) -> int:
-            return _get_padded_token_len(pads, n) if n <= pads[-1] else pads[-1]
+        def tok_bucket(n: int, q_len: int | None = None) -> int:
+            return _verify_step_bucket(self, n, q_len)
 
         seen: set[tuple] = set()
         grid: list[int] = []
         for R in range(1, max_seqs + 1):
+            K = _scheduled_num_spec_tokens(spec, R)
             keys = []
             if budget >= R * (1 + K):
                 keys.append(
                     (
                         "decode",
+                        K,
                         _get_padded_num_reqs_with_upper_limit(R, max_reqs),
-                        tok_bucket(R * (1 + K)),
+                        tok_bucket(R * (1 + K), 1 + K),
                         tok_bucket(R * block),
                     )
                 )
@@ -9747,8 +9780,9 @@ class TPUModelRunner(GPUModelRunner):
                 keys.append(
                     (
                         "mixed",
+                        K,
                         _get_padded_num_reqs_with_upper_limit(R + 1, max_reqs),
-                        tok_bucket(R * (1 + K) + 1),
+                        tok_bucket(R * (1 + K) + 1, 1 + K),
                         tok_bucket((R + 1) * block),
                     )
                 )
@@ -9977,7 +10011,7 @@ class TPUModelRunner(GPUModelRunner):
 
         assert self.speculative_config is not None
         assert self.kv_cache_config is not None
-        K = self.speculative_config.num_speculative_tokens
+        K = _scheduled_num_spec_tokens(self.speculative_config, R)
         # The most requests one step may hold (see _spec_warmup_bucket_grid).
         max_seqs = int(self.scheduler_config.max_num_seqs)
         room = self.max_model_len - P
@@ -10154,7 +10188,7 @@ class TPUModelRunner(GPUModelRunner):
         rid = f"__spec_warmup_{idx}__"
         assert self.speculative_config is not None
         assert self.kv_cache_config is not None
-        K = self.speculative_config.num_speculative_tokens
+        K = _scheduled_num_spec_tokens(self.speculative_config, 1)
         # The contexts (num_computed_tokens) to run decode steps at: a short walk
         # near the prefill.
         room = self.max_model_len - P

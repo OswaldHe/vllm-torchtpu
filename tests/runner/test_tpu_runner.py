@@ -756,37 +756,63 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     ]
 
 
-def _runner(K: int, block: int, max_seqs: int, budget: int, paddings: list[int]):
+def _runner(
+    K: int,
+    block: int,
+    max_seqs: int,
+    budget: int,
+    paddings: list[int],
+    schedule: list[tuple[int, int, int]] | None = None,
+    plan: dict[int, int] | None = None,
+):
     return SimpleNamespace(
-        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=K, num_speculative_tokens_per_batch_size=schedule
+        ),
         drafter=SimpleNamespace(block_size=block),
         scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
         # As in TPUModelRunner.__init__: raised to MIN_NUM_SEQS for padding.
         max_num_reqs=max(max_seqs, tpu_runner.MIN_NUM_SEQS),
         max_num_tokens=budget,
         num_tokens_paddings=paddings,
+        _verify_plan=plan,
+        _static_verify_q_len=None if plan is None else K + 1,
     )
 
 
 def _step_keys(runner, R: int, mixed: bool) -> set[tuple]:
     """The program buckets of a verify step with R decoders (and, with
-    ``mixed``, one more request prefilling a token), as the runner keys them."""
-    K = runner.speculative_config.num_speculative_tokens
+    ``mixed``, one more request prefilling a token), as the runner keys them:
+    under a batch-size draft schedule R decoders verify the schedule's drafts,
+    and the target pads to a bucket of their window length."""
+    spec = runner.speculative_config
+    schedule = spec.num_speculative_tokens_per_batch_size
+    K = spec.num_speculative_tokens
+    for first, last, k in schedule or ():
+        if first <= R <= last:
+            K = k
     block = runner.drafter.block_size
     pads = runner.num_tokens_paddings
     max_seqs = runner.scheduler_config.max_num_seqs
     max_reqs = runner.max_num_reqs
+    plan = runner._verify_plan or {}
 
-    def tok_bucket(n: int) -> int:
-        return tpu_runner._get_padded_token_len(pads, n) if n <= pads[-1] else pads[-1]
+    def tok_bucket(n: int, q_len: int | None = None) -> int:
+        fits = [p for p in pads if p >= n]
+        if q_len is not None and plan:
+            fits = [
+                p for p in fits if plan.get(p, spec.num_speculative_tokens + 1) == q_len
+            ]
+        return fits[0] if fits else pads[-1]
 
     keys = set()
     if runner.max_num_tokens >= R * (1 + K):
         keys.add(
             (
                 "decode",
+                K,
                 tpu_runner._get_padded_num_reqs_with_upper_limit(R, max_reqs),
-                tok_bucket(R * (1 + K)),
+                tok_bucket(R * (1 + K), 1 + K),
                 tok_bucket(R * block),
             )
         )
@@ -794,8 +820,9 @@ def _step_keys(runner, R: int, mixed: bool) -> set[tuple]:
         keys.add(
             (
                 "mixed",
+                K,
                 tpu_runner._get_padded_num_reqs_with_upper_limit(R + 1, max_reqs),
-                tok_bucket(R * (1 + K) + 1),
+                tok_bucket(R * (1 + K) + 1, 1 + K),
                 tok_bucket((R + 1) * block),
             )
         )
@@ -811,12 +838,24 @@ TIGHT = dict(K=5, block=5, max_seqs=8, budget=32, paddings=[16, 32])
 # The nightly DSpark bs4 engine: max_num_seqs sits below MIN_NUM_SEQS, so the
 # runner's padded request bound (8) is above any count a step can hold.
 DSPARK_BS4 = dict(K=7, block=7, max_seqs=4, budget=256, paddings=[16, 32, 64, 128, 256])
+# Hy4-Flash DFly under vLLM's batch-size draft schedule: one request verifies
+# 13 drafts in bucket 16, more requests 7 in the buckets above (the plan
+# verify_window_plan gives); the drafter's blocks hold 8 tokens.
+HY4_SCHEDULED = dict(
+    K=13,
+    block=8,
+    max_seqs=64,
+    budget=1024,
+    paddings=[16, 32, 64, 128, 256, 512, 1024],
+    schedule=[(1, 1, 13), (2, 64, 7)],
+    plan={16: 14, 32: 8, 64: 8, 128: 8, 256: 8, 512: 8},
+)
 
 
 @pytest.mark.parametrize(
     "cfg",
-    [FLASH, AGENTX, TIGHT, DSPARK_BS4],
-    ids=["flash", "agentx", "tight", "dspark-bs4"],
+    [FLASH, AGENTX, TIGHT, DSPARK_BS4, HY4_SCHEDULED],
+    ids=["flash", "agentx", "tight", "dspark-bs4", "hy4-scheduled"],
 )
 @pytest.mark.parametrize("mixed", [False, True])
 def test_grid_covers_every_bucket_combination_once(cfg, mixed):
@@ -5656,3 +5695,62 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+def test_spec_warmup_verifies_each_request_counts_scheduled_drafts():
+    """Under a batch-size draft schedule the warm-up's steps of R requests
+    verify the drafts the scheduler gives R requests: 13 for one, 7 from two
+    (vLLM's lookup carries an entry over the counts after it)."""
+    spec = SimpleNamespace(
+        num_speculative_tokens=13,
+        num_speculative_tokens_per_batch_size=[(1, 1, 13), (2, 4, 7)],
+    )
+    assert [tpu_runner._scheduled_num_spec_tokens(spec, R) for R in (1, 2, 4, 9)] == [
+        13,
+        7,
+        7,
+        7,
+    ]
+    spec.num_speculative_tokens_per_batch_size = None
+    assert tpu_runner._scheduled_num_spec_tokens(spec, 9) == 13
+
+
+def test_spec_batch_warmup_runs_the_scheduled_window_length():
+    """Under vLLM's batch-size draft schedule a warm-up batch of two requests
+    verifies the 7 drafts each the scheduler gives two requests, not the
+    13 of num_speculative_tokens."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    steps: list = []
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=13,
+            num_speculative_tokens_per_batch_size=[(1, 1, 13), (2, 4, 7)],
+        ),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=steps.append,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+    TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True)
+
+    verify = [so for so in steps if so.scheduled_spec_decode_tokens]
+    assert verify
+    for so in verify:
+        assert {len(d) for d in so.scheduled_spec_decode_tokens.values()} == {7}
+        assert all(
+            so.num_scheduled_tokens[r] == 8 for r in so.scheduled_spec_decode_tokens
+        )
