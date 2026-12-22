@@ -190,10 +190,14 @@ def _first_ge(paddings: list[int] | tuple[int, ...], value: int) -> int:
 
 def _all_padded_num_tokens(runner: Any, total_num_scheduled_tokens: int) -> int:
     """The token bucket of a chunk every device holds whole, raised to the
-    data-parallel step's bucket."""
+    bucket of its verify windows' length (the runner's
+    ``_step_verify_q_len``) and to the data-parallel step's bucket."""
     padded_num_tokens = _first_ge(
         runner.num_tokens_paddings, int(total_num_scheduled_tokens)
     )
+    verify = getattr(runner, "_verify_target_bucket", None)
+    if verify is not None and verify[0] == total_num_scheduled_tokens:
+        padded_num_tokens = max(padded_num_tokens, verify[1])
     dp_target_bucket = runner._dp_target_bucket
     if dp_target_bucket is not None and dp_target_bucket > padded_num_tokens:
         padded_num_tokens = int(dp_target_bucket)

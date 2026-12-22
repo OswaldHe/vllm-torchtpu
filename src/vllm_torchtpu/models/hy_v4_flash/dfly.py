@@ -160,6 +160,7 @@ class DFlyDecoderLayer(nn.Module):
             _unquantized,
             f"{prefix}.self_attn",
             indexer=False,
+            draft=True,
         )
         self.mlp: FlashGatedMLP | None = None
 

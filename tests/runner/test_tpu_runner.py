@@ -65,6 +65,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     random_sampler_variants,
     topk_candidate_blocks,
 )
+from vllm_torchtpu.layers.core import sequence_layout
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -2425,6 +2426,8 @@ class TestReorderBatchForRpa:
         runner._reorder_batch_for_rpa = TPUModelRunner._reorder_batch_for_rpa.__get__(
             runner
         )
+        runner._step_verify_q_len = TPUModelRunner._step_verify_q_len.__get__(runner)
+        runner._verify_plan = None
         return runner
 
     def _batch(self, runner, req_ids, computed=None):
@@ -2513,6 +2516,41 @@ class TestReorderBatchForRpa:
         assert set(ids[1:3]) == {"full", "full2"}
         assert ids[3] == "short"
         assert ids[4] == "pf"
+
+    @pytest.mark.parametrize(
+        "num_scheduled, bucket",
+        [({"one": 14}, 16), ({"one": 8, "two": 8}, 32), ({"one": 8}, 32)],
+    )
+    def test_windows_pad_to_a_bucket_of_their_length(self, num_scheduled, bucket):
+        """Under a batch-size draft schedule's plan (bucket 16 runs 14-token
+        windows, 32 and 64 run 8-token ones), a step's windows lead the
+        verify segment at their own length and the step pads to a bucket of
+        that length: two 8-token windows skip bucket 16 for 32."""
+        runner = self._make_runner()
+        runner._static_verify_q_len = 14
+        runner._verify_plan = {16: 14, 32: 8, 64: 8}
+        runner.num_tokens_paddings = [16, 32, 64, 128]
+        self._batch(runner, list(num_scheduled))
+        sched = self._sched(num_scheduled, spec_reqs=tuple(num_scheduled))
+        sched.scheduled_spec_decode_tokens = {
+            r: [0] * (n - 1) for r, n in num_scheduled.items()
+        }
+        sched.total_num_scheduled_tokens = sum(num_scheduled.values())
+        runner._reorder_batch_for_rpa(sched)
+        assert runner._num_static_verify_reqs == len(num_scheduled)
+        assert runner._verify_target_bucket == (
+            sched.total_num_scheduled_tokens,
+            bucket,
+        )
+        padded = sequence_layout._all_padded_num_tokens(
+            SimpleNamespace(
+                num_tokens_paddings=runner.num_tokens_paddings,
+                _verify_target_bucket=runner._verify_target_bucket,
+                _dp_target_bucket=None,
+            ),
+            sched.total_num_scheduled_tokens,
+        )
+        assert padded == bucket
 
     def test_no_static_verify_without_static_length(self):
         runner = self._make_runner()

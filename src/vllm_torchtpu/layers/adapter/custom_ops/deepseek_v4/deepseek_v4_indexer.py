@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import bisect
 import functools
 from typing import TYPE_CHECKING, Any, cast
 
@@ -92,6 +93,86 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
     if getattr(hf_config, "model_type", None) not in STATIC_VERIFY_MODEL_TYPES:
         return None
     return spec.num_speculative_tokens + 1
+
+
+# Models whose target ops take each program's verify window length from its
+# token bucket (`verify_window_plan`); their draft layers keep the longest.
+BUCKET_VERIFY_MODEL_TYPES = frozenset({"hy_v4_flash"})
+
+
+def verify_window_plan(vllm_config: VllmConfig | Any | None) -> dict[int, int] | None:
+    """Token bucket -> length of its static verify windows under vLLM's
+    batch-size draft schedule (``num_speculative_tokens_per_batch_size``),
+    or None: without a schedule, for a model outside
+    ``BUCKET_VERIFY_MODEL_TYPES``, or with data, pipeline or prefill-context
+    parallelism (their steps can change bucket after the runner orders the
+    windows). Without a plan every program takes ``static_verify_q_len``.
+
+    The schedule's entries claim buckets in batch-size order: ``r`` requests
+    of ``1 + k`` tokens claim the bucket they pad to, or, if windows of
+    another length hold it, the next free one, so one program never serves
+    two lengths (the runner pads such steps there: ``verify_window_bucket``).
+    A bucket no step's windows claim (prefill only) takes
+    ``static_verify_q_len``.
+    """
+    longest = static_verify_q_len(vllm_config)
+    if longest is None:
+        return None
+    spec = vllm_config.speculative_config
+    schedule = getattr(spec, "num_speculative_tokens_per_batch_size", None)
+    model_config = getattr(spec, "target_model_config", None) or getattr(
+        vllm_config, "model_config", None
+    )
+    model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+    parallel = vllm_config.parallel_config
+    if (
+        not schedule
+        or model_type not in BUCKET_VERIFY_MODEL_TYPES
+        or envs.USE_TPU_PCP_MANAGER
+        or parallel.data_parallel_size > 1
+        or parallel.pipeline_parallel_size > 1
+        or getattr(parallel, "prefill_context_parallel_size", 1) > 1
+    ):
+        return None
+    paddings = sorted(
+        int(size) for size in vllm_config.compilation_config.compile_sizes
+    )
+    max_reqs = vllm_config.scheduler_config.max_num_seqs
+    plan: dict[int, int] = {}
+    for first, last, k in sorted(schedule):
+        for num_reqs in range(first, min(last, max_reqs) + 1):
+            free = [
+                bucket
+                for bucket in paddings[
+                    bisect.bisect_left(paddings, (1 + k) * num_reqs) :
+                ]
+                if plan.get(bucket, 1 + k) == 1 + k
+            ]
+            if not free:
+                break
+            plan[free[0]] = 1 + k
+    return plan
+
+
+def verify_window_bucket(
+    plan: dict[int, int], paddings: list[int], num_tokens: int, q_len: int, longest: int
+) -> int | None:
+    """The smallest bucket of ``paddings`` that holds ``num_tokens`` and runs
+    verify windows of ``q_len`` tokens (``program_verify_q_len``); None if
+    none does."""
+    for bucket in paddings[bisect.bisect_left(paddings, num_tokens) :]:
+        if program_verify_q_len(longest, plan, bucket) == q_len:
+            return bucket
+    return None
+
+
+def program_verify_q_len(
+    longest: int | None, plan: dict[int, int] | None, num_tokens: int
+) -> int | None:
+    """The static verify window length of a target program of ``num_tokens``
+    (padded) tokens: its ``plan`` (``verify_window_plan``) entry, else
+    ``longest`` (``static_verify_q_len``)."""
+    return longest if plan is None else plan.get(num_tokens, longest)
 
 
 BATCH_AXIS = None

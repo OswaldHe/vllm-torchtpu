@@ -68,7 +68,9 @@ from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
+    program_verify_q_len,
     static_verify_q_len,
+    verify_window_plan,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmTPUMLAAttention,
@@ -260,6 +262,11 @@ def program_compact_runs(runs: int, num_tokens: int) -> int:
     return runs if num_tokens >= envs.TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS else 0
 
 
+def plan_key(plan: dict[int, int] | None) -> str:
+    """`verify_window_plan` as an op key part."""
+    return "" if plan is None else "_".join(f"{b}x{q}" for b, q in sorted(plan.items()))
+
+
 def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     """The cache write + masked MLA op, shared by the layers with the same
     head count, scales and window."""
@@ -269,15 +276,18 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
         _, scale, _ = impl._get_kv_scales(layer)
         k_scale = float(scale) if scale is not None else 1.0
     # The runner leads the requests after the decodes with the full verify
-    # windows, `1 + K` queries each, and ends them at `distribution[1]`.
+    # windows, `1 + K` queries each, and ends them at `distribution[1]`: in
+    # the target's programs, the windows of their token bucket
+    # (`verify_window_plan`); in the drafter's, its own `1 + K` blocks.
     verify_q_len = static_verify_q_len(get_current_vllm_config())
     verify_bq = None if verify_q_len is None else -(-verify_q_len // 8) * 8
+    plan = None if layer.draft else verify_window_plan(get_current_vllm_config())
     # DSA verify windows over their selected groups, compacted by the
     # SparseCores; the verify call's KV block is the prefill one.
     runs = compact_runs(window)
     sc_info = get_sparse_core_info() if runs else None
     key = f"h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}_w{window}_v{verify_bq}"
-    key += f"_c{runs}"
+    key += f"_c{runs}_p{plan_key(plan)}"
     if key in _OPS:
         return _OPS[key]
     mesh = get_vllm_model_wrapper_context().mesh
@@ -288,10 +298,11 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
         nope, rope = tensorcore_kv_write.write_kv(
             nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
         )
+        q_len = program_verify_q_len(verify_q_len, plan, ql_nope.shape[0])
         compact_verify = None
         stages = program_compact_runs(runs, ql_nope.shape[0])
         if stages and words:
-            assert verify_q_len is not None and sc_info is not None
+            assert q_len is not None and sc_info is not None
             compact_verify = functools.partial(
                 dsa_compact_sc.attend_compacted,
                 words=words[0],
@@ -301,7 +312,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
                 distribution=dist,
                 cache_nope=nope,
                 cache_rope=rope,
-                verify_q_len=verify_q_len,
+                verify_q_len=q_len,
                 bkv=_COMPACT_BKV,
                 stage_pages=dsa_compact_sc.STAGE_TOKENS // nope.shape[1],
                 stages=stages,
@@ -323,7 +334,7 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             sm_scale=sm_scale,
             k_scale=k_scale,
             prefill_bkv=_COMPACT_BKV,
-            verify_bq=verify_bq,
+            verify_bq=None if q_len is None else -(-q_len // 8) * 8,
             compact_verify=compact_verify,
         )
         return nope, rope, out
@@ -420,6 +431,8 @@ class HyFlashMLA(VllmTPUMLAAttention):
     """TPU MLA layer whose forward is the Hy4-Flash masked MLA kernel."""
 
     window: int | None = None
+    # A DFly draft layer: its verify windows are the drafter's `1 + K` blocks.
+    draft: bool = False
 
     def process_weights_after_loading(self, *args, **kwargs) -> None:
         super().process_weights_after_loading(*args, **kwargs)
@@ -590,11 +603,12 @@ class HyFlashIndexer(nn.Module):
         # The full verify windows share selection blocks, and the SparseCores
         # select some prefill blocks (`select_groups`).
         verify_q_len = static_verify_q_len(get_current_vllm_config())
+        plan = verify_window_plan(get_current_vllm_config())
         sc_share = sparse_core_select_share()
         key = (
             (
                 f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
-                f"_g{self.group_topk}_v{verify_q_len}_sc{sc_share}"
+                f"_g{self.group_topk}_v{verify_q_len}_sc{sc_share}_p{plan_key(plan)}"
             )
             .replace(".", "p")
             .replace("+", "")
@@ -642,7 +656,7 @@ class HyFlashIndexer(nn.Module):
                 *meta,
                 theta=theta,
                 group_topk=group_topk,
-                verify_q_len=verify_q_len,
+                verify_q_len=program_verify_q_len(verify_q_len, plan, query.shape[0]),
                 sparse_core_share=sc_share,
             )
             return words, tail_cache, pool_cache
@@ -732,7 +746,8 @@ class HyFlashAttention(nn.Module):
     top-k selection (window or IndexPool).
 
     Without `indexer`, a DSA layer takes its selection from the caller
-    (`forward`'s `words`), as the DFly draft layers do.
+    (`forward`'s `words`), as the DFly draft layers do; a `draft` layer
+    verifies the drafter's `1 + K` blocks, never the target's windows.
     """
 
     # `[rows, 1, W]` int32 buffer that keeps the selection of every token of
@@ -747,6 +762,7 @@ class HyFlashAttention(nn.Module):
         quant_for: functools.partial | Any,
         prefix: str,
         indexer: bool = True,
+        draft: bool = False,
     ) -> None:
         super().__init__()
         self.is_window = config.is_window_layer(layer_idx)
@@ -854,6 +870,7 @@ class HyFlashAttention(nn.Module):
             use_sparse=True,
         )
         self.mla_attn.window = self.window if self.is_window else None
+        self.mla_attn.draft = draft
         # One Pallas kernel runs the projections up to the MLA kernel's inputs
         # when they are bf16 (chips without an FP8 MXU); it reads the weights
         # in vLLM's [out, in] layout.

@@ -1182,8 +1182,8 @@ class HYV4FlashModel(nn.Module):
         token, and every prompt or decode token, never counts: the sampler
         reads no draft from the first skipped one on, so their rows' outputs
         go unread and the MoE can leave them out."""
-        skipped, q_len = self.skipped_draft_token_id, self._verify_q_len
-        if skipped is None or q_len is None or input_ids is None:
+        skipped = self.skipped_draft_token_id
+        if skipped is None or self._verify_q_len is None or input_ids is None:
             return None
         attn = cast(FlashDecoderLayer, self.layers[0]).self_attn
         md, _, _, _ = get_attention_context(attn.mla_attn.layer_name)
@@ -1192,6 +1192,10 @@ class HYV4FlashModel(nn.Module):
         # A gather: an index taken from a tensor would be a host value.
         bounds = md.query_start_loc.index_select(0, md.request_distribution[:2])
         start, end = bounds[0], bounds[1]
+        # The windows' length, the program's (`verify_window_plan`): one
+        # trace serves buckets of several lengths.
+        windows = (md.request_distribution[1] - md.request_distribution[0]).clamp(min=1)
+        q_len = ((end - start) // windows).clamp(min=1)
         row = torch.arange(num_tokens, dtype=torch.int32, device=input_ids.device)
         draft = (row >= start) & (row < end) & ((row - start) % q_len != 0)
         return draft & (input_ids[:num_tokens] == skipped)

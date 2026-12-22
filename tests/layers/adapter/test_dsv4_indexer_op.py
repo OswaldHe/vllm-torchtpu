@@ -40,7 +40,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer imp
     VllmDeepseekV4Indexer,
     VllmDeepseekV4IndexerCache,
     _indexer_jax,
+    program_verify_q_len,
     static_verify_q_len,
+    verify_window_bucket,
+    verify_window_plan,
 )
 
 
@@ -260,3 +263,58 @@ def test_indexer_forward_looks_up_cos_sin():
         )
 
     assert torch.equal(captured[0], table.index_select(0, positions))
+
+
+def _scheduled_config(schedule, model_type="hy_v4_flash", data_parallel_size=1):
+    """`_config` with K = 13, vLLM's batch-size draft schedule, buckets 16
+    to 128 and up to eight requests."""
+    config = _config(model_type, 13)
+    config.speculative_config.num_speculative_tokens_per_batch_size = schedule
+    config.compilation_config = SimpleNamespace(compile_sizes=[16, 32, 64, 128])
+    config.scheduler_config = SimpleNamespace(max_num_seqs=8)
+    config.parallel_config = SimpleNamespace(
+        data_parallel_size=data_parallel_size,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    return config
+
+
+def test_each_bucket_serves_one_verify_window_length():
+    """One request's 14-token window claims bucket 16, so two requests'
+    8-token windows move on to 32, which three and four fill too; five to
+    eight fill 64. Bucket 128 holds no step's windows: the longest."""
+    config = _scheduled_config([(1, 1, 13), (2, 8, 7)])
+    plan = verify_window_plan(config)
+    assert plan == {16: 14, 32: 8, 64: 8}
+    assert [program_verify_q_len(14, plan, n) for n in (16, 32, 64, 128)] == [
+        14,
+        8,
+        8,
+        14,
+    ]
+
+
+def test_a_step_pads_to_a_bucket_of_its_window_length():
+    plan, paddings = {16: 14, 32: 8, 64: 8}, [16, 32, 64, 128]
+    assert verify_window_bucket(plan, paddings, 16, 8, 14) == 32
+    assert verify_window_bucket(plan, paddings, 14, 14, 14) == 16
+    assert verify_window_bucket(plan, paddings, 40, 8, 14) == 64
+    # An unclaimed bucket runs the longest windows.
+    assert verify_window_bucket(plan, paddings, 20, 14, 14) == 128
+    assert verify_window_bucket(plan, paddings, 20, 6, 14) is None
+    assert verify_window_bucket(plan, paddings[:3], 40, 14, 14) is None
+
+
+def test_one_window_length_without_a_schedule_or_across_data_parallel_ranks():
+    """Without a plan every program verifies the longest windows: no
+    schedule, a model whose ops take one length, or DP ranks (a rank's step
+    can move to another rank's bucket after its windows are ordered)."""
+    two = [(1, 1, 13), (2, 8, 7)]
+    for config in (
+        _scheduled_config(None),
+        _scheduled_config(two, model_type="deepseek_v4"),
+        _scheduled_config(two, data_parallel_size=2),
+    ):
+        assert verify_window_plan(config) is None
+        assert program_verify_q_len(14, None, 32) == 14

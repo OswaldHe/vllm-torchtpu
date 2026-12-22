@@ -17,6 +17,7 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import bisect
+import collections
 import contextlib
 import copy
 import dataclasses
@@ -129,7 +130,10 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
+    program_verify_q_len,
     static_verify_q_len,
+    verify_window_bucket,
+    verify_window_plan,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
     copy_mamba_state_blocks,
@@ -1709,6 +1713,11 @@ class TPUModelRunner(GPUModelRunner):
         # see rows in that segment; see static_verify_q_len for why.
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
+        # Under vLLM's batch-size draft schedule, each token bucket's length
+        # (verify_window_plan), and the (tokens, bucket) a step of windows of
+        # another length pads to instead (_step_verify_q_len).
+        self._verify_plan = verify_window_plan(self.vllm_config)
+        self._verify_target_bucket: tuple[int, int] | None = None
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
         # cache spec and the scheduler, and nothing else.
@@ -2106,7 +2115,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         # Pass 3: full-length verify windows first within the verify segment.
         self._num_static_verify_reqs = 0
-        q_len = getattr(self, "_static_verify_q_len", None)
+        q_len = self._step_verify_q_len(scheduler_output)
         if q_len is not None and num_decode < num_windowed:
             num_full = partition(
                 num_decode,
@@ -2118,6 +2127,37 @@ class TPUModelRunner(GPUModelRunner):
             self, num_decode, num_reqs, scheduler_output, spec_decode_tokens
         )
         return num_decode, num_windowed
+
+    def _step_verify_q_len(self, scheduler_output: "SchedulerOutput") -> int | None:
+        """The static verify window length of this step's program.
+
+        With a ``verify_window_plan``, the step's most common window length
+        picks the bucket it pads to (``_verify_target_bucket``, which
+        ``_all_padded_num_tokens`` raises it to), so its windows run on the
+        static pass; windows of other lengths take the mixed one.
+        """
+        longest = getattr(self, "_static_verify_q_len", None)
+        plan = getattr(self, "_verify_plan", None)
+        self._verify_target_bucket = None
+        if longest is None or plan is None:
+            return longest
+        total = scheduler_output.total_num_scheduled_tokens
+        paddings = self.num_tokens_paddings
+        if total > paddings[-1]:
+            return longest
+        lengths = collections.Counter(
+            1 + len(drafts)
+            for drafts in scheduler_output.scheduled_spec_decode_tokens.values()
+        )
+        if lengths:
+            q_len = lengths.most_common(1)[0][0]
+            bucket = verify_window_bucket(plan, paddings, total, q_len, longest)
+            if bucket is not None:
+                self._verify_target_bucket = (total, bucket)
+                return q_len
+        return program_verify_q_len(
+            longest, plan, _get_padded_token_len(paddings, total)
+        )
 
     def _build_attention_metadata(
         self,
