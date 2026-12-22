@@ -48,15 +48,19 @@ from vllm_torchtpu.kernels.sparse_core import core_map_helper
 
 # Positions a worker copies and scans at a time.
 CHUNK = 2048
+# The history's lane tile: copies of a row start at multiples of it, so the
+# kernel reads `history` in the layout the TensorCore keeps it in (a flat
+# view would have XLA copy the whole history before each call).
+_TILE = 128
 
 
 def _kernel(
     meta_hbm,  # [R * lanes] int32: each request's row and anchor
-    history_hbm,  # [S * L] int32
+    history_hbm,  # [S, L] int32
     out_hbm,  # [R * width] int32: tokens, then (match, valid)
     meta_v,  # [lanes]
-    chunk_v,  # [lanes + CHUNK]: `lanes` positions before the chunk, then it
-    window_v,  # [2 * lanes + tokens_width]
+    chunk_v,  # [_TILE + CHUNK]: `_TILE` positions before the chunk, then it
+    window_v,  # [W]: `_TILE` tiles holding a suffix or a continuation
     out_v,  # [width]
     *,
     rows: int,
@@ -78,18 +82,15 @@ def _kernel(
         v = ref[pl.ds(pl.multiple_of(i - (i & (lanes - 1)), lanes), lanes)]
         return jnp.sum(jnp.where(lane == (i & (lanes - 1)), v, 0))
 
-    def load_window(base, start):
-        """`window_v[lanes:]` <- `history[base + start ...]` (any `start`
-        in the row), through one aligned copy."""
+    def load_window(slot, start):
+        """Copies the tiles of row `slot` around position `start` (any in the
+        row) to `window_v`; returns where `start` lands in it."""
         aligned = jnp.clip(
-            start - (start & (lanes - 1)), 0, row_len - window_v.shape[0]
+            start - (start & (_TILE - 1)), 0, row_len - window_v.shape[0]
         )
-        aligned = pl.multiple_of(aligned, lanes)
+        aligned = pl.multiple_of(aligned, _TILE)
         pltpu.sync_copy(
-            history_hbm.at[
-                pl.ds(pl.multiple_of(base + aligned, lanes), window_v.shape[0])
-            ],
-            window_v,
+            history_hbm.at[slot, pl.ds(aligned, window_v.shape[0])], window_v
         )
         return start - aligned
 
@@ -99,10 +100,9 @@ def _kernel(
         at = pl.multiple_of(r * lanes, lanes)
         pltpu.sync_copy(meta_hbm.at[pl.ds(at, lanes)], meta_v)
         slot, anchor = scalar(meta_v, 0), scalar(meta_v, 1)
-        base = slot * row_len
         # The suffix ending at the anchor, its k-th last token in `suffix[k]`
         # (-2, matching nothing, before the row's start).
-        off = load_window(base, anchor - (max_n - 1))
+        off = load_window(slot, anchor - (max_n - 1))
         suffix = []
         for k in range(max_n):
             at = jnp.clip(off + max_n - 1 - k, 0, last)
@@ -112,23 +112,24 @@ def _kernel(
         def scan_chunk(c, best):
             c0 = c * CHUNK
 
-            # `lanes` positions before the chunk (none before the row), then
-            # the chunk: `chunk_v[lanes + i]` is position `c0 + i`.
+            # A tile before the chunk (none before the row), then the
+            # chunk: `chunk_v[_TILE + i]` is position `c0 + i`.
             @pl.when(c0 > 0)
             def _():
                 pltpu.sync_copy(
                     history_hbm.at[
-                        pl.ds(pl.multiple_of(base + c0 - lanes, lanes), lanes + CHUNK)
+                        slot, pl.ds(pl.multiple_of(c0 - _TILE, _TILE), _TILE + CHUNK)
                     ],
                     chunk_v,
                 )
 
             @pl.when(c0 == 0)
             def _():
-                chunk_v[pl.ds(0, lanes)] = jnp.full((lanes,), -1, jnp.int32)
+                for j in range(_TILE // lanes):
+                    chunk_v[pl.ds(j * lanes, lanes)] = jnp.full((lanes,), -1, jnp.int32)
                 pltpu.sync_copy(
-                    history_hbm.at[pl.ds(pl.multiple_of(base, lanes), CHUNK)],
-                    chunk_v.at[pl.ds(lanes, CHUNK)],
+                    history_hbm.at[slot, pl.ds(0, CHUNK)],
+                    chunk_v.at[pl.ds(_TILE, CHUNK)],
                 )
 
             def scan(v, best):
@@ -136,7 +137,7 @@ def _kernel(
                 run = e < anchor
                 score = jnp.zeros((lanes,), jnp.int32)
                 for k in range(max_n):
-                    h = plsc.load_gather(chunk_v, [lanes + v * lanes + lane - k])
+                    h = plsc.load_gather(chunk_v, [_TILE + v * lanes + lane - k])
                     run = run & (h == suffix[k])
                     score = score + run.astype(jnp.int32)
                 key = jnp.where(score >= min_n, (score << shift) + e, -1)
@@ -151,7 +152,7 @@ def _kernel(
         match = jnp.where(best >= 0, best >> shift, 0)
         end = jnp.where(best >= 0, best & ((1 << shift) - 1), 0)
         valid = jnp.where(match > 0, jnp.minimum(anchor - end, length), 0)
-        off = load_window(base, end + 1)
+        off = load_window(slot, end + 1)
         for j in range(tokens_width // lanes):
             out_v[pl.ds(j * lanes, lanes)] = plsc.load_gather(
                 window_v, [jnp.minimum(off + j * lanes + lane, last)]
@@ -181,17 +182,19 @@ def token_memory_lookup(
     lanes = sc_info.num_lanes
     num_slots, row_len = history.shape
     rows = slots.shape[0]
-    if row_len % CHUNK or CHUNK % lanes or max_n > lanes or lanes < 2:
+    if row_len % CHUNK or _TILE % lanes or max_n > lanes or lanes < 2:
         raise ValueError(
             f"token_memory_lookup: rows of {row_len} (a multiple of {CHUNK}) "
             f"and suffixes up to {lanes} tokens, not {max_n}"
         )
     tokens_width = -(-length // lanes) * lanes
     width = tokens_width + lanes
+    window = -(-(_TILE + max(max_n, tokens_width)) // _TILE) * _TILE
     shift = max(row_len - 1, 1).bit_length()
-    meta = jnp.zeros((rows, lanes), jnp.int32)
-    meta = meta.at[:, 0].set(slots.astype(jnp.int32))
-    meta = meta.at[:, 1].set(jnp.clip(anchors.astype(jnp.int32), 0, row_len - 1))
+    starts = jnp.arange(rows, dtype=jnp.int32) * lanes
+    meta = jnp.zeros((rows * lanes,), jnp.int32)
+    meta = meta.at[starts].set(slots.astype(jnp.int32))
+    meta = meta.at[starts + 1].set(jnp.clip(anchors.astype(jnp.int32), 0, row_len - 1))
     out = core_map_helper.kernel(
         functools.partial(
             _kernel,
@@ -213,15 +216,15 @@ def token_memory_lookup(
         ),
         scratch_types=[
             pltpu.VMEM((lanes,), jnp.int32),
-            pltpu.VMEM((lanes + CHUNK,), jnp.int32),
-            pltpu.VMEM((2 * lanes + tokens_width,), jnp.int32),
+            pltpu.VMEM((_TILE + CHUNK,), jnp.int32),
+            pltpu.VMEM((window,), jnp.int32),
             pltpu.VMEM((width,), jnp.int32),
         ],
         compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
         name="hy4_flash_token_memory_sc",
     )(
-        pltpu.with_memory_space_constraint(meta.reshape(-1), pltpu.HBM),
-        pltpu.with_memory_space_constraint(history.reshape(-1), pltpu.HBM),
+        pltpu.with_memory_space_constraint(meta, pltpu.HBM),
+        pltpu.with_memory_space_constraint(history, pltpu.HBM),
     )
     out = out.reshape(rows, width)
     return out[:, :length], out[:, tokens_width], out[:, tokens_width + 1]
