@@ -339,8 +339,9 @@ def shared_lookup(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`lookup` in each row's own text and, where that finds nothing, in the
     texts of `shared_rows` (`[R]` rows of finished requests, the newest
-    first): their longest match, the newest row's on a tie, its match length
-    plus `SHARED`. All in one search, one query per row and text."""
+    first; the scratch row, which padding writes to, for none): their longest
+    match, the newest row's on a tie, its match length plus `SHARED`. All in
+    one search, one query per row and text."""
     rows, r = row_slots.shape[0], shared_rows.shape[0]
     kw = dict(min_n=min_n, max_n=max_n, length=length, sc_op=sc_op)
     if r == 0:
@@ -348,6 +349,7 @@ def shared_lookup(
     width = history.shape[1]
     positions = torch.arange(width, device=history.device)
     ends = torch.where(history[shared_rows] >= 0, positions, -1).max(dim=1).values
+    ends = torch.where(shared_rows == history.shape[0] - 1, -1, ends)
 
     def every(x: torch.Tensor) -> torch.Tensor:
         """`x`'s rows, then each repeated for every shared text."""

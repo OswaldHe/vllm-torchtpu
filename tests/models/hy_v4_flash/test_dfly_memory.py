@@ -379,8 +379,10 @@ def test_slot_table_keeps_finished_requests_texts_longest():
 
 def _shared_history():
     """Row 0: a request whose own text never repeats its suffix [7, 8];
-    rows 1-3: finished requests' texts."""
+    rows 1-3: finished requests' texts; row 4, the scratch row, holds
+    padding's writes."""
     history = torch.full((5, WIDTH), -1, dtype=torch.int32)
+    history[4, :8] = torch.tensor([1, 2, 3, 4, 7, 8, 70, 71])  # match 6
     history[0, :6] = torch.tensor([1, 2, 3, 4, 7, 8])
     history[1, :6] = torch.tensor([9, 7, 8, 30, 31, 32])  # match 2
     history[2, :7] = torch.tensor([3, 4, 7, 8, 40, 41, 42])  # match 4
@@ -388,7 +390,7 @@ def _shared_history():
     return history
 
 
-@pytest.mark.parametrize("shared", [[1, 2, 3], [3, 1], []])
+@pytest.mark.parametrize("shared", [[1, 2, 3], [3, 1, 4, 4], []])
 def test_shared_lookup_continues_from_finished_requests_texts(shared):
     history = _shared_history()
     tokens, match, valid = dfly_memory.shared_lookup(

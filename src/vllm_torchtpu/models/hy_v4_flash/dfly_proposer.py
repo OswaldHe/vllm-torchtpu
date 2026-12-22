@@ -326,6 +326,13 @@ class DFlyProposer(DFlashProposer):
             metadata, active, input_ids, positions, hidden, words, bonus, route
         )
 
+    def _num_shared(self, rows: int) -> int:
+        """How many finished requests' texts a step of `rows` requests
+        searches (`dfly_memory.shared_lookup`)."""
+        if self._history is None or rows > dfly_memory.SHARED_MAX_ROWS:
+            return 0
+        return dfly_memory.SHARED_ROWS
+
     def _route_inputs(
         self,
         chunk: DraftChunkInputs,
@@ -347,11 +354,8 @@ class DFlyProposer(DFlashProposer):
         ]
         slots, new = self._slots.rows(self.runner.requests, cast(list[str], req_ids))
         device = self.runner.device
-        shared = 0
-        if self._history is not None and rows <= dfly_memory.SHARED_MAX_ROWS:
-            shared = dfly_memory.SHARED_ROWS
         padded = tuple(slots + [scratch] * (rows - len(slots)))
-        padded += tuple(self._slots.retired(shared))
+        padded += tuple(self._slots.retired(self._num_shared(rows)))
         if padded != self._row_slots[0]:
             # Uploaded only when the batch's requests change.
             self._row_slots = (
@@ -566,6 +570,9 @@ class DFlyProposer(DFlashProposer):
                 self._local,
                 self._route_state,
                 torch.full((rows,), scratch, dtype=torch.int32, device=device),
+                torch.full(
+                    (self._num_shared(rows),), scratch, dtype=torch.int32, device=device
+                ),
             )
         tokens = self._draft(
             metadata,

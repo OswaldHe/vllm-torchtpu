@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_torchtpu.models.hy_v4_flash import dfly_proposer
+from vllm_torchtpu.models.hy_v4_flash import dfly_memory, dfly_proposer
 from vllm_torchtpu.models.hy_v4_flash.dfly_config import DFlySettings
 from vllm_torchtpu.models.hy_v4_flash.dfly_proposer import (
     DFlyProposer,
@@ -208,3 +208,33 @@ def test_register_names_the_draft_and_builds_its_proposer(monkeypatch):
     assert list(proposers) == [arch]
     assert isinstance(proposers[arch]("runner", "config"), DFlyProposer)
     assert built == [("runner", "config")]
+
+
+@pytest.mark.parametrize("rows", [1, dfly_memory.SHARED_MAX_ROWS + 1])
+def test_warm_up_draft_takes_a_steps_route_inputs(monkeypatch, rows):
+    """The warm-up forward compiles the program a step runs: its route holds
+    the finished requests' rows a step of `rows` requests searches (none
+    above SHARED_MAX_ROWS), the scratch row standing in for them."""
+    slots, cpu = 3, torch.device("cpu")
+    proposer = DFlyProposer.__new__(DFlyProposer)
+    proposer.runner = SimpleNamespace(device=cpu)
+    monkeypatch.setattr(DFlyProposer, "block_size", BLOCK)
+    proposer.settings = SimpleNamespace(num_layers=1)
+    proposer.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(get_hidden_size=lambda: 8, dtype=torch.float32)
+    )
+    proposer._words = WORDS
+    proposer._skip_below = torch.tensor(0.0)
+    proposer._history = torch.full((slots + 1, 64), -1, dtype=torch.int32)
+    proposer._rates = proposer._calibration = proposer._local = None
+    proposer._route_state = torch.zeros(slots + 1, 4, dtype=torch.int32)
+    proposer._get_static_attn_tensors = lambda n: (None, None)
+    proposer._build_attn_metadata_for_draft = lambda **_: None
+    routes = []
+    proposer._draft = lambda *args: routes.append(args[-1])
+    monkeypatch.setattr(dfly_proposer, "synchronize_tensors", lambda *_, **__: None)
+    proposer._dummy_draft_forward(rows * BLOCK, use_max_model_len=True, sync=False)
+    *_, row_slots, shared = routes[0]
+    assert row_slots.tolist() == [slots] * rows
+    count = dfly_memory.SHARED_ROWS if rows <= dfly_memory.SHARED_MAX_ROWS else 0
+    assert shared.tolist() == [slots] * count
