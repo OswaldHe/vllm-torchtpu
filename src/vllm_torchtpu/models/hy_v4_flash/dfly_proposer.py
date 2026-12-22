@@ -335,8 +335,9 @@ class DFlyProposer(DFlashProposer):
     ) -> tuple[torch.Tensor, ...]:
         """The drafter program's inputs for routing and skipping: the skip
         threshold, the token memory's history (or None), the learned rates,
-        the per-slot route state and each row's slot, after this step's
-        memory writes and calibration."""
+        the per-slot route state, each row's slot and the rows of finished
+        requests' texts for the shared memory, after this step's memory
+        writes and calibration."""
         assert self._skip_below is not None and self._slots is not None
         block, padded_len = args[-2], args[-1]
         rows = padded_len // block
@@ -346,14 +347,19 @@ class DFlyProposer(DFlashProposer):
         ]
         slots, new = self._slots.rows(self.runner.requests, cast(list[str], req_ids))
         device = self.runner.device
+        shared = 0
+        if self._history is not None and rows <= dfly_memory.SHARED_MAX_ROWS:
+            shared = dfly_memory.SHARED_ROWS
         padded = tuple(slots + [scratch] * (rows - len(slots)))
+        padded += tuple(self._slots.retired(shared))
         if padded != self._row_slots[0]:
             # Uploaded only when the batch's requests change.
             self._row_slots = (
                 padded,
                 torch.tensor(padded, dtype=torch.int32).to(device),
             )
-        row_slots = self._row_slots[1]
+        row_slots = self._row_slots[1][:rows]
+        shared_rows = self._row_slots[1][rows:]
         if new and self._history is not None:
             assert self._local is not None
             cleared = torch.tensor(
@@ -395,6 +401,7 @@ class DFlyProposer(DFlashProposer):
             self._local,
             self._route_state,
             row_slots,
+            shared_rows,
         )
 
     def _draft(
@@ -454,23 +461,25 @@ class DFlyProposer(DFlashProposer):
         the token memory's and skipped (`dfly_memory.route`), and the new
         route state. The memory's search at the anchor runs first: on the
         SparseCores it overlaps the drafter's forward; its continuation of the
-        drafts (the splice) follows them."""
+        drafts (the splice) follows them. Both search each request's own text
+        and the texts of recently finished requests (the shared memory)."""
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
         if route is None:
             out = draft(input_ids, positions, hidden, words)
             return draft.draft_tokens(out, bonus)
         k = self.speculative_config.num_speculative_tokens
-        skip_below, history, rates, calibration, local, state, slots = route
+        skip_below, history, rates, calibration, local, state, slots, shared = route
         rows, block = bonus.shape[0], self.block_size
         anchor = positions[: rows * block].view(rows, block)[:, 0]
         if history is None:
             zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
             proposals = (zeros.new_zeros((rows, k)), zeros, zeros)
         else:
-            proposals = dfly_memory.lookup(
+            proposals = dfly_memory.shared_lookup(
                 history,
                 slots,
                 anchor,
+                shared,
                 min_n=MEMORY_MIN_N,
                 max_n=MEMORY_MAX_N,
                 length=k,
@@ -485,10 +494,11 @@ class DFlyProposer(DFlashProposer):
             # SparseCores where they are.
             n = len(points)
             used = torch.tensor(points, dtype=torch.int32, device=drafts.device)
-            found = dfly_memory.lookup(
+            found = dfly_memory.shared_lookup(
                 history,
                 slots.repeat(n),
                 anchor.repeat(n),
+                shared,
                 min_n=MEMORY_MIN_N,
                 max_n=MEMORY_MAX_N,
                 length=k - min(points),

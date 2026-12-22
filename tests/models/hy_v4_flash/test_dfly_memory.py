@@ -364,6 +364,115 @@ def test_slot_table_reuses_rows_of_finished_requests():
     assert table.rows({"b", "c"}, ["c", "b"]) == ([0, 1], [0])
 
 
+def test_slot_table_keeps_finished_requests_texts_longest():
+    table = dfly_memory.SlotTable(4)
+    assert table.rows({"a", "b"}, ["a", "b"]) == ([0, 1], [0, 1])
+    # a finished: its row is reused last, and listed as a finished text.
+    assert table.rows({"b", "c"}, ["b", "c"]) == ([1, 2], [2])
+    assert table.retired(3) == [0, 4, 4]
+    assert table.rows({"c"}, ["c"]) == ([2], [])
+    assert table.retired(3) == [1, 0, 4]
+    # New requests take the never-used row, then the oldest freed one.
+    assert table.rows({"c", "d", "e"}, ["d", "e", "c"]) == ([3, 0, 2], [3, 0])
+    assert table.retired(3) == [1, 4, 4]
+
+
+def _shared_history():
+    """Row 0: a request whose own text never repeats its suffix [7, 8];
+    rows 1-3: finished requests' texts."""
+    history = torch.full((5, WIDTH), -1, dtype=torch.int32)
+    history[0, :6] = torch.tensor([1, 2, 3, 4, 7, 8])
+    history[1, :6] = torch.tensor([9, 7, 8, 30, 31, 32])  # match 2
+    history[2, :7] = torch.tensor([3, 4, 7, 8, 40, 41, 42])  # match 4
+    history[3, :5] = torch.tensor([0, 7, 8, 50, 51])  # match 2
+    return history
+
+
+@pytest.mark.parametrize("shared", [[1, 2, 3], [3, 1], []])
+def test_shared_lookup_continues_from_finished_requests_texts(shared):
+    history = _shared_history()
+    tokens, match, valid = dfly_memory.shared_lookup(
+        history,
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([5], dtype=torch.int32),
+        torch.tensor(shared, dtype=torch.int32),
+        min_n=2,
+        max_n=6,
+        length=4,
+    )
+    if not shared:
+        assert int(match[0]) == 0
+    elif 2 in shared:
+        # The longest match, whatever the row's age.
+        assert int(match[0]) == 4 + dfly_memory.SHARED
+        assert (int(valid[0]), tokens[0, :3].tolist()) == (3, [40, 41, 42])
+    else:
+        # Equal matches: the newest text (first in the list).
+        assert int(match[0]) == 2 + dfly_memory.SHARED
+        assert (int(valid[0]), tokens[0, :2].tolist()) == (2, [50, 51])
+
+
+def test_shared_lookup_prefers_the_requests_own_text():
+    history = _shared_history()
+    history[0, :9] = torch.tensor([7, 8, 60, 1, 2, 3, 4, 7, 8])
+    tokens, match, _ = dfly_memory.shared_lookup(
+        history,
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([8], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        min_n=2,
+        max_n=6,
+        length=4,
+    )
+    assert int(match[0]) == 2
+    assert int(tokens[0, 0]) == 60
+
+
+def test_matches_in_other_texts_have_rates_of_their_own():
+    cpu = torch.device("cpu")
+    k = 4
+    rates = dfly_memory.initial_rates(cpu)
+    shared = dfly_memory.NUM_RATES + 4
+    # The own text's match 4 is reliable; other texts' are not.
+    rates[4] = torch.tensor([95.0, 100.0])
+    rates[shared] = torch.tensor([1.0, 100.0])
+    tokens = torch.tensor([[8, 9, 10, 11]], dtype=torch.int32)
+    outs = []
+    for match in (4, 4 + dfly_memory.SHARED):
+        out, _ = dfly_memory.route(
+            torch.tensor([[5, 6, 0, 0]], dtype=torch.int32),
+            torch.tensor([[0.3, 0.3]]),
+            tokens,
+            torch.tensor([match], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            rates,
+            dfly_memory.initial_calibration(k, cpu),
+            torch.tensor([True]),
+            skip_below=torch.tensor(0.05),
+            skipped_token=-7,
+        )
+        outs.append(out[0].tolist())
+    assert outs == [[8, 9, 10, 11], [5, 6, -7, -7]]
+    # Scoring a match in another text moves only that table's entry.
+    state = torch.tensor(
+        [_state(4 + dfly_memory.SHARED, 2, [8, 9, 0, 0], [5, 6, 0, 0], [4, 4, -1, -1])],
+        dtype=torch.int32,
+    )
+    new, _, local = dfly_memory.calibrate(
+        dfly_memory.initial_rates(cpu),
+        dfly_memory.initial_calibration(k, cpu),
+        state,
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([[8, 9, 3, -1]], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([True]),
+        dfly_memory.initial_local_rates(1, cpu),
+    )
+    changed = (new != dfly_memory.initial_rates(cpu)).any(dim=1).nonzero().flatten()
+    assert changed.tolist() == [shared]
+    assert local[0, shared].tolist() == [2.0, 2.0]
+
+
 @pytest.mark.parametrize("first", [8, 1])
 def test_route_weighs_each_route_by_where_the_other_differs(first):
     cpu = torch.device("cpu")
@@ -397,8 +506,9 @@ def test_route_weighs_each_route_by_where_the_other_differs(first):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("tails", [0, 7])
-def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
+def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails, shared):
     from torch_tpu._internal import compile as tpu_compile
 
     from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
@@ -424,11 +534,17 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
     length = 13 - tails
     sc_op = dfly_memory.sc_lookup_op(2, 8, length, tails)
 
+    # Rows 5-7 (and the scratch row) as finished requests' texts: the short
+    # rows find nothing in their own and fall back to them.
+    shared_rows = torch.tensor([7, 5, slots, 6] if shared else [], dtype=torch.int32)
+    shared_rows = shared_rows.to(device)
+
     def search(history, row_slots, anchor, op):
-        return dfly_memory.lookup(
+        return dfly_memory.shared_lookup(
             history,
             row_slots,
             anchor,
+            shared_rows,
             min_n=2,
             max_n=8,
             length=length,
@@ -447,6 +563,8 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
     inputs = (history.to(device), row_slots.to(device), anchor.to(device))
     got, want = compiled(*inputs), search(*inputs, op=None)
     match, valid = want[1].cpu(), want[2].cpu()
+    if shared:
+        assert (match >= dfly_memory.SHARED).any()
     assert got[1].cpu().tolist() == match.tolist()
     assert got[2].cpu().tolist() == valid.tolist()
     for r, count in enumerate(valid.tolist()):

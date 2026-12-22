@@ -51,6 +51,7 @@ The last row of `history` is a scratch row for padding rows and tokens.
 
 from __future__ import annotations
 
+import collections
 import functools
 from typing import Any
 
@@ -62,8 +63,16 @@ from torch.tpu import pallas
 from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
-# Match lengths the rates are kept for (index = n; 0 is unused).
+# Match lengths the rates are kept for (index = n; 0 is unused), in a table
+# for matches in the request's own text and one, after it, for matches in
+# other requests' (`SHARED`).
 NUM_RATES = 9
+# Added to the match length of a continuation found in another request's
+# text; the shared memory searches the texts of the SHARED_ROWS most
+# recently finished requests, in steps of up to SHARED_MAX_ROWS requests.
+SHARED = 16
+SHARED_ROWS = 32
+SHARED_MAX_ROWS = 8
 # Weight of the past in the rates' running sums, per step with outcomes.
 DECAY = 0.995
 # Prior per match length: (accepted, trials), a rate of 0.5 over 4 trials.
@@ -91,24 +100,37 @@ VERIFY_TOKEN_US = 50.0
 
 class SlotTable:
     """Host map of request ids to rows of `history`, reused as requests
-    finish."""
+    finish: the row freed longest ago first, so that finished requests'
+    texts stay for the shared memory (`retired`) as long as they can."""
 
     def __init__(self, num_slots: int) -> None:
         self.num_slots = num_slots
         self._slot: dict[str, int] = {}
-        self._free = list(range(num_slots - 1, -1, -1))
+        self._free = collections.deque(range(num_slots))
+        # Rows of finished requests still holding their text, oldest first.
+        self._retired: list[int] = []
+
+    def retired(self, count: int) -> list[int]:
+        """Up to `count` rows of finished requests' texts, the newest first,
+        padded with the scratch row (`num_slots`)."""
+        rows = self._retired[::-1][:count]
+        return rows + [self.num_slots] * (count - len(rows))
 
     def rows(self, live: object, req_ids: list[str]) -> tuple[list[int], list[int]]:
         """Each of `req_ids`' rows, and the rows newly given out. Rows of
         requests not in `live` (a container of request ids) are freed
         first."""
         for req_id in [r for r in self._slot if r not in live]:  # type: ignore[operator]
-            self._free.append(self._slot.pop(req_id))
+            slot = self._slot.pop(req_id)
+            self._free.append(slot)
+            self._retired.append(slot)
         out, new = [], []
         for req_id in req_ids:
             slot = self._slot.get(req_id)
             if slot is None:
-                slot = self._free.pop()
+                slot = self._free.popleft()
+                if slot in self._retired:
+                    self._retired.remove(slot)
                 self._slot[req_id] = slot
                 new.append(slot)
             out.append(slot)
@@ -128,15 +150,17 @@ def splice_points(drafts: int, window: int, max_n: int) -> tuple[int, ...]:
 
 
 def initial_rates(device: torch.device) -> torch.Tensor:
-    """`[NUM_RATES, 2]` f32 (accepted, trials) running sums at the prior."""
+    """`[2 * NUM_RATES, 2]` f32 (accepted, trials) running sums at the
+    prior: for matches in the request's own text, then in others'."""
     rates = torch.tensor(PRIOR, dtype=torch.float32, device=device)
-    return rates.expand(NUM_RATES, 2).clone()
+    return rates.expand(2 * NUM_RATES, 2).clone()
 
 
 def initial_local_rates(slots: int, device: torch.device) -> torch.Tensor:
-    """`[slots, NUM_RATES, 2]` f32 (accepted, trials) sums of each request's
-    own memory outcomes, none yet (`clear_rows` resets a slot's)."""
-    return torch.zeros(slots, NUM_RATES, 2, dtype=torch.float32, device=device)
+    """`[slots, 2 * NUM_RATES, 2]` f32 (accepted, trials) sums of each
+    request's own memory outcomes, as `initial_rates` lays them out, none
+    yet (`clear_rows` resets a slot's)."""
+    return torch.zeros(slots, 2 * NUM_RATES, 2, dtype=torch.float32, device=device)
 
 
 def initial_calibration(drafts: int, device: torch.device) -> torch.Tensor:
@@ -241,6 +265,8 @@ def lookup(
     sc_op: Any = None,
     tail: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
+    sources: torch.Tensor | None = None,
+    source_ends: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`(tokens [rows, length], match [rows], valid [rows])`: the
     continuation of the most recent earlier occurrence of the longest suffix
@@ -248,23 +274,31 @@ def lookup(
     none) and how many of its tokens are committed ones. With `tail`
     (`[rows, T]`, T < `max_n`), the suffix is that of the anchor's text
     continued by the first `tail_len` (`[rows]`, default T) tokens of the
-    tail. With `sc_op` (`sc_lookup_op(min_n, max_n, length, T)`, made outside
-    the traced code), searched on the SparseCores
+    tail. With `sources` and `source_ends` (`[rows]`), each row searches row
+    `sources[i]` of `history` (another request's text) up to its last
+    position `source_ends[i]` instead of its own text before its anchor.
+    With `sc_op` (`sc_lookup_op(min_n, max_n, length, T)`, made outside the
+    traced code), searched on the SparseCores
     (`kernels/hy_v4_flash/token_memory_sc.py`)."""
     num_tail = 0 if tail is None else tail.shape[1]
     if tail is not None and tail_len is None:
         tail_len = torch.full_like(row_slots, num_tail)
+    if sources is None or source_ends is None:
+        sources, source_ends = row_slots, anchor
     if sc_op is not None:
         args = [history, row_slots.to(torch.int32), anchor.to(torch.int32)]
+        args += [sources.to(torch.int32), source_ends.to(torch.int32)]
         if tail is not None and tail_len is not None:
             args += [tail.to(torch.int32), tail_len.to(torch.int32)]
         out = sc_op(*args)
         return out[:, :length], out[:, length], out[:, length + 1]
     h = history[row_slots]  # [rows, L]
+    hs = history[sources]  # the text searched
     rows, width = h.shape
     a = torch.clamp(anchor.to(torch.int64), 0, width - 1).reshape(rows, 1)
+    s_end = torch.clamp(source_ends.to(torch.int64), 0, width - 1).reshape(rows, 1)
     e = torch.arange(width, device=h.device).unsqueeze(0)  # candidate ends
-    run = (e < a) & (h >= 0)
+    run = (e < s_end) & (hs >= 0)
     score = torch.zeros((rows, width), dtype=torch.int32, device=h.device)
     used = torch.zeros_like(a)
     if tail is not None and tail_len is not None:
@@ -277,7 +311,7 @@ def lookup(
             drafted = tail.gather(1, torch.clamp(used - 1 - k, 0, num_tail - 1))
             want = torch.where(k < used, drafted.to(h.dtype), want)
             known = known | (k < used)
-        shifted = torch.nn.functional.pad(h, (k, 0), value=-1)[:, :width]
+        shifted = torch.nn.functional.pad(hs, (k, 0), value=-1)[:, :width]
         run = run & (shifted == want) & known
         score = score + run.to(torch.int32)
     key = torch.where(score >= min_n, score.to(torch.int64) * width + e, -1)
@@ -285,21 +319,82 @@ def lookup(
     match = torch.where(best >= 0, best // width, 0).to(torch.int32)
     end = torch.where(best >= 0, best % width, 0).unsqueeze(1)
     j = torch.arange(1, length + 1, device=h.device).unsqueeze(0)
-    tokens = h.gather(1, torch.clamp(end + j, max=width - 1))
-    valid = torch.where(match > 0, torch.clamp(a - end, 0, length)[:, 0], 0)
+    tokens = hs.gather(1, torch.clamp(end + j, max=width - 1))
+    valid = torch.where(match > 0, torch.clamp(s_end - end, 0, length)[:, 0], 0)
     return tokens, match, valid.to(torch.int32)
+
+
+def shared_lookup(
+    history: torch.Tensor,
+    row_slots: torch.Tensor,
+    anchor: torch.Tensor,
+    shared_rows: torch.Tensor,
+    *,
+    min_n: int,
+    max_n: int,
+    length: int,
+    sc_op: Any = None,
+    tail: torch.Tensor | None = None,
+    tail_len: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`lookup` in each row's own text and, where that finds nothing, in the
+    texts of `shared_rows` (`[R]` rows of finished requests, the newest
+    first): their longest match, the newest row's on a tie, its match length
+    plus `SHARED`. All in one search, one query per row and text."""
+    rows, r = row_slots.shape[0], shared_rows.shape[0]
+    kw = dict(min_n=min_n, max_n=max_n, length=length, sc_op=sc_op)
+    if r == 0:
+        return lookup(history, row_slots, anchor, tail=tail, tail_len=tail_len, **kw)
+    width = history.shape[1]
+    positions = torch.arange(width, device=history.device)
+    ends = torch.where(history[shared_rows] >= 0, positions, -1).max(dim=1).values
+
+    def every(x: torch.Tensor) -> torch.Tensor:
+        """`x`'s rows, then each repeated for every shared text."""
+        return torch.cat([x, x.repeat_interleave(r, dim=0)])
+
+    tokens, match, valid = lookup(
+        history,
+        every(row_slots),
+        every(anchor),
+        tail=None if tail is None else every(tail),
+        tail_len=None if tail_len is None else every(tail_len),
+        sources=torch.cat([row_slots, shared_rows.repeat(rows)]),
+        source_ends=torch.cat([anchor.to(ends.dtype), ends.repeat(rows)]),
+        **kw,
+    )
+    found = match[rows:].view(rows, r).to(torch.int64)
+    newest = torch.arange(r - 1, -1, -1, device=found.device)
+    best = (found * r + newest).argmax(dim=1, keepdim=True)
+    s_match = found.gather(1, best)[:, 0]
+    s_valid = valid[rows:].view(rows, r).gather(1, best)[:, 0]
+    s_tokens = tokens[rows:].view(rows, r, -1)
+    s_tokens = s_tokens.gather(1, best.unsqueeze(2).expand(-1, 1, s_tokens.shape[2]))
+    shared = (match[:rows] == 0) & (s_match > 0)
+    match = torch.where(shared, s_match + SHARED, match[:rows].to(torch.int64))
+    valid = torch.where(shared, s_valid, valid[:rows])
+    tokens = torch.where(shared.unsqueeze(1), s_tokens[:, 0], tokens[:rows])
+    return tokens, match.to(torch.int32), valid
+
+
+def _rate_index(match: torch.Tensor) -> torch.Tensor:
+    """Each match's row of the rates: its length's, in the own-text table or
+    (`SHARED` added) the other texts' one."""
+    m = match.to(torch.int64)
+    shared = m >= SHARED
+    return torch.clamp(m - SHARED * shared, max=NUM_RATES - 1) + NUM_RATES * shared
 
 
 @functools.cache
 def sc_lookup_op(min_n: int, max_n: int, length: int, tail: int = 0):
     """`lookup` on the SparseCores as one op: `[rows, length + 2]` int32,
-    the tokens, then the match and the valid count; with `tail`, the op
-    takes the `[rows, tail]` tail after the anchors and each row's `[rows]`
-    tail length."""
+    the tokens, then the match and the valid count. The op takes the history,
+    each row's slot, anchor, searched row and its end; with `tail`, then the
+    `[rows, tail]` tail after the anchors and each row's tail length."""
     info = get_sparse_core_info()
     assert info is not None, "no SparseCore on this chip"
 
-    def search(history, slots, anchor, tail_tokens, tail_len=None):
+    def search(history, slots, anchor, sources, ends, tail_tokens, tail_len=None):
         tokens, match, valid = token_memory_sc.token_memory_lookup(
             history,
             slots,
@@ -310,20 +405,30 @@ def sc_lookup_op(min_n: int, max_n: int, length: int, tail: int = 0):
             sc_info=info,
             tail=tail_tokens,
             tail_len=tail_len,
+            sources=sources,
+            source_ends=ends,
         )
         return jnp.concatenate([tokens, match[:, None], valid[:, None]], axis=1)
 
-    def run(history: jax.Array, slots: jax.Array, anchor: jax.Array) -> jax.Array:
-        return search(history, slots, anchor, None)
+    def run(
+        history: jax.Array,
+        slots: jax.Array,
+        anchor: jax.Array,
+        sources: jax.Array,
+        ends: jax.Array,
+    ) -> jax.Array:
+        return search(history, slots, anchor, sources, ends, None)
 
     def run_tail(
         history: jax.Array,
         slots: jax.Array,
         anchor: jax.Array,
+        sources: jax.Array,
+        ends: jax.Array,
         tail: jax.Array,
         tail_len: jax.Array,
     ) -> jax.Array:
-        return search(history, slots, anchor, tail, tail_len)
+        return search(history, slots, anchor, sources, ends, tail, tail_len)
 
     def fake(history: torch.Tensor, slots: torch.Tensor, *_: torch.Tensor):
         return history.new_empty((slots.shape[0], length + 2), dtype=torch.int32)
@@ -377,11 +482,11 @@ def calibrate(
     trials_s = ms + (ms < limit_s).to(ms.dtype)
     use_s = (verified & (smatch > 0) & (md[:, 0] >= d[:, 0])).to(torch.float32)
     sums = torch.cat([sums, torch.stack([ms * use_s, trials_s * use_s], dim=1)])
-    index = torch.clamp(torch.cat([match, smatch]), max=NUM_RATES - 1)
+    index = _rate_index(torch.cat([match, smatch]))
     prior = torch.tensor(PRIOR, dtype=rates.dtype, device=rates.device)
     rates = _accumulate(rates, index, sums, prior)
     if local is not None:
-        at = row_slots.to(torch.int64).repeat(2) * NUM_RATES + index
+        at = row_slots.to(torch.int64).repeat(2) * local.shape[1] + index
         local = local.view(-1, 2).index_add(0, at, sums).view(local.shape)
     seen = verified.unsqueeze(1) & proposed & reach & (j <= md)
     ok = seen & (j < md)
@@ -425,7 +530,7 @@ def route(
 
     `drafts` `[rows, K]` holds the drafter's first `D = probs.shape[1]`
     drafts, `probs` `[rows, D]` their probabilities; `tokens`, `match` and
-    `valid` are `lookup`'s; `local` `[rows, NUM_RATES, 2]` holds each row's
+    `valid` are `lookup`'s; `local` `[rows, 2 * NUM_RATES, 2]` holds each row's
     request's own memory outcomes; `splice` holds `lookup`'s `(tokens [rows,
     S, >= K - min(splice_points)], match [rows, S], valid [rows, S])` for the
     anchor's text continued by the first `splice_points[i]` drafts. The
@@ -524,7 +629,7 @@ def _memory_rate(
 ) -> torch.Tensor:
     """`[rows]` acceptance rate of memory proposals of match length `match`:
     the shared rate, with each request's own outcomes when `local`."""
-    index = torch.clamp(match.to(torch.int64), max=NUM_RATES - 1)
+    index = _rate_index(match)
     q = (rates[:, 0] / rates[:, 1])[index]
     if local is None:
         return q
