@@ -63,6 +63,8 @@ TAIL_ROWS = 8  # f32 (8, 128) ring per page: row x % 8 holds position x
 # reads back at most 3 positions before its start, and its start is at most
 # 5 positions before this step's end, so the 8-row ring still holds them.
 MAX_SHORTENED_STEP = 6
+# With a 16-row ring: a start at most 13 positions before the end.
+MAX_SHORTENED_STEP_16 = 14
 DECODE_ROWS = 8
 _PAD = TILE_TOKENS
 _INT_MIN = np.int32(-(2**31))
@@ -74,6 +76,26 @@ _HIGHEST = lax.Precision.HIGHEST
 _Q_START, _P0, _KV, _TAIL_OLD, _TAIL_NEW, _TAIL_LOW = range(6)
 # Per-tile metadata rows (SMEM).
 _T_REQ, _T_GROUP, _T_PAGE, _T_ROW, _T_FULL = range(5)
+
+
+def ring_rows(verify_q_len: int | None) -> int:
+    """Rows of each page's ring of f32 keys for verify windows of
+    `verify_q_len` tokens (None: no speculative decoding): `TAIL_ROWS`, or
+    16 for windows past `MAX_SHORTENED_STEP` tokens."""
+    if verify_q_len is None or verify_q_len <= MAX_SHORTENED_STEP:
+        return TAIL_ROWS
+    if verify_q_len > MAX_SHORTENED_STEP_16:
+        raise ValueError(
+            f"IndexPool keeps keys for verify windows of up to "
+            f"{MAX_SHORTENED_STEP_16} tokens, not {verify_q_len}"
+        )
+    return 2 * TAIL_ROWS
+
+
+def window_rows(verify_q_len: int) -> int:
+    """Rows a verify window of `verify_q_len` tokens takes in a selection
+    block: 8, or 16 past 8 tokens."""
+    return -(-verify_q_len // DECODE_ROWS) * DECODE_ROWS
 
 
 def mask_words(num_groups: int) -> int:
@@ -175,6 +197,7 @@ def _pool_kernel(
     eps: float,
 ):
     del tail_in, pool_in
+    ring = tail_hbm.shape[1]
     num_slots = seq_lens_ref.shape[0]
     pages_per_seq = tables_ref.shape[0] // num_slots
     groups_per_page = pool_hbm.shape[1]
@@ -195,11 +218,11 @@ def _pool_kernel(
         req_meta[_Q_START, r] = q_start
         req_meta[_P0, r] = p0
         req_meta[_KV, r] = jnp.where(q_len > 0, kv, p0)
-        # The ring of p0's page, and the pages of the step's last 8
+        # The ring of p0's page, and the pages of the step's last `ring`
         # positions (`kv - 1` and the first of them in the step).
         req_meta[_TAIL_OLD, r] = page_of(r, p0)
         req_meta[_TAIL_NEW, r] = page_of(r, kv - 1)
-        req_meta[_TAIL_LOW, r] = page_of(r, jnp.maximum(p0, kv - TAIL_ROWS))
+        req_meta[_TAIL_LOW, r] = page_of(r, jnp.maximum(p0, kv - ring))
         g_lo = div(p0, GROUP)
         g_hi = jnp.where(q_len > 0, div(kv, GROUP), g_lo)
 
@@ -232,7 +255,8 @@ def _pool_kernel(
         return req_meta[_KV, r] > req_meta[_P0, r]
 
     def has_low_tail(r):
-        """Its last 8 positions span two pages: both take the new ring."""
+        """Its last `ring` positions span two pages: both take the new
+        ring."""
         return has_tail(r) & (req_meta[_TAIL_LOW, r] != req_meta[_TAIL_NEW, r])
 
     def old_tail_copy(r):
@@ -298,13 +322,16 @@ def _pool_kernel(
 
     def tail_rows(r, n):
         """`[n, 128]` rows, row `i` holding member `i % 4` of p0's group
-        (ring rows 0..3 or 4..7 by the group's parity)."""
+        (ring rows `4s .. 4s + 3` for the group's slot `s` of the ring)."""
         old = old_tails[r]
-        odd = mod(div(req_meta[_P0, r], GROUP), 2) == 1
+        slot = mod(div(req_meta[_P0, r], GROUP), ring // GROUP)
         row = mod(lax.broadcasted_iota(jnp.int32, (n, DIM), 0), GROUP)
         out = jnp.zeros((n, DIM), jnp.float32)
         for m in range(GROUP):
-            member = jnp.where(odd, old[GROUP + m : GROUP + m + 1], old[m : m + 1])
+            member = old[m : m + 1]
+            for g in range(1, ring // GROUP):
+                at = GROUP * g + m
+                member = jnp.where(slot == g, old[at : at + 1], member)
             out = jnp.where(row == m, member, out)
         return out
 
@@ -351,25 +378,25 @@ def _pool_kernel(
 
     each(num_tiles, build_tile)
 
-    # 4. Each request's new ring: row `x % 8` holds position `x` of
-    # `[kv - 8, kv)`, from this step's keys or, before p0, the old ring. The
-    # same rows go to both pages those positions span: in each page, the rows
-    # of positions in the other page are never read back.
-    tail_row = lax.broadcasted_iota(jnp.int32, (TAIL_ROWS, DIM), 0)
+    # 4. Each request's new ring: row `x % ring` holds position `x` of
+    # `[kv - ring, kv)`, from this step's keys or, before p0, the old ring.
+    # The same rows go to both pages those positions span: in each page, the
+    # rows of positions in the other page are never read back.
+    tail_row = lax.broadcasted_iota(jnp.int32, (ring, DIM), 0)
 
     def build_tail(r):
         @pl.when(has_tail(r))
         def _():
             q_start, p0, kv = req_meta[_Q_START, r], req_meta[_P0, r], req_meta[_KV, r]
-            last = div(kv - 1, TAIL_ROWS) * TAIL_ROWS
+            last = div(kv - 1, ring) * ring
             base = _PAD + q_start - p0 + last
             newer = last + tail_row < kv
             window = jnp.where(
                 newer,
-                stage[pl.ds(base, TAIL_ROWS), :],
-                stage[pl.ds(base - TAIL_ROWS, TAIL_ROWS), :],
+                stage[pl.ds(base, ring), :],
+                stage[pl.ds(base - ring, ring), :],
             )
-            position = jnp.where(newer, last, last - TAIL_ROWS) + tail_row
+            position = jnp.where(newer, last, last - ring) + tail_row
             new_tails[r] = jnp.where(position < p0, old_tails[r], window)
 
     each(num_seqs, build_tail)
@@ -420,9 +447,9 @@ def update_pool(
     """Pool the groups this step completes; returns (tail, pool) caches.
 
     Args:
-        tail_cache: `[pages, 8, 128]` f32 rings: row `x % 8` of a page
-            holds the key of position `x` among the last 8 positions that a
-            step wrote in that page.
+        tail_cache: `[pages, ring, 128]` f32 rings (`ring_rows`): row `x %
+            ring` of a page holds the key of position `x` among the last
+            `ring` positions that a step wrote in that page.
         pool_cache: `[pages, page_size // 4, 128]` bf16 pooled keys
             (dequantized FP8).
         token_keys: `[T, 128]` bf16 normalized token keys.
@@ -479,7 +506,7 @@ def update_pool(
         + sum(entries)
         + row_block_bytes(key_norm.astype(jnp.float32))
         + 2 * tiles * TILE_GROUPS * DIM * pool_cache.dtype.itemsize
-        + 2 * requests * TAIL_ROWS * DIM * tail_cache.dtype.itemsize,
+        + 2 * requests * tail_cache.shape[1] * DIM * tail_cache.dtype.itemsize,
     )
     return pl.pallas_call(
         functools.partial(_pool_kernel, eps=eps),
@@ -500,8 +527,8 @@ def update_pool(
             out_specs=[hbm, hbm],
             scratch_shapes=[
                 pltpu.VMEM((tokens + 2 * _PAD, DIM), jnp.float32),
-                pltpu.VMEM((num_slots, TAIL_ROWS, DIM), jnp.float32),
-                pltpu.VMEM((num_slots, TAIL_ROWS, DIM), jnp.float32),
+                pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), jnp.float32),
+                pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), jnp.float32),
                 pltpu.VMEM((max_tiles, TILE_GROUPS, DIM), jnp.bfloat16),
                 pltpu.VMEM((TILE_TOKENS, DIM), jnp.float32),
                 pltpu.VMEM((TILE_TOKENS, DIM), jnp.float32),
@@ -700,9 +727,10 @@ def _select_kernel(
 
     Decode (`mode="decode"`, one grid step): every decode request's token,
     one score row each; it makes the `[T, 1, W]` words, writing only those
-    rows. Verify (`"verify"`, one grid step per `rows // 8` requests): each
-    request's window of `verify_q` tokens in its own 8 rows of a shared
-    block, so one selection serves several requests. Prefill (one grid step
+    rows. Verify (`"verify"`, one grid step per `rows // win` requests):
+    each request's window of `verify_q` tokens in its own `win` rows (8, or
+    16 past 8 tokens) of a shared block, so one selection serves several
+    requests. Prefill (one grid step
     per request): the request's tokens in blocks of `rows`, sharing the
     request's keys. With `aliased`, the call writes into the previous call's
     output (taken as the first of `refs`).
@@ -923,7 +951,9 @@ def _select_kernel(
             finish(t0, n, upper, upper_max)
 
     elif mode == "verify":
-        per_block = rows // DECODE_ROWS
+        win = window_rows(verify_q)
+        parts = win // DECODE_ROWS  # 8-row parts of a window
+        per_block = rows // win
         r0 = first_req + pl.program_id(0) * per_block
         n_req = jnp.minimum(per_block, end_req - r0)
         if part == "all":
@@ -947,7 +977,7 @@ def _select_kernel(
 
             def own_rows(i):
                 """Request `i`'s window rows of the block."""
-                return pl.ds(pl.multiple_of(i * DECODE_ROWS, DECODE_ROWS), verify_q)
+                return pl.ds(pl.multiple_of(i * win, DECODE_ROWS), verify_q)
 
             def q_copy(i):
                 return pltpu.make_async_copy(
@@ -980,7 +1010,7 @@ def _select_kernel(
                     return count + 1
 
                 count = lax.fori_loop(0, num_pages, add, count)
-                j = out_row - i * DECODE_ROWS
+                j = out_row - i * win
                 live = (j >= 0) & (j < verify_q)
                 upper = jnp.where(live, div(first_pos(i) + j, GROUP), upper)
                 return count, upper, jnp.maximum(upper_max, last)
@@ -991,38 +1021,42 @@ def _select_kernel(
                 enumerate_pages,
                 (jnp.int32(0), jnp.zeros((rows, 1), jnp.int32), jnp.int32(0)),
             )
-            sub = DECODE_ROWS * heads
+            win_sub = win * heads
 
             def score(k, slot):
                 i = items[0, k]
-                at = pl.multiple_of(i * sub, sub)
+                at = pl.multiple_of(i * win_sub, win_sub)
                 s = lax.dot_general(
-                    q8_buf[pl.ds(at, sub), :],
+                    q8_buf[pl.ds(at, win_sub), :],
                     keys_t(slot),
                     (((1,), (1,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-                s = jnp.maximum(s, 0.0) * w_buf[pl.ds(at, sub), :]
-                s = jnp.sum(s.reshape(DECODE_ROWS, heads, groups_per_page), axis=1)
+                s = jnp.maximum(s, 0.0) * w_buf[pl.ds(at, win_sub), :]
+                s = jnp.sum(s.reshape(win, heads, groups_per_page), axis=1)
                 col = pl.multiple_of(items[1, k] * groups_per_page, groups_per_page)
-                row = pl.multiple_of(i * DECODE_ROWS, DECODE_ROWS)
-                scores[pl.ds(row, DECODE_ROWS), pl.ds(col, groups_per_page)] = s
+                row = pl.multiple_of(i * win, DECODE_ROWS)
+                scores[pl.ds(row, win), pl.ds(col, groups_per_page)] = s
 
             # Within the budget every visible group is kept: no scores.
             @pl.when(upper_max > budget)
             def _():
+                # Part `b`: rows `8 (b % parts)..` of request `b // parts`.
                 prep(
                     None,
                     None,
-                    lambda b: first_pos(b) + token_row,
-                    num_parts=n_req,
-                    part_token=first_token,
+                    lambda b: first_pos(div(b, parts))
+                    + mod(b, parts) * DECODE_ROWS
+                    + token_row,
+                    num_parts=n_req * parts,
+                    part_token=lambda b: first_token(div(b, parts))
+                    + mod(b, parts) * DECODE_ROWS,
                     load=load,
                 )
                 stream(lambda k: r0 + items[0, k], count, score)
 
             if part == "sc_keys":
-                # Their keys, for the SparseCores' selection: 8 rows a
+                # Their keys, for the SparseCores' selection: `win` rows a
                 # request, as VMEM rows go in 8s, one request after the
                 # other, so that the rows past a window are rewritten by the
                 # next request's.
@@ -1032,9 +1066,9 @@ def _select_kernel(
 
                     def key_copy(i, carry):
                         cp = pltpu.make_async_copy(
-                            scores.at[pl.ds(pl.multiple_of(i * DECODE_ROWS, 8), 8)],
+                            scores.at[pl.ds(pl.multiple_of(i * win, 8), win)],
                             words_hbm.at[
-                                pl.ds(first_token(i), DECODE_ROWS),
+                                pl.ds(first_token(i), win),
                                 0,
                                 pl.ds(0, scores.shape[1]),
                             ],
@@ -1150,10 +1184,11 @@ def _sparse_core_rows(
     verify_rows: int | None,
     budget: int,
     share: int,
+    window_rows: int = DECODE_ROWS,
 ) -> jax.Array:
     """The SparseCores' rows (`indexpool_sc.select_words` meta): the tokens of
-    the first `share / 16` of the verify blocks (`verify_rows // 8` requests
-    each, with `verify_rows`), and of the prefill blocks (one request's
+    the first `share / 16` of the verify blocks (`verify_rows // window_rows`
+    requests each, with `verify_rows`), and of the prefill blocks (one request's
     `prefill_rows` tokens) that select and start in the first `share / 16`
     of the prefill tokens."""
     num_slots = seq_lens.shape[0]
@@ -1167,7 +1202,7 @@ def _sparse_core_rows(
     first_prefill = distribution[0] if verify_rows is None else distribution[1]
     sc = (slot >= first_prefill) & (slot < distribution[2])
     if verify_rows is not None:
-        per_block = verify_rows // DECODE_ROWS
+        per_block = verify_rows // window_rows
         num_blocks = (distribution[1] - distribution[0] + per_block - 1) // per_block
         block = (slot - distribution[0]) // per_block
         sc_verify = (slot >= distribution[0]) & (slot < distribution[1])
@@ -1237,12 +1272,14 @@ def select_groups(
         prefill_rows: Tokens per prefill block, a multiple of 8. By default
             128, or 64 for very long contexts.
         verify_q_len: With speculative decoding, the tokens of a full verify
-            window: the requests from `distribution[0]` to `distribution[1]`
-            are such windows, and `verify_rows // 8` of them share a block
-            (8 rows each) instead of taking one each. Without it they go
-            with the prefills.
-        verify_rows: Rows of a verify block, a multiple of 8. By default 8
-            for each window the step's tokens can hold, at most 64: a block's
+            window, at most 16: the requests from `distribution[0]` to
+            `distribution[1]` are such windows, and `verify_rows // win` of
+            them share a block (`win = window_rows(verify_q_len)` rows each)
+            instead of taking one each. Without it they go with the
+            prefills.
+        verify_rows: Rows of a verify block, a multiple of `win`. By default
+            `win` for each window the step's tokens can hold, at most 64: a
+            block's
             selection costs nearly as much for its idle rows as for its
             windows' (one window at 32k context on a v6e: 64 rows 41 us,
             16 rows 33 us).
@@ -1284,12 +1321,15 @@ def select_groups(
     windows = num_slots
     if verify_q_len is not None:
         windows = min(num_slots, max(1, tokens // verify_q_len))
+    if verify_q_len is not None and not 1 <= verify_q_len <= 2 * DECODE_ROWS:
+        raise ValueError(f"verify windows of {verify_q_len} tokens exceed 16 rows")
+    win = window_rows(verify_q_len or 1)
     if verify_rows is None:
-        verify_rows = DECODE_ROWS * min(8, windows)
-    if prefill_rows % DECODE_ROWS or verify_rows % DECODE_ROWS:
-        raise ValueError(f"block rows must be multiples of {DECODE_ROWS}")
-    if verify_q_len is not None and not 1 <= verify_q_len <= DECODE_ROWS:
-        raise ValueError(f"verify windows of {verify_q_len} tokens exceed 8 rows")
+        verify_rows = win * min(64 // win, windows)
+    if prefill_rows % DECODE_ROWS or verify_rows % win:
+        raise ValueError(
+            f"block rows must be multiples of {DECODE_ROWS} (verify: {win})"
+        )
     pad = max(prefill_rows, decode_rows)
     # The decode call makes the words in HBM, where the MLA kernel reads them.
     words = None
@@ -1328,7 +1368,7 @@ def select_groups(
     sc_table = None
     verify_segment = jnp.stack([decode_end, distribution[1]])
     prefill_segment = jnp.stack([prefill_start, distribution[2]])
-    per_block = verify_rows // DECODE_ROWS
+    per_block = verify_rows // win
     verify = ("verify", verify_rows, pl.cdiv(windows, per_block), per_block)
     prefill = ("prefill", prefill_rows, min(num_slots, tokens), 1)
     # (mode, rows, grid, requests per block, segment, part)
@@ -1341,6 +1381,7 @@ def select_groups(
             tokens=tokens,
             prefill_rows=prefill_rows,
             verify_rows=None if verify_q_len is None else verify_rows,
+            window_rows=win,
             budget=budget,
             share=sparse_core_share,
         )

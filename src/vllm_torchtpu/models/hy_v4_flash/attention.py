@@ -574,8 +574,9 @@ class HyFlashIndexer(nn.Module):
             raise ValueError(
                 f"The KV block size must be a multiple of {indexpool.TILE_TOKENS}"
             )
+        ring = indexpool.ring_rows(static_verify_q_len(get_current_vllm_config()))
         self.tail_cache = torch.zeros(
-            (num_blocks, indexpool.TAIL_ROWS, indexpool.DIM),
+            (num_blocks, ring, indexpool.DIM),
             dtype=torch.float32,
             device=device,
         )

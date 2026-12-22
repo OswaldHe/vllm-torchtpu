@@ -41,13 +41,17 @@ from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks, Verif
 logger = init_logger(__name__)
 
 
-def indexpool_bytes_per_block(block_size: int, ratio: int) -> int:
+def indexpool_bytes_per_block(block_size: int, ratio: int, vllm_config: Any) -> int:
     """HBM bytes the IndexPool caches of one DSA layer take per KV block:
-    one bf16 pooled key per group plus the f32 tail tile."""
+    one bf16 pooled key per group plus the f32 ring of keys."""
     from vllm_torchtpu.kernels.hy_v4_flash import indexpool
+    from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (  # noqa: E501
+        static_verify_q_len,
+    )
 
     pool = block_size // ratio * indexpool.DIM * 2
-    return pool + indexpool.TAIL_ROWS * indexpool.DIM * 4
+    ring = indexpool.ring_rows(static_verify_q_len(vllm_config))
+    return pool + ring * indexpool.DIM * 4
 
 
 def register_cache_key() -> None:
@@ -118,7 +122,9 @@ class HYV4FlashHooks(ModelHooks):
         for indexer in indexers:
             indexer.allocate_caches(num_blocks, block_size, runner.device)
         if indexers:
-            per_layer = indexpool_bytes_per_block(block_size, indexers[0].ratio)
+            per_layer = indexpool_bytes_per_block(
+                block_size, indexers[0].ratio, runner.vllm_config
+            )
             per_layer *= num_blocks
             logger.info(
                 "Hy4-Flash IndexPool caches: %d layers x %.1f MiB (%d blocks of %d)",
@@ -145,7 +151,7 @@ class HYV4FlashHooks(ModelHooks):
             runner.cache_config.cache_dtype,
         ) * len(backbone.layers)
         index_block = len(indexers) * indexpool_bytes_per_block(
-            block_size, indexers[0].ratio
+            block_size, indexers[0].ratio, runner.vllm_config
         )
         budget = available - index_block
         budget = budget * mla_block // (mla_block + index_block)

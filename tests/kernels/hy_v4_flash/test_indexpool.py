@@ -63,6 +63,15 @@ SPEC_PLANS = [
     [(0, 3, 3), (3, 4, 4), (4, 10, 5), (5, 11, 11), (11, 12, 12)],
 ]
 
+# Windows of up to 14 tokens (13 drafts) that restart up to 13 positions
+# back, past the 8-row ring: they keep a 16-row one.
+LONG_SPEC_PLANS = [
+    [(0, 37, 37), (37, 51, 38), (38, 52, 52), (52, 66, 53), (53, 67, 60)],
+    [(0, 505, 505), (505, 519, 506), (506, 520, 511), (511, 525, 512), (512, 526, 526)],
+    [(0, 14, 14), (14, 28, 15), (15, 29, 16), (16, 30, 29), (29, 43, 30)],
+    [(0, 3, 3), (3, 4, 4), (4, 18, 5), (5, 19, 19), (19, 20, 20)],
+]
+
 
 def _bf16(x):
     return np.asarray(x, np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
@@ -150,6 +159,25 @@ def test_indexpool_restarts_inside_shortened_windows(group_topk):
     shortened = [b - a for plan in SPEC_PLANS for a, b, end in plan if end < b]
     assert max(shortened) <= indexpool.MAX_SHORTENED_STEP
     _check_steps(SPEC_PLANS, group_topk)
+
+
+@pytest.mark.parametrize("verify_q_len", [None, 14])
+def test_indexpool_restarts_far_inside_long_windows(verify_q_len):
+    shortened = [b - a for plan in LONG_SPEC_PLANS for a, b, end in plan if end < b]
+    assert max(shortened) == indexpool.MAX_SHORTENED_STEP_16
+    _check_steps(LONG_SPEC_PLANS, 6, verify_q_len=verify_q_len, verify_rows=None)
+
+
+@pytest.mark.parametrize("verify_rows", [16, 32])
+def test_indexpool_packs_long_verify_windows_in_16_rows(verify_rows):
+    _check_steps(LONG_SPEC_PLANS, 64, verify_q_len=14, verify_rows=verify_rows)
+
+
+def test_ring_rows_grow_past_six_token_windows():
+    assert indexpool.ring_rows(None) == indexpool.ring_rows(6) == 8
+    assert indexpool.ring_rows(7) == indexpool.ring_rows(14) == 16
+    with pytest.raises(ValueError, match="up to 14"):
+        indexpool.ring_rows(15)
 
 
 @pytest.mark.parametrize("verify_rows", [8, 16, None])
@@ -271,7 +299,9 @@ def _check_steps(
     )
     pages = rng.permutation(PAGES)[: len(plans) * PAGES_PER_SEQ]
     tables = pages.reshape(len(plans), PAGES_PER_SEQ)
-    tail = jnp.zeros((PAGES, indexpool.TAIL_ROWS, 128), jnp.float32)
+    longest = max((b - a for plan in plans for a, b, end in plan if end < b), default=0)
+    ring = indexpool.ring_rows(longest or None)
+    tail = jnp.zeros((PAGES, ring, 128), jnp.float32)
     pool = jnp.zeros((PAGES, PAGE // RATIO, 128), jnp.bfloat16)
     for step in range(len(plans[0])):
         chunks = [plan[step] for plan in plans]
