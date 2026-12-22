@@ -61,6 +61,9 @@ from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs, fit_rows
 from vllm_torchtpu.utils import synchronize_tensors
 
+# The token memory's suffixes: the longest of 2 to 8 tokens that recurs.
+MEMORY_MIN_N, MEMORY_MAX_N = 2, 8
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -130,7 +133,8 @@ class DFlyProposer(DFlashProposer):
         self._rates = self._calibration = self._route_state = torch.empty(0)
         self._slots: dfly_memory.SlotTable | None = None
         self._row_slots: tuple[tuple[int, ...], torch.Tensor] = ((), torch.empty(0))
-        self._memory_sc = False
+        # The token memory's SparseCore search op, if it searches there.
+        self._memory_sc: Any = None
 
     def _query_block_size(self, K: int) -> int:
         """1 anchor + a mask slot per draft the drafter proposes: K, or with
@@ -183,9 +187,10 @@ class DFlyProposer(DFlashProposer):
                 slots + 1, num_drafts, device
             )
             if envs.TPU_HY4_DFLY_MEMORY:
-                self._memory_sc = (
-                    envs.TPU_HY4_DFLY_MEMORY_SC and get_sparse_core_info() is not None
-                )
+                if envs.TPU_HY4_DFLY_MEMORY_SC and get_sparse_core_info() is not None:
+                    self._memory_sc = dfly_memory.sc_lookup_op(
+                        MEMORY_MIN_N, MEMORY_MAX_N, num_drafts
+                    )
                 # Rows of whole SparseCore scan chunks.
                 width = -(-self._max_model_len // CHUNK) * CHUNK
                 self._history = torch.full(
@@ -441,7 +446,13 @@ class DFlyProposer(DFlashProposer):
             block = self.block_size
             anchor = positions[: rows * block].view(rows, block)[:, 0]
             proposals = dfly_memory.lookup(
-                history, slots, anchor, min_n=2, max_n=8, length=k, sc=self._memory_sc
+                history,
+                slots,
+                anchor,
+                min_n=MEMORY_MIN_N,
+                max_n=MEMORY_MAX_N,
+                length=k,
+                sc_op=self._memory_sc,
             )
         out = draft(input_ids, positions, hidden, words)
         drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)

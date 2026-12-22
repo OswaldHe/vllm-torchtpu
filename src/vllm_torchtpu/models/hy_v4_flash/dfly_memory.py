@@ -48,6 +48,7 @@ The last row of `history` is a scratch row for padding rows and tokens.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -196,16 +197,16 @@ def lookup(
     min_n: int,
     max_n: int,
     length: int,
-    sc: bool = False,
+    sc_op: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`(tokens [rows, length], match [rows], valid [rows])`: the
     continuation of the most recent earlier occurrence of the longest suffix
     (`min_n..max_n` tokens) ending at each row's anchor, its match length (0:
-    none) and how many of its tokens are committed ones. With `sc`, searched
-    on the SparseCores (`kernels/hy_v4_flash/token_memory_sc.py`)."""
-    if sc:
-        op = _sc_lookup_op(min_n, max_n, length)
-        out = op(history, row_slots.to(torch.int32), anchor.to(torch.int32))
+    none) and how many of its tokens are committed ones. With `sc_op`
+    (`sc_lookup_op(min_n, max_n, length)`, made outside the traced code),
+    searched on the SparseCores (`kernels/hy_v4_flash/token_memory_sc.py`)."""
+    if sc_op is not None:
+        out = sc_op(history, row_slots.to(torch.int32), anchor.to(torch.int32))
         return out[:, :length], out[:, length], out[:, length + 1]
     h = history[row_slots]  # [rows, L]
     rows, width = h.shape
@@ -229,7 +230,7 @@ def lookup(
 
 
 @functools.cache
-def _sc_lookup_op(min_n: int, max_n: int, length: int):
+def sc_lookup_op(min_n: int, max_n: int, length: int):
     """`lookup` on the SparseCores as one op: `[rows, length + 2]` int32,
     the tokens, then the match and the valid count."""
     info = get_sparse_core_info()

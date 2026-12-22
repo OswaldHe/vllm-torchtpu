@@ -13,6 +13,8 @@
 # limitations under the License.
 """Hy4-Flash DFly's token memory, against a host suffix search."""
 
+import functools
+
 import numpy as np
 import pytest
 import torch
@@ -225,6 +227,8 @@ def test_route_weighs_each_route_by_where_the_other_differs(first):
 
 @pytest.mark.tpu_test
 def test_sparse_core_lookup_matches_the_tensor_core_one(device):
+    from torch_tpu._internal import compile as tpu_compile
+
     from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
     from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
@@ -238,18 +242,22 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device):
         history[slot, n:] = -1
     row_slots = torch.tensor([4, 0, 8, 2, 3, 1], dtype=torch.int32)
     anchor = lengths[row_slots.long()] - 1
-    got, want = (
-        dfly_memory.lookup(
-            history.to(device),
-            row_slots.to(device),
-            anchor.to(device),
-            min_n=2,
-            max_n=8,
-            length=13,
-            sc=sc,
+    sc_op = dfly_memory.sc_lookup_op(2, 8, 13)
+
+    def search(history, row_slots, anchor, op):
+        return dfly_memory.lookup(
+            history, row_slots, anchor, min_n=2, max_n=8, length=13, sc_op=op
         )
-        for sc in (True, False)
+
+    # The drafter's program traces the search: so does this.
+    compiled = torch.compile(
+        functools.partial(search, op=sc_op),
+        fullgraph=True,
+        dynamic=False,
+        backend=tpu_compile.TpuBackend(),
     )
+    inputs = (history.to(device), row_slots.to(device), anchor.to(device))
+    got, want = compiled(*inputs), search(*inputs, op=None)
     match, valid = want[1].cpu(), want[2].cpu()
     assert got[1].cpu().tolist() == match.tolist()
     assert got[2].cpu().tolist() == valid.tolist()
