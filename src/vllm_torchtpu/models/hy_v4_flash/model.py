@@ -48,6 +48,7 @@ from torch.tpu import pallas
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -77,6 +78,9 @@ from vllm_torchtpu.kernels.hy_v4_flash import hc as hc_kernel
 from vllm_torchtpu.kernels.hy_v4_flash.engram_gather import num_tiles
 from vllm_torchtpu.kernels.megablox.gmm_v2 import clamped_silu_activation
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
+    static_verify_q_len,
+)
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import DP_VOCAB_ATTR
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
@@ -1021,6 +1025,10 @@ class HYV4FlashModel(nn.Module):
                 )
             )
         self.layers = nn.ModuleList(layers)
+        # The token the DFly drafter writes for the drafts it skips
+        # (`dfly_proposer.py`), or None; set before the first compile.
+        self.skipped_draft_token_id: int | None = None
+        self._verify_q_len = static_verify_q_len(vllm_config)
         # The Engram layers whose table rows `forward` reads from each layer.
         self._engram_gathers: dict[GatherStart, list[FlashDecoderLayer]] = {}
         compacting = compact_runs(None) > 0
@@ -1129,20 +1137,25 @@ class HYV4FlashModel(nn.Module):
         engram_rows, live = self._engram_inputs(input_ids, positions.shape[0])
         rows: list[torch.Tensor] = []
         pending = None
-        for index, layer in enumerate(self.layers):
-            # The table rows of the Engram layers `ENGRAM_GATHER_AHEAD` layers
-            # on, from this layer's input or its attention's output; on the
-            # SparseCores their copies overlap the layers between.
-            read = functools.partial(self._read_engram_rows, engram_rows, live, rows)
-            read(self._engram_gathers.get((index, False), ()), hidden)
-            later = self._engram_gathers.get((index, True))
-            hidden, pending = layer(
-                positions,
-                hidden,
-                (rows, live),
-                pending,
-                None if later is None else functools.partial(read, later),
-            )
+        skipped = self._skipped_draft_rows(input_ids, positions.shape[0])
+        with token_padding.extra_padding(skipped):
+            for index, layer in enumerate(self.layers):
+                # The table rows of the Engram layers `ENGRAM_GATHER_AHEAD`
+                # layers on, from this layer's input or its attention's
+                # output; on the SparseCores their copies overlap the layers
+                # between.
+                read = functools.partial(
+                    self._read_engram_rows, engram_rows, live, rows
+                )
+                read(self._engram_gathers.get((index, False), ()), hidden)
+                later = self._engram_gathers.get((index, True))
+                hidden, pending = layer(
+                    positions,
+                    hidden,
+                    (rows, live),
+                    pending,
+                    None if later is None else functools.partial(read, later),
+                )
         assert pending is not None
         out, post, out_norm = pending
         head = self.hc_head
@@ -1160,6 +1173,28 @@ class HYV4FlashModel(nn.Module):
             hidden, out, post, out_weight, head.hc_head_fn, *stacks, indices
         )
         return x
+
+    def _skipped_draft_rows(
+        self, input_ids: torch.Tensor | None, num_tokens: int
+    ) -> torch.Tensor | None:
+        """`[T]` bool: the drafts of the static verify windows that the
+        drafter skipped (`skipped_draft_token_id`), or None. A window's first
+        token, and every prompt or decode token, never counts: the sampler
+        reads no draft from the first skipped one on, so their rows' outputs
+        go unread and the MoE can leave them out."""
+        skipped, q_len = self.skipped_draft_token_id, self._verify_q_len
+        if skipped is None or q_len is None or input_ids is None:
+            return None
+        attn = cast(FlashDecoderLayer, self.layers[0]).self_attn
+        md, _, _, _ = get_attention_context(attn.mla_attn.layer_name)
+        if md is None:
+            return None
+        # A gather: an index taken from a tensor would be a host value.
+        bounds = md.query_start_loc.index_select(0, md.request_distribution[:2])
+        start, end = bounds[0], bounds[1]
+        row = torch.arange(num_tokens, dtype=torch.int32, device=input_ids.device)
+        draft = (row >= start) & (row < end) & ((row - start) % q_len != 0)
+        return draft & (input_ids[:num_tokens] == skipped)
 
     def _engram_inputs(
         self, input_ids: torch.Tensor | None, num_tokens: int

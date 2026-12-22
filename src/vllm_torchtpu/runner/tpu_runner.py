@@ -905,6 +905,12 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @property
+    def _skipped_draft_token_id(self) -> int | None:
+        """The token the drafter writes in place of a draft it does not want
+        verified (`extract_draft_token_ids` turns it into -1), or None."""
+        return getattr(getattr(self, "drafter", None), "skipped_draft_token_id", None)
+
+    @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
         """A KV producer whose Stage-3 registration is published ahead of
         the finish must have every KV write of a step, the drafter's
@@ -5048,6 +5054,7 @@ class TPUModelRunner(GPUModelRunner):
                     input_ids,
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
+                    self._skipped_draft_token_id,
                 )
             elif (
                 spec_decode_metadata is not None
@@ -8567,7 +8574,10 @@ class TPUModelRunner(GPUModelRunner):
                 extract, "async_spec_extract"
             ):
                 out = compiled_extract_draft_token_ids(
-                    zeros(num_tokens), zeros(logits_len), zeros(logits_len)
+                    zeros(num_tokens),
+                    zeros(logits_len),
+                    zeros(logits_len),
+                    self._skipped_draft_token_id,
                 )
                 synchronize_tensors(out)
             logger.info(
