@@ -1,0 +1,227 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hy4-Flash DFly's token memory searched on the SparseCores.
+
+The token memory (`models/hy_v4_flash/dfly_memory.py`) keeps each request's
+tokens by position in a row of `history` and proposes, at each request's
+anchor (the position of its newest token), the continuation of the most
+recent earlier occurrence of the longest suffix of `min_n` to `max_n`
+tokens ending there. On the TensorCore that search compares every position
+of every row of the batch, up to the model's longest context, whatever the
+requests' lengths: work for the drafter's program to wait on.
+
+Here each vector subcore takes whole requests (row `r` goes to worker
+`r % workers`) and scans only its request's positions before the anchor, in
+chunks copied from HBM: for a vector of `lanes` candidate ends `e`, `max_n`
+indexed loads from the chunk compare positions `e - k` with the suffix's
+`k`-th last token, and a running maximum keeps `match * 2**shift + e` (the
+longest match, then the latest end). Its continuation's tokens come from one
+more copy. The call holds no TensorCore work, so XLA runs it while the
+TensorCore computes the drafter's forward
+(`--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true`), and
+the route that reads its result comes after.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
+
+from vllm_torchtpu.kernels.sparse_core import core_map_helper
+
+# Positions a worker copies and scans at a time.
+CHUNK = 2048
+
+
+def _kernel(
+    meta_hbm,  # [R * lanes] int32: each request's row and anchor
+    history_hbm,  # [S * L] int32
+    out_hbm,  # [R * width] int32: tokens, then (match, valid)
+    meta_v,  # [lanes]
+    chunk_v,  # [lanes + CHUNK]: `lanes` positions before the chunk, then it
+    window_v,  # [2 * lanes + tokens_width]
+    out_v,  # [width]
+    *,
+    rows: int,
+    row_len: int,
+    min_n: int,
+    max_n: int,
+    length: int,
+    lanes: int,
+    workers: int,
+    num_cores: int,
+    shift: int,
+):
+    tokens_width = out_v.shape[0] - lanes
+    last = window_v.shape[0] - 1
+    wid = lax.axis_index("subcore") * num_cores + lax.axis_index("core")
+    lane = lax.iota(jnp.int32, lanes)
+
+    def scalar(ref, i):
+        v = ref[pl.ds(pl.multiple_of(i - (i & (lanes - 1)), lanes), lanes)]
+        return jnp.sum(jnp.where(lane == (i & (lanes - 1)), v, 0))
+
+    def load_window(base, start):
+        """`window_v[lanes:]` <- `history[base + start ...]` (any `start`
+        in the row), through one aligned copy."""
+        aligned = jnp.clip(
+            start - (start & (lanes - 1)), 0, row_len - window_v.shape[0]
+        )
+        aligned = pl.multiple_of(aligned, lanes)
+        pltpu.sync_copy(
+            history_hbm.at[
+                pl.ds(pl.multiple_of(base + aligned, lanes), window_v.shape[0])
+            ],
+            window_v,
+        )
+        return start - aligned
+
+    @pl.loop(0, (rows - wid + workers - 1) // workers)
+    def _(it):
+        r = wid + it * workers
+        at = pl.multiple_of(r * lanes, lanes)
+        pltpu.sync_copy(meta_hbm.at[pl.ds(at, lanes)], meta_v)
+        slot, anchor = scalar(meta_v, 0), scalar(meta_v, 1)
+        base = slot * row_len
+        # The suffix ending at the anchor, its k-th last token in `suffix[k]`
+        # (-2, matching nothing, before the row's start).
+        off = load_window(base, anchor - (max_n - 1))
+        suffix = []
+        for k in range(max_n):
+            at = jnp.clip(off + max_n - 1 - k, 0, last)
+            token = plsc.load_gather(window_v, [jnp.broadcast_to(at, (lanes,))])
+            suffix.append(jnp.where(anchor - k >= 0, token, -2))
+
+        def scan_chunk(c, best):
+            c0 = c * CHUNK
+
+            # `lanes` positions before the chunk (none before the row), then
+            # the chunk: `chunk_v[lanes + i]` is position `c0 + i`.
+            @pl.when(c0 > 0)
+            def _():
+                pltpu.sync_copy(
+                    history_hbm.at[
+                        pl.ds(pl.multiple_of(base + c0 - lanes, lanes), lanes + CHUNK)
+                    ],
+                    chunk_v,
+                )
+
+            @pl.when(c0 == 0)
+            def _():
+                chunk_v[pl.ds(0, lanes)] = jnp.full((lanes,), -1, jnp.int32)
+                pltpu.sync_copy(
+                    history_hbm.at[pl.ds(pl.multiple_of(base, lanes), CHUNK)],
+                    chunk_v.at[pl.ds(lanes, CHUNK)],
+                )
+
+            def scan(v, best):
+                e = c0 + v * lanes + lane
+                run = e < anchor
+                score = jnp.zeros((lanes,), jnp.int32)
+                for k in range(max_n):
+                    h = plsc.load_gather(chunk_v, [lanes + v * lanes + lane - k])
+                    run = run & (h == suffix[k])
+                    score = score + run.astype(jnp.int32)
+                key = jnp.where(score >= min_n, (score << shift) + e, -1)
+                return jnp.maximum(best, key)
+
+            used = jnp.minimum(anchor - c0, CHUNK)
+            return lax.fori_loop(0, (used + lanes - 1) // lanes, scan, best)
+
+        chunks = (anchor + CHUNK - 1) // CHUNK
+        best = lax.fori_loop(0, chunks, scan_chunk, jnp.full((lanes,), -1, jnp.int32))
+        best = jnp.max(best)
+        match = jnp.where(best >= 0, best >> shift, 0)
+        end = jnp.where(best >= 0, best & ((1 << shift) - 1), 0)
+        valid = jnp.where(match > 0, jnp.minimum(anchor - end, length), 0)
+        off = load_window(base, end + 1)
+        for j in range(tokens_width // lanes):
+            out_v[pl.ds(j * lanes, lanes)] = plsc.load_gather(
+                window_v, [jnp.minimum(off + j * lanes + lane, last)]
+            )
+        out_v[pl.ds(tokens_width, lanes)] = jnp.where(
+            lane == 0, match, jnp.where(lane == 1, valid, 0)
+        )
+        width = out_v.shape[0]
+        pltpu.sync_copy(
+            out_v, out_hbm.at[pl.ds(pl.multiple_of(r * width, lanes), width)]
+        )
+
+
+def token_memory_lookup(
+    history: jax.Array,
+    slots: jax.Array,
+    anchors: jax.Array,
+    *,
+    min_n: int,
+    max_n: int,
+    length: int,
+    sc_info,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`(tokens [R, length], match [R], valid [R])`, as
+    `dfly_memory.lookup` finds them, for the `[R]` rows `slots` of `history`
+    (`[S, L]` int32, `L` a multiple of `CHUNK`) at `anchors`."""
+    lanes = sc_info.num_lanes
+    num_slots, row_len = history.shape
+    rows = slots.shape[0]
+    if row_len % CHUNK or CHUNK % lanes or max_n > lanes or lanes < 2:
+        raise ValueError(
+            f"token_memory_lookup: rows of {row_len} (a multiple of {CHUNK}) "
+            f"and suffixes up to {lanes} tokens, not {max_n}"
+        )
+    tokens_width = -(-length // lanes) * lanes
+    width = tokens_width + lanes
+    shift = max(row_len - 1, 1).bit_length()
+    meta = jnp.zeros((rows, lanes), jnp.int32)
+    meta = meta.at[:, 0].set(slots.astype(jnp.int32))
+    meta = meta.at[:, 1].set(jnp.clip(anchors.astype(jnp.int32), 0, row_len - 1))
+    out = core_map_helper.kernel(
+        functools.partial(
+            _kernel,
+            rows=rows,
+            row_len=row_len,
+            min_n=min_n,
+            max_n=max_n,
+            length=length,
+            lanes=lanes,
+            workers=sc_info.num_cores * sc_info.num_subcores,
+            num_cores=sc_info.num_cores,
+            shift=shift,
+        ),
+        out_type=jax.ShapeDtypeStruct((rows * width,), jnp.int32),
+        mesh=plsc.VectorSubcoreMesh(
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            num_cores=sc_info.num_cores,
+        ),
+        scratch_types=[
+            pltpu.VMEM((lanes,), jnp.int32),
+            pltpu.VMEM((lanes + CHUNK,), jnp.int32),
+            pltpu.VMEM((2 * lanes + tokens_width,), jnp.int32),
+            pltpu.VMEM((width,), jnp.int32),
+        ],
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        name="hy4_flash_token_memory_sc",
+    )(
+        pltpu.with_memory_space_constraint(meta.reshape(-1), pltpu.HBM),
+        pltpu.with_memory_space_constraint(history.reshape(-1), pltpu.HBM),
+    )
+    out = out.reshape(rows, width)
+    return out[:, :length], out[:, tokens_width], out[:, tokens_width + 1]
