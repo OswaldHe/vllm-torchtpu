@@ -60,9 +60,11 @@ def quantize_rows(w: jax.Array) -> tuple[jax.Array, jax.Array]:
     return wq.astype(jnp.int8), scale[None, :]
 
 
-def _kernel(
-    x_ref, w_ref, s_ref, val_ref, idx_ref, xq_ref, xs_ref, *, rows, valid, split
-):
+def _kernel(x_ref, w_ref, s_ref, *refs, rows, valid, split, with_sum):
+    if with_sum:
+        val_ref, idx_ref, sum_ref, xq_ref, xs_ref = refs
+    else:
+        (val_ref, idx_ref, xq_ref, xs_ref), sum_ref = refs, None
     j = pl.program_id(0)
     t = x_ref.shape[0]
 
@@ -80,6 +82,8 @@ def _kernel(
         xs_ref[...] = scale
         val_ref[...] = jnp.full(val_ref.shape, -jnp.inf, jnp.float32)
         idx_ref[...] = jnp.zeros(idx_ref.shape, jnp.int32)
+        if sum_ref is not None:
+            sum_ref[...] = jnp.zeros(sum_ref.shape, jnp.float32)
 
     acc = lax.dot_general(
         xq_ref[...], w_ref[...], _NT, preferred_element_type=jnp.int32
@@ -95,13 +99,21 @@ def _kernel(
     first = jnp.min(
         jnp.where(logits == best, col, jnp.iinfo(jnp.int32).max), axis=1, keepdims=True
     )
+    if sum_ref is not None:
+        # The softmax denominator relative to the running maximum.
+        top = jnp.maximum(best, val_ref[...])
+        sum_ref[...] = sum_ref[...] * jnp.exp(val_ref[...] - top) + jnp.sum(
+            jnp.exp(logits - top), axis=1, keepdims=True
+        )
     # Strictly greater: an earlier block keeps a tie, as argmax does.
     better = best > val_ref[...]
     val_ref[...] = jnp.where(better, best, val_ref[...])
     idx_ref[...] = jnp.where(better, first, idx_ref[...])
 
 
-@functools.partial(jax.jit, static_argnames=("valid", "split", "block_rows"))
+@functools.partial(
+    jax.jit, static_argnames=("valid", "split", "block_rows", "with_sum")
+)
 def int8_top_tokens(
     x: jax.Array,
     wq: jax.Array,
@@ -110,7 +122,8 @@ def int8_top_tokens(
     valid: int | None = None,
     split: bool = True,
     block_rows: int = 2048,
-) -> tuple[jax.Array, jax.Array]:
+    with_sum: bool = False,
+) -> tuple[jax.Array, ...]:
     """Each row's largest logit `x @ (wq * scale).T` and its first index.
 
     Args:
@@ -120,9 +133,12 @@ def int8_top_tokens(
         valid: Only the first `valid` weight rows compete (default `N`).
         split: Quantize `x` to two int8 parts (~15 bits) rather than one (~8).
         block_rows: Weight rows per grid step, a multiple of 128.
+        with_sum: Also return each row's `sum(exp(logits - maximum))` over
+            the valid columns, from which a softmax over shards follows.
 
     Returns:
-        `([T, 1] f32, [T, 1] int32)`: the maximum and its index in `[0, N)`.
+        `([T, 1] f32, [T, 1] int32)`: the maximum and its index in `[0, N)`;
+        with `with_sum`, then the `[T, 1] f32` sum.
     """
     num_rows, k = x.shape
     n = wq.shape[0]
@@ -136,20 +152,19 @@ def int8_top_tokens(
     out_shape = (
         jax.ShapeDtypeStruct((t, 1), jnp.float32),
         jax.ShapeDtypeStruct((t, 1), jnp.int32),
-    )
+    ) + ((jax.ShapeDtypeStruct((t, 1), jnp.float32),) if with_sum else ())
     passes = 2 if split else 1
-    val, idx = pl.pallas_call(
-        functools.partial(_kernel, rows=rows, valid=valid, split=split),
+    out = pl.pallas_call(
+        functools.partial(
+            _kernel, rows=rows, valid=valid, split=split, with_sum=with_sum
+        ),
         grid=(pl.cdiv(n, rows),),
         in_specs=[
             pl.BlockSpec((t, k), lambda j: (0, 0)),
             pl.BlockSpec((rows, k), lambda j: (j, 0)),
             pl.BlockSpec((1, rows), lambda j: (0, j)),
         ],
-        out_specs=[
-            pl.BlockSpec((t, 1), lambda j: (0, 0)),
-            pl.BlockSpec((t, 1), lambda j: (0, 0)),
-        ],
+        out_specs=[pl.BlockSpec((t, 1), lambda j: (0, 0))] * len(out_shape),
         out_shape=out_shape,
         scratch_shapes=[
             pltpu.VMEM((passes * t, k), jnp.int8),
@@ -157,6 +172,7 @@ def int8_top_tokens(
         ],
         cost_estimate=estimate(
             flops=2 * passes * t * k * n,
+            transcendentals=t * n if with_sum else 0,
             bytes_accessed=nbytes(x, wq, scale, *out_shape),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -165,4 +181,4 @@ def int8_top_tokens(
         ),
         name="int8_top_tokens",
     )(x, wq, scale)
-    return val[:num_rows], idx[:num_rows]
+    return tuple(o[:num_rows] for o in out)

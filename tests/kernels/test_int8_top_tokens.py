@@ -114,3 +114,29 @@ def test_int8_top_tokens_estimates_its_flops_and_bytes():
     # The rows pad to an int8 tile's 32; both parts go through one matmul.
     assert got["flops"] == 2 * 2 * 32 * 3072 * 15104
     assert got["bytes_accessed"] == 32 * 3072 * 2 + 15104 * 3072 + 15104 * 4 + 32 * 8
+
+
+@pytest.mark.parametrize("valid, block_rows", [(15104, 2048), (2900, 1024)])
+def test_int8_top_tokens_sums_the_softmax_denominator(valid, block_rows):
+    rng = np.random.default_rng(2)
+    n, k = (15104, 3072) if valid == 15104 else (2944, 512)
+    # Logits a few units apart, as an lm_head's are, so the sum is not 1.
+    x = _rows(rng, 5, k)
+    w = (rng.standard_normal((n, k)) * 3 * k**-0.5).astype(jnp.bfloat16)
+    wq, scale = itt.quantize_rows(jnp.asarray(w))
+
+    val, idx, total = itt.int8_top_tokens(
+        jnp.asarray(x), wq, scale, valid=valid, block_rows=block_rows, with_sum=True
+    )
+
+    assert total.shape == (5, 1)
+    deq = np.asarray(wq, np.float64) * np.asarray(scale, np.float64).T
+    logits = (x.astype(np.float64) @ deq.T)[:, :valid]
+    want = np.exp(logits - logits.max(1, keepdims=True)).sum(1)
+    assert np.all(want > 1.1)
+    # f32 sums of ~15k exps of logits ~15 bits exact: well within 1%.
+    np.testing.assert_allclose(np.asarray(total)[:, 0], want, rtol=5e-3)
+    _, plain_idx = itt.int8_top_tokens(
+        jnp.asarray(x), wq, scale, valid=valid, block_rows=block_rows
+    )
+    np.testing.assert_array_equal(np.asarray(idx), np.asarray(plain_idx))
