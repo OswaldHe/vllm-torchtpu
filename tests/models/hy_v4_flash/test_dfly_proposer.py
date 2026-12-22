@@ -208,3 +208,47 @@ def test_register_names_the_draft_and_builds_its_proposer(monkeypatch):
     assert list(proposers) == [arch]
     assert isinstance(proposers[arch]("runner", "config"), DFlyProposer)
     assert built == [("runner", "config")]
+
+
+@pytest.mark.parametrize("memory", [True, False])
+def test_warm_up_leaves_the_routing_as_at_start(monkeypatch, memory):
+    """The warm-up's synthetic steps routed through the drafter: after it,
+    the route state, rates and token memory are a new start's (the ranks'
+    warm-up tokens differ)."""
+    from vllm_torchtpu.models.hy_v4_flash.hooks import HYV4FlashHooks
+
+    monkeypatch.setenv("TPU_HY4_DFLY_SKIP_DRAFTS", "1")
+    monkeypatch.setenv("TPU_HY4_DFLY_MEMORY", str(int(memory)))
+    slots, k, cpu = 3, 5, torch.device("cpu")
+    proposer = DFlyProposer.__new__(DFlyProposer)
+    proposer.runner = SimpleNamespace(device=cpu, drafter=proposer)
+    proposer.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=slots)
+    )
+    proposer.speculative_config = SimpleNamespace(num_speculative_tokens=k)
+    proposer._max_model_len = 100
+    proposer._history = proposer._local = None
+    proposer.reset_routing()
+    start = {
+        name: getattr(proposer, name)
+        for name in (
+            "_rates",
+            "_calibration",
+            "_route_state",
+            "_history",
+            "_local",
+        )
+    }
+    # A warm-up's steps: slots taken, tokens written, outcomes learned.
+    proposer._slots.rows({"a"}, ["a"])
+    for name, value in start.items():
+        if value is not None:
+            setattr(proposer, name, value + 1)
+    HYV4FlashHooks().after_warmup(proposer.runner)
+    for name, value in start.items():
+        if value is None:
+            assert getattr(proposer, name) is None
+        else:
+            assert torch.equal(getattr(proposer, name), value)
+    # The first request takes the first slot again.
+    assert proposer._slots.rows({"b"}, ["b"]) == ([0], [0])

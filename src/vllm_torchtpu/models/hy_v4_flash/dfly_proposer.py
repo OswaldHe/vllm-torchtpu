@@ -183,15 +183,6 @@ class DFlyProposer(DFlashProposer):
             self.skipped_draft_token_id = self.mask_token_id
             num_drafts = self.speculative_config.num_speculative_tokens
             self._drafter_drafts = self.block_size - 1
-            # Per request slot (and a scratch slot for padding rows): the
-            # route state and, with the memory, the request's tokens.
-            slots = self.vllm_config.scheduler_config.max_num_seqs
-            self._slots = dfly_memory.SlotTable(slots)
-            self._rates = dfly_memory.initial_rates(device)
-            self._calibration = dfly_memory.initial_calibration(num_drafts, device)
-            self._route_state = dfly_memory.initial_route_state(
-                slots + 1, num_drafts, device
-            )
             if envs.TPU_HY4_DFLY_MEMORY:
                 self._splice_points = dfly_memory.splice_points(
                     self._drafter_drafts, num_drafts, MEMORY_MAX_N
@@ -207,15 +198,7 @@ class DFlyProposer(DFlashProposer):
                             num_drafts - min(self._splice_points),
                             self._drafter_drafts,
                         )
-                # Rows of whole SparseCore scan chunks.
-                width = -(-self._max_model_len // CHUNK) * CHUNK
-                self._history = torch.full(
-                    (slots + 1, width),
-                    -1,
-                    dtype=torch.int32,
-                    device=device,
-                )
-                self._local = dfly_memory.initial_local_rates(slots + 1, device)
+            self.reset_routing()
         target_layers = target_model.model.layers
         registered = self.vllm_config.compilation_config.static_forward_context
         names = []
@@ -236,6 +219,34 @@ class DFlyProposer(DFlashProposer):
             target_layers[index].self_attn.selection_snapshot
             for index in self.settings.index_layers
         )
+
+    def reset_routing(self) -> None:
+        """The route state, the learned rates and the token memory as at
+        start. Per request slot (and a scratch slot for padding rows): the
+        route state and, with the memory, the request's tokens. The
+        warm-up's steps (`HYV4FlashHooks.after_warmup`) leave their
+        synthetic tokens and outcomes behind, which differ between the
+        tensor-parallel ranks: every rank must draft alike. Without draft
+        skipping (`load_model`), nothing routes."""
+        if not envs.TPU_HY4_DFLY_SKIP_DRAFTS:
+            return
+        device = self.runner.device
+        num_drafts = self.speculative_config.num_speculative_tokens
+        slots = self.vllm_config.scheduler_config.max_num_seqs
+        self._slots = dfly_memory.SlotTable(slots)
+        self._row_slots = ((), torch.empty(0))
+        self._rates = dfly_memory.initial_rates(device)
+        self._calibration = dfly_memory.initial_calibration(num_drafts, device)
+        self._route_state = dfly_memory.initial_route_state(
+            slots + 1, num_drafts, device
+        )
+        if envs.TPU_HY4_DFLY_MEMORY:
+            # Rows of whole SparseCore scan chunks.
+            width = -(-self._max_model_len // CHUNK) * CHUNK
+            self._history = torch.full(
+                (slots + 1, width), -1, dtype=torch.int32, device=device
+            )
+            self._local = dfly_memory.initial_local_rates(slots + 1, device)
 
     def _draft_request_distribution(self, num_reqs: int) -> list[int]:
         # Every request is one verify-length block: the MLA kernel's verify
