@@ -190,3 +190,34 @@ def test_slot_table_reuses_rows_of_finished_requests():
     table = dfly_memory.SlotTable(2)
     assert table.rows({"a", "b"}, ["a", "b"]) == ([0, 1], [0, 1])
     assert table.rows({"b", "c"}, ["c", "b"]) == ([0, 1], [0])
+
+
+@pytest.mark.parametrize("first", [8, 1])
+def test_route_weighs_each_route_by_where_the_other_differs(first):
+    cpu = torch.device("cpu")
+    k = 8
+    drafts = torch.nn.functional.pad(torch.tensor([[1, 2, 3, 4]]), (0, k - 4))
+    probs = torch.full((1, 4), 0.97)
+    # The memory proposes 8 tokens at a 0.9 rate, after a first token that
+    # matches the confident drafter's or not.
+    tokens = torch.tensor([[first, 2, 3, 4, 5, 6, 7, 9]], dtype=torch.int32)
+    rates = dfly_memory.initial_rates(cpu)
+    rates[5] = torch.tensor([9.0, 10.0])
+    out, _ = dfly_memory.route(
+        drafts.to(torch.int32),
+        probs,
+        tokens,
+        torch.tensor([5], dtype=torch.int32),
+        torch.tensor([8], dtype=torch.int32),
+        rates,
+        dfly_memory.initial_calibration(k, cpu),
+        skip_below=torch.tensor(0.2),
+        skipped_token=-7,
+    )
+    if first == 8:
+        # At most one of two different first tokens is right: the
+        # drafter's (0.97 against 0.9) more likely, and its 4 drafts win.
+        assert out.tolist() == [[1, 2, 3, 4, -7, -7, -7, -7]]
+    else:
+        # Agreeing on 4 tokens, the memory's 8 outlast the drafter's 4.
+        assert out[0, :5].tolist() == [1, 2, 3, 4, 5]

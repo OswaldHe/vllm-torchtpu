@@ -293,17 +293,34 @@ def route(
     rows, k = drafts.shape
     d = probs.shape[1]
     device = drafts.device
-    survival_d = torch.cumprod(calibrated(calibration, probs.float()), dim=1)
+    rate_d = calibrated(calibration, probs.float())
     buckets = _buckets(probs.float())
     if d < k:
-        survival_d = torch.nn.functional.pad(survival_d, (0, k - d))
+        rate_d = torch.nn.functional.pad(rate_d, (0, k - d))
         buckets = torch.nn.functional.pad(buckets, (0, k - d), value=-1)
     rate = rates[:, 0] / rates[:, 1]
     q = rate[torch.clamp(match.to(torch.int64), max=NUM_RATES - 1)].unsqueeze(1)
-    j = torch.arange(1, k + 1, device=device).unsqueeze(0)
-    survival_m = torch.where(j <= valid.unsqueeze(1), q**j, 0.0)
+    j = torch.arange(k, device=device).unsqueeze(0)
+    has_m = (j < valid.unsqueeze(1)) & (match > 0).unsqueeze(1)
+    rate_m = torch.where(has_m, q, 0.0)
+    # Each route's rate at a position given the other's proposal there, as
+    # two independent experts': while both propose the same continuation,
+    # it is right unless both are wrong; at their first difference at most
+    # one is right.
+    tokens = tokens[:, :k].to(drafts.dtype)
+    same = torch.cumprod(((tokens == drafts) & has_m & (j < d)).to(torch.int32), 1)
+    split = (j == same.sum(dim=1, keepdim=True)) & has_m & (j < d)
+    both = rate_d * rate_m
+    agreed = both / torch.clamp(both + (1 - rate_d) * (1 - rate_m), min=1e-6)
+    differ = torch.clamp(1 - both, min=1e-6)
+    split_m = rate_m * (1 - rate_d) / differ
+    split_d = rate_d * (1 - rate_m) / differ
+    rate_m = torch.where(same > 0, agreed, torch.where(split, split_m, rate_m))
+    rate_d = torch.where(same > 0, agreed, torch.where(split, split_d, rate_d))
+    survival_d = torch.cumprod(rate_d, dim=1)
+    survival_m = torch.cumprod(rate_m, dim=1)
     memory = (match > 0) & (survival_m.sum(1) > survival_d.sum(1))
-    out = torch.where(memory.unsqueeze(1), tokens[:, :k].to(drafts.dtype), drafts)
+    out = torch.where(memory.unsqueeze(1), tokens, drafts)
     survival = torch.where(memory.unsqueeze(1), survival_m, survival_d)
     keep = survival >= skip_below
     out = torch.where(keep, out, skipped_token)
