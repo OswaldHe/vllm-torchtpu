@@ -70,6 +70,13 @@ NUM_BUCKETS = 16
 BUCKET_PRIOR_TRIALS = 4.0
 # Columns of the route state before the drafter's buckets.
 _STATE = 2
+# The adaptive skip threshold's cost model, measured for Hy4-Flash FP8 on a
+# v6e-8 (TP8 + EP): a step of B requests takes about STEP_US + B *
+# STEP_REQUEST_US, and each draft it verifies about VERIFY_TOKEN_US more
+# (what skipping saved per skipped draft, at 1 and 8 requests alike).
+STEP_US = 5800.0
+STEP_REQUEST_US = 800.0
+VERIFY_TOKEN_US = 50.0
 
 
 class SlotTable:
@@ -321,6 +328,7 @@ def route(
     valid: torch.Tensor,
     rates: torch.Tensor,
     calibration: torch.Tensor,
+    live: torch.Tensor,
     *,
     skip_below: torch.Tensor,
     skipped_token: int,
@@ -332,7 +340,14 @@ def route(
     `valid` are `lookup`'s. Each row takes the route with the longer expected
     accepted length, and the drafts whose survival is below `skip_below`
     become `skipped_token`. The state holds both routes' proposals, as
-    `initial_route_state` lays them out, for the next step's `calibrate`."""
+    `initial_route_state` lays them out, for the next step's `calibrate`.
+
+    `skip_below` 0 adapts the threshold to the step (`live` `[rows]` marks
+    its requests): a draft pays when its survival, in tokens, beats what its
+    verify time would yield at the step's expected rate, `VERIFY_TOKEN_US *
+    tokens / step time`, where `tokens` is the expected accepted drafts and
+    bonus tokens of all its requests. At one request writing prose that is
+    ~0.015, at 8 requests drafting code ~0.25."""
     rows, k = drafts.shape
     d = probs.shape[1]
     device = drafts.device
@@ -365,7 +380,11 @@ def route(
     memory = (match > 0) & (survival_m.sum(1) > survival_d.sum(1))
     out = torch.where(memory.unsqueeze(1), tokens, drafts)
     survival = torch.where(memory.unsqueeze(1), survival_m, survival_d)
-    keep = survival >= skip_below
+    live = live.to(torch.float32)
+    tokens_per_step = (live * (1 + survival.sum(dim=1))).sum()
+    step_us = STEP_US + STEP_REQUEST_US * live.sum()
+    adaptive = VERIFY_TOKEN_US * tokens_per_step / step_us
+    keep = survival >= torch.where(skip_below > 0, skip_below, adaptive)
     out = torch.where(keep, out, skipped_token)
     state = [match.unsqueeze(1), valid.unsqueeze(1), tokens[:, :k], drafts, buckets]
     return out, torch.cat([x.to(torch.int32) for x in state], dim=1)

@@ -165,6 +165,7 @@ def test_route_takes_the_longer_expected_run_and_skips_unlikely_drafts():
         torch.tensor([0, 3], dtype=torch.int32),
         rates,
         calibration,
+        torch.tensor([True, True]),
         skip_below=torch.tensor(0.2),
         skipped_token=-7,
     )
@@ -213,6 +214,7 @@ def test_route_weighs_each_route_by_where_the_other_differs(first):
         torch.tensor([8], dtype=torch.int32),
         rates,
         dfly_memory.initial_calibration(k, cpu),
+        torch.tensor([True]),
         skip_below=torch.tensor(0.2),
         skipped_token=-7,
     )
@@ -263,3 +265,30 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device):
     assert got[2].cpu().tolist() == valid.tolist()
     for r, count in enumerate(valid.tolist()):
         assert got[0][r, :count].cpu().tolist() == want[0][r, :count].cpu().tolist()
+
+
+@pytest.mark.parametrize("requests", [1, 8])
+def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests):
+    cpu = torch.device("cpu")
+    k = 4
+    calibration = dfly_memory.initial_calibration(k, cpu)
+    # Bucket 7's midpoint is 0.47: survivals 0.47, 0.22, 0.10, 0.05.
+    probs = torch.full((requests, k), 7.5 / dfly_memory.NUM_BUCKETS)
+    drafts = torch.arange(1, k + 1, dtype=torch.int32).expand(requests, k)
+    zeros = torch.zeros(requests, dtype=torch.int32)
+    out, _ = dfly_memory.route(
+        drafts.contiguous(),
+        probs,
+        torch.zeros((requests, k), dtype=torch.int32),
+        zeros,
+        zeros,
+        dfly_memory.initial_rates(cpu),
+        calibration,
+        torch.ones(requests, dtype=torch.bool),
+        skip_below=torch.tensor(0.0),
+        skipped_token=-7,
+    )
+    # One request: 1.84 tokens a 6.6 ms step, a threshold of 0.014. Eight:
+    # 14.7 tokens a 12.2 ms step, 0.06.
+    kept = 4 if requests == 1 else 3
+    assert out[0].tolist() == [1, 2, 3, 4][:kept] + [-7] * (k - kept)

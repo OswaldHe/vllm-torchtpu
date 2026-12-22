@@ -463,6 +463,7 @@ class DFlyProposer(DFlashProposer):
             *proposals,
             rates,
             calibration,
+            slots < state.shape[0] - 1,
             skip_below=skip_below,
             skipped_token=self.mask_token_id,
         )
