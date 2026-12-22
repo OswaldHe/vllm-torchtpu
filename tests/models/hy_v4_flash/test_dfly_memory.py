@@ -105,13 +105,13 @@ def test_writes_land_by_position_and_padding_on_the_scratch_row():
     assert history[0, 9:11].tolist() == [14, 22]
     assert (history[1] == -1).all()
     assert int((history[:3] == 99).sum()) == 0
-    local = torch.ones(4, 2 * dfly_memory.NUM_RATES, 2)
+    local = torch.ones(4, dfly_memory.NUM_RATES, 2)
     cleared, local = dfly_memory.clear_rows(
         history, local, torch.tensor([2, 3], dtype=torch.int32)
     )
     assert (cleared[2] == -1).all()
     assert cleared[0, 9] == 14
-    assert local.sum(dim=(1, 2)).tolist() == [36.0, 36.0, 0.0, 0.0]
+    assert local.sum(dim=(1, 2)).tolist() == [18.0, 18.0, 0.0, 0.0]
 
 
 def _decayed(value):
@@ -152,13 +152,10 @@ def test_calibrate_scores_the_splice_where_the_drafts_before_it_were_right():
         torch.tensor([True, True]),
         dfly_memory.initial_local_rates(2, cpu),
     )
-    # In the splices' table only.
-    six = dfly_memory.SPLICE_RATES + 6
-    assert rates[six].tolist() == pytest.approx([_decayed(2.0) + 1, _decayed(4.0) + 2])
-    changed = (rates != dfly_memory.initial_rates(cpu)).any(dim=1).nonzero()
-    assert changed.flatten().tolist() == [six]
-    assert local[0, six].tolist() == [1.0, 2.0]
-    assert local.sum() == 3
+    assert rates[6].tolist() == pytest.approx([_decayed(2.0) + 1, _decayed(4.0) + 2])
+    assert (rates[:6] == dfly_memory.initial_rates(cpu)[:6]).all()
+    assert local[0, 6].tolist() == [1.0, 2.0]
+    assert local[1].sum() == 0
 
 
 @pytest.mark.parametrize("spliced", [False, True])
@@ -167,8 +164,7 @@ def test_route_continues_the_drafts_with_the_memorys_splice(spliced):
     k = 6
     drafts = torch.tensor([[1, 2, 0, 0, 0, 0]], dtype=torch.int32)
     rates = dfly_memory.initial_rates(cpu)
-    # The splices' rate for match 5 (the anchor's stays at the prior's 0.5).
-    rates[dfly_memory.SPLICE_RATES + 5] = torch.tensor([9.0, 10.0])
+    rates[5] = torch.tensor([9.0, 10.0])
     splice = (
         torch.tensor([[[7, 8, 9, 3]]], dtype=torch.int32),
         torch.tensor([[5]], dtype=torch.int32),
@@ -208,7 +204,7 @@ def test_route_splices_where_the_continuation_runs_furthest(point):
     k = 6
     drafts = torch.tensor([[1, 2, 3, 4, 0, 0]], dtype=torch.int32)
     rates = dfly_memory.initial_rates(cpu)
-    rates[dfly_memory.SPLICE_RATES + 6] = torch.tensor([9.0, 10.0])
+    rates[6] = torch.tensor([9.0, 10.0])
     first = point == 2
     splice = (
         torch.tensor([[[7, 8, 9, 10], [11, 12, 0, 0]]], dtype=torch.int32),
