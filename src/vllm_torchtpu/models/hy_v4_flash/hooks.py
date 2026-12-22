@@ -93,6 +93,15 @@ class HYV4FlashHooks(ModelHooks):
         bank_small_tensors(runner.model)
         self._vocab_verify = VocabParallelVerify.resolve(runner)
 
+    def after_warmup(self, runner: Any) -> None:
+        # The warm-up's synthetic steps went through the DFly drafter's
+        # routing and token memory.
+        from vllm_torchtpu.models.hy_v4_flash.dfly_proposer import DFlyProposer
+
+        drafter = getattr(runner, "drafter", None)
+        if isinstance(drafter, DFlyProposer):
+            drafter.reset_routing()
+
     def verify_logits(
         self,
         runner: Any,
