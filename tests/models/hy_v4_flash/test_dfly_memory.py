@@ -92,50 +92,80 @@ def test_writes_land_by_position_and_padding_on_the_scratch_row():
     assert cleared[0, 9] == 14
 
 
-def test_calibrate_counts_geometric_trials_of_memory_rows():
-    rates = dfly_memory.initial_rates(torch.device("cpu"))
-    # Slot 0 took the memory at match 4 with 5 live drafts, slot 1 the
-    # drafter, slot 2 the memory at match 8 with 3 live drafts.
-    state = torch.tensor([[4, 5], [0, 5], [8, 3], [0, 0]], dtype=torch.int32)
-    out = dfly_memory.calibrate(
+def _decayed(value):
+    return dfly_memory.DECAY * value + (1 - dfly_memory.DECAY) * value
+
+
+def test_calibrate_learns_memory_rates_and_drafter_buckets():
+    cpu = torch.device("cpu")
+    rates = dfly_memory.initial_rates(cpu)
+    calibration = dfly_memory.initial_calibration(3, cpu)
+    # Slot 0 took the drafter (3 live drafts in buckets 14, 10 and 3), slot
+    # 1 the memory at match 4 with 3 live drafts, slot 2 the memory at match
+    # 8 with 2 live drafts; slot 3 is scratch.
+    state = torch.tensor(
+        [[0, 3, 14, 10, 3], [4, 3, -1, -1, -1], [8, 2, -1, -1, -1], [0, 0, -1, -1, -1]],
+        dtype=torch.int32,
+    )
+    rates, calibration = dfly_memory.calibrate(
         rates,
+        calibration,
         state,
-        torch.tensor([0, 1, 2], dtype=torch.int32),
-        torch.tensor([2, 5, 3], dtype=torch.int32),
-        torch.tensor([True, True, True]),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([1, 3, 1, 0], dtype=torch.int32),
+        torch.tensor([True, True, True, False]),
     )
-    decayed = dfly_memory.DECAY * 2.0 + (1 - dfly_memory.DECAY) * 2.0
-    # Match 4: 2 accepted, then a rejection. Match 8: all 3 accepted.
-    assert out[4].tolist() == pytest.approx(
-        [decayed + 2, 4 * dfly_memory.DECAY + 4 * (1 - dfly_memory.DECAY) + 3]
+    # Match 4: all 3 accepted. Match 8: 1 accepted, then a rejection.
+    assert rates[4].tolist() == pytest.approx([_decayed(2.0) + 3, _decayed(4.0) + 3])
+    assert rates[8].tolist() == pytest.approx([_decayed(2.0) + 1, _decayed(4.0) + 2])
+    assert rates[0].tolist() == [2.0, 4.0]
+    # The drafter's first draft was accepted, its second rejected, its third
+    # never judged.
+    prior = dfly_memory.initial_calibration(3, cpu)
+    assert calibration[0, 14].tolist() == pytest.approx(
+        [_decayed(float(prior[0, 14, 0])) + 1, _decayed(4.0) + 1]
     )
-    assert out[8].tolist() == pytest.approx([decayed + 3, 4.0 + 3])
-    assert out[0].tolist() == [2.0, 4.0]
+    assert calibration[1, 10].tolist() == pytest.approx(
+        [_decayed(float(prior[1, 10, 0])), _decayed(4.0) + 1]
+    )
+    changed = (calibration != prior).any(dim=-1).nonzero().tolist()
+    assert changed == [[0, 14], [1, 10]]
 
 
 def test_route_takes_the_longer_expected_run_and_skips_unlikely_drafts():
-    k = 4
+    cpu = torch.device("cpu")
     drafts = torch.tensor([[1, 2, 0, 0], [5, 6, 0, 0]], dtype=torch.int32)
     probs = torch.tensor([[0.9, 0.9], [0.3, 0.3]])
     tokens = torch.tensor([[7, 7, 7, 7], [8, 9, 10, 11]], dtype=torch.int32)
-    rates = dfly_memory.initial_rates(torch.device("cpu"))
+    rates = dfly_memory.initial_rates(cpu)
     rates[5] = torch.tensor([9.0, 10.0])
-    out, used, live = dfly_memory.route(
+    calibration = dfly_memory.initial_calibration(4, cpu)
+    out, state = dfly_memory.route(
         drafts,
         probs,
         tokens,
         torch.tensor([0, 5], dtype=torch.int32),
         torch.tensor([0, 3], dtype=torch.int32),
         rates,
+        calibration,
         skip_below=torch.tensor(0.2),
         skipped_token=-7,
     )
-    # Row 0 has no match: the drafter's 2 drafts, the rest skipped. Row 1's
-    # memory (0.9, 0.81, 0.73 over 3 valid tokens) beats 0.3 + 0.09.
+    # Row 0 has no match: the drafter's 2 drafts (bucket 14, ~0.91 each),
+    # the rest skipped. Row 1's memory (0.9, 0.81, 0.73 over 3 valid tokens)
+    # beats the drafter's 0.28 + 0.08.
     assert out.tolist() == [[1, 2, -7, -7], [8, 9, 10, -7]]
-    assert used.tolist() == [0, 5]
-    assert live.tolist() == [2, 3]
-    assert out.shape == (2, k)
+    assert state.tolist() == [[0, 2, 14, 14, -1, -1], [5, 3, -1, -1, -1, -1]]
+
+
+def test_calibration_moves_survival_off_the_softmax():
+    cpu = torch.device("cpu")
+    calibration = dfly_memory.initial_calibration(2, cpu)
+    # Drafts of bucket 14 at the second position were never accepted.
+    calibration[1, 14] = torch.tensor([0.0, 100.0])
+    rates = calibration[:2, 14, 0] / calibration[:2, 14, 1]
+    got = dfly_memory.calibrated(calibration, torch.tensor([[0.9, 0.9]]))
+    assert got[0].tolist() == pytest.approx([float(rates[0]), 0.0])
 
 
 def test_slot_table_reuses_rows_of_finished_requests():

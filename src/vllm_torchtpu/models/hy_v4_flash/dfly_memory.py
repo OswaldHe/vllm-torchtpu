@@ -27,9 +27,16 @@ proposals follow it as it grows (an associative memory over n-gram keys,
 updated every step, as a linear-attention state is).
 
 `route` chooses, per request, between the drafter's drafts and the memory's
-by expected accepted length. The memory's acceptance rate per match length
-is learned online from the verify outcomes (`calibrate`): a draft's survival
-is `rate ** k`, the drafter's the product of its softmax probabilities.
+by expected accepted length, and skips the drafts unlikely to survive. Both
+estimates are learned online from the verify outcomes (`calibrate`), as a
+test-time state update with no gradient:
+- the memory's acceptance rate per match length: its k-th draft survives
+  with `rate ** k`;
+- the drafter's acceptance rate per draft position and bucket of its
+  softmax probability (a calibration table): its k-th draft survives with
+  the product of its first k drafts' rates. A draft's outcome counts only
+  when every earlier draft was accepted, so each rate estimates acceptance
+  given the drafts before.
 
 The last row of `history` is a scratch row for padding rows and tokens.
 """
@@ -44,6 +51,12 @@ NUM_RATES = 9
 DECAY = 0.995
 # Prior per match length: (accepted, trials), a rate of 0.5 over 4 trials.
 PRIOR = (2.0, 4.0)
+# Probability buckets of the drafter's calibration, and the trials of each
+# bucket's prior (at its midpoint: an unseen bucket trusts the drafter).
+NUM_BUCKETS = 16
+BUCKET_PRIOR_TRIALS = 4.0
+# Columns of the route state before the drafter's buckets.
+_STATE = 2
 
 
 class SlotTable:
@@ -76,6 +89,37 @@ def initial_rates(device: torch.device) -> torch.Tensor:
     """`[NUM_RATES, 2]` f32 (accepted, trials) running sums at the prior."""
     rates = torch.tensor(PRIOR, dtype=torch.float32, device=device)
     return rates.expand(NUM_RATES, 2).clone()
+
+
+def initial_calibration(drafts: int, device: torch.device) -> torch.Tensor:
+    """`[drafts, NUM_BUCKETS, 2]` f32 (accepted, trials) running sums at
+    each bucket's midpoint."""
+    mid = torch.arange(NUM_BUCKETS, dtype=torch.float32, device=device)
+    mid = (mid + 0.5) / NUM_BUCKETS
+    trials = torch.full_like(mid, BUCKET_PRIOR_TRIALS)
+    prior = torch.stack([mid * BUCKET_PRIOR_TRIALS, trials], dim=1)
+    return prior.expand(drafts, NUM_BUCKETS, 2).clone()
+
+
+def initial_route_state(slots: int, drafts: int, device: torch.device):
+    """`[slots, 2 + drafts]` int32 per-slot route state: the match length
+    the last drafts came from (0: the drafter), how many were live, and the
+    drafter's bucket of each (-1: none)."""
+    state = torch.full((slots, _STATE + drafts), -1, dtype=torch.int32, device=device)
+    state[:, :_STATE] = 0
+    return state
+
+
+def calibrated(calibration: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
+    """`[rows, D]`: the acceptance rate `calibration` holds for each of
+    `probs`' (`[rows, D]`) drafts, by its position and probability bucket."""
+    d = probs.shape[1]
+    table = calibration[:d, :, 0] / calibration[:d, :, 1]  # [D, B]
+    return table.gather(1, _buckets(probs).to(torch.int64).T).T
+
+
+def _buckets(probs: torch.Tensor) -> torch.Tensor:
+    return torch.clamp((probs * NUM_BUCKETS).to(torch.int32), 0, NUM_BUCKETS - 1)
 
 
 def write_tokens(
@@ -165,27 +209,50 @@ def lookup(
 
 def calibrate(
     rates: torch.Tensor,
+    calibration: torch.Tensor,
     route_state: torch.Tensor,
     row_slots: torch.Tensor,
     accepted: torch.Tensor,
     verified: torch.Tensor,
-) -> torch.Tensor:
-    """`rates` after the rows' verify outcomes: for each `verified` row whose
-    last drafts came from the memory (`route_state[slot] = (match, live
-    drafts)`), a geometric trial per accepted draft and one for the
-    rejection."""
-    match = route_state[row_slots, 0].to(torch.int64)
-    live = route_state[row_slots, 1]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(rates, calibration)` after the rows' verify outcomes (`accepted`
+    drafts of the `verified` rows). A row whose last drafts came from the
+    memory adds a geometric trial per accepted draft and one for the
+    rejection to its match length's rate; one from the drafter adds each
+    draft it saw the outcome of to its position and bucket."""
+    state = route_state[row_slots]
+    match = state[:, 0].to(torch.int64)
+    live = state[:, 1]
     took = torch.minimum(accepted, live).to(torch.float32)
     trials = took + (accepted < live).to(torch.float32)
     use = (verified & (match > 0)).to(torch.float32)
     sums = torch.stack([took * use, trials * use], dim=1)
     index = torch.clamp(match, max=NUM_RATES - 1)
-    added = torch.zeros_like(rates).index_add(0, index, sums)
-    any_new = (added[:, 1] > 0).unsqueeze(1)
     prior = torch.tensor(PRIOR, dtype=rates.dtype, device=rates.device)
-    decayed = DECAY * rates + (1 - DECAY) * prior
-    return torch.where(any_new, decayed + added, rates)
+    rates = _accumulate(rates, index, sums, prior)
+    buckets = state[:, _STATE:].to(torch.int64)  # [rows, K]
+    k = buckets.shape[1]
+    j = torch.arange(k, device=buckets.device).unsqueeze(0)
+    seen = verified.unsqueeze(1) & (buckets >= 0) & (j <= accepted.unsqueeze(1))
+    ok = seen & (j < accepted.unsqueeze(1))
+    sums = torch.stack([ok, seen], dim=-1).to(torch.float32).reshape(-1, 2)
+    index = (j * NUM_BUCKETS + torch.clamp(buckets, min=0)).reshape(-1)
+    flat = calibration[:k].reshape(-1, 2)
+    flat_prior = initial_calibration(k, calibration.device).reshape(-1, 2)
+    flat = _accumulate(flat, index, sums, flat_prior)
+    calibration = torch.cat([flat.view(k, NUM_BUCKETS, 2), calibration[k:]])
+    return rates, calibration
+
+
+def _accumulate(
+    sums: torch.Tensor, index: torch.Tensor, added: torch.Tensor, prior: torch.Tensor
+) -> torch.Tensor:
+    """`[n, 2]` running sums with `added` (`[m, 2]`) at `index` (`[m]`);
+    each entry that gains trials first decays towards `prior`."""
+    new = torch.zeros_like(sums).index_add(0, index, added)
+    gained = new[:, 1:] > 0
+    decayed = DECAY * sums + (1 - DECAY) * prior
+    return torch.where(gained, decayed + new, sums)
 
 
 def route(
@@ -195,23 +262,27 @@ def route(
     match: torch.Tensor,
     valid: torch.Tensor,
     rates: torch.Tensor,
+    calibration: torch.Tensor,
     *,
     skip_below: torch.Tensor,
     skipped_token: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """`(drafts [rows, K], match used [rows], live drafts [rows])`.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(drafts [rows, K], route state [rows, 2 + K])`.
 
     `drafts` `[rows, K]` holds the drafter's first `D = probs.shape[1]`
     drafts, `probs` `[rows, D]` their probabilities; `tokens`, `match` and
     `valid` are `lookup`'s. Each row takes the route with the longer expected
     accepted length, and the drafts whose survival is below `skip_below`
-    become `skipped_token`."""
+    become `skipped_token`. The state is `initial_route_state`'s row for the
+    next step's `calibrate`."""
     rows, k = drafts.shape
     d = probs.shape[1]
     device = drafts.device
-    survival_d = torch.cumprod(probs.float(), dim=1)
+    survival_d = torch.cumprod(calibrated(calibration, probs.float()), dim=1)
+    buckets = _buckets(probs.float())
     if d < k:
         survival_d = torch.nn.functional.pad(survival_d, (0, k - d))
+        buckets = torch.nn.functional.pad(buckets, (0, k - d), value=-1)
     rate = rates[:, 0] / rates[:, 1]
     q = rate[torch.clamp(match.to(torch.int64), max=NUM_RATES - 1)].unsqueeze(1)
     j = torch.arange(1, k + 1, device=device).unsqueeze(0)
@@ -222,4 +293,7 @@ def route(
     keep = survival >= skip_below
     out = torch.where(keep, out, skipped_token)
     live = keep.sum(dim=1, dtype=torch.int32)
-    return out, torch.where(memory, match, 0), live
+    seen = keep & ~memory.unsqueeze(1)
+    state = [torch.where(memory, match, 0).unsqueeze(1), live.unsqueeze(1)]
+    state.append(torch.where(seen, buckets, -1))
+    return out, torch.cat(state, dim=1).to(torch.int32)
