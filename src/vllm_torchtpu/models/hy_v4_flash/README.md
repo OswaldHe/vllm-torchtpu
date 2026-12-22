@@ -241,8 +241,9 @@ vllm serve tencent/Hy4-flash-FP8 ... \
   --speculative-config '{"num_speculative_tokens": 5, "method": "dfly"}'
 ```
 
-`num_speculative_tokens` is `dfly_block_size - 1` = 5, or left out. Each
-step:
+`num_speculative_tokens` is `dfly_block_size - 1` = 5 (or left out) up to
+13 ([Longer windows and draft skipping](#longer-windows-and-draft-skipping)).
+Each step:
 
 - The target verifies each request's last sampled token and its five
   drafts in one forward, and the rejection sampler keeps the drafts before
@@ -325,6 +326,44 @@ above): ARC-Challenge 96.8, U-MATH 75.2 (80.3 rejudged), MMLU-Pro 83.1
 micro / 82.7 macro, against 96.8, 76.2 (80.7) and 83.1 micro without
 speculation at commit `fb3a7a39`. Across those evals the drafts averaged
 3.7 tokens a step.
+
+### Longer windows and draft skipping
+
+`num_speculative_tokens` above 5 extends the drafter's block past its
+trained length with more mask slots. With `TPU_HY4_DFLY_SKIP_DRAFTS=1`, each
+draft carries a survival estimate learned online from the verify outcomes
+(by position and softmax bucket), and the drafts whose survival is below
+`TPU_HY4_DFLY_SKIP_BELOW` become a mask token that the MoE layers skip; 0
+adapts the threshold to each step's requests and expected tokens.
+`TPU_HY4_DFLY_MEMORY=1` adds a per-request token memory searched on the
+SparseCores, whose continuations of the request's own text can fill the
+window past the drafter's drafts (`TPU_HY4_DFLY_DRAFTER_DRAFTS`).
+
+Measured on 2026-12-22 at commit `1412a6b0` against the plain 5-draft
+configuration, on prompts none of these settings were tuned on: HumanEval
+100-163, no_robots Coding, Extract (asked for JSON) and Generation prompts,
+and Spec-Bench's first turns; greedy, `no_think`, up to 1,024 tokens; median
+TPOT, paired per request.
+
+| Prompts | `num_speculative_tokens: 7` + skip (adaptive), c1 / c8 | `13` + skip + memory, c1 / c8 |
+| :--- | ---: | ---: |
+| HumanEval (the answer repeats the prompt's function) | -12 % / -11 % | -24 % / -15 % |
+| no_robots Coding, Extract as JSON | -2 to -6 % / -4 to -7 % | -6 to -1 % / +4 to +6 % |
+| no_robots Generation | 0 to +1 % / -7 % | +3 % / +6 % |
+| Spec-Bench, 6 groups | 0 to -4 % / -1 to -6 % | -2 to +2 % / +4 to +12 % |
+
+Seven drafts with adaptive skipping were never slower than the default
+beyond run noise, and their greedy outputs at concurrency 1 were the
+default's on every prompt. Thirteen-token windows with the memory (and
+`TPU_HY4_DFLY_DRAFTER_DRAFTS=7`) win only where the output repeats the
+prompt verbatim: elsewhere they accept at most 6 % more tokens a step than
+seven drafts, while each step at concurrency 8 costs about 12 % more; at
+seven drafts the memory adds no acceptance. For general serving:
+
+```bash
+TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 vllm serve tencent/Hy4-flash-FP8 ... \
+  --speculative-config '{"num_speculative_tokens": 7, "method": "dfly"}'
+```
 
 ## Limitations
 
