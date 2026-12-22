@@ -66,6 +66,8 @@ def test_lookup_matches_the_host_search(seed, row_len, tail):
         if i % 2 and anchors[i] > 2 * tail:
             start = int(rng.integers(0, anchors[i] - tail))
             tails[i] = history[slot, start : start + tail]
+    # Each query continues the text with its own number of tail tokens.
+    used = rng.integers(0, tail + 1, size=rows).astype(np.int32)
     tokens, match, valid = token_memory_sc.token_memory_lookup(
         jnp.asarray(history),
         jnp.asarray(slot_ids, jnp.int32),
@@ -75,10 +77,11 @@ def test_lookup_matches_the_host_search(seed, row_len, tail):
         length=LENGTH,
         sc_info=info,
         tail=jnp.asarray(tails) if tail else None,
+        tail_len=jnp.asarray(used) if tail else None,
     )
     tokens, match, valid = map(np.asarray, (tokens, match, valid))
     for i, slot in enumerate(slot_ids):
-        want, n, count = _reference(history[slot], anchors[i], tails[i])
+        want, n, count = _reference(history[slot], anchors[i], tails[i][: used[i]])
         assert (int(match[i]), int(valid[i])) == (n, count), i
         assert tokens[i, :count].tolist() == want, i
 
