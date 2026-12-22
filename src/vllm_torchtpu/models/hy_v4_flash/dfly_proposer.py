@@ -132,8 +132,6 @@ class DFlyProposer(DFlashProposer):
         # Draft counts after which the memory may continue the drafts.
         self._splice_points: tuple[int, ...] = ()
         self._history: torch.Tensor | None = None
-        # With the memory, the n-gram table over all requests' texts.
-        self._table: torch.Tensor | None = None
         # Each request's own memory outcomes (with the memory).
         self._local: torch.Tensor | None = None
         self._rates = self._calibration = self._route_state = torch.empty(0)
@@ -185,6 +183,15 @@ class DFlyProposer(DFlashProposer):
             self.skipped_draft_token_id = self.mask_token_id
             num_drafts = self.speculative_config.num_speculative_tokens
             self._drafter_drafts = self.block_size - 1
+            # Per request slot (and a scratch slot for padding rows): the
+            # route state and, with the memory, the request's tokens.
+            slots = self.vllm_config.scheduler_config.max_num_seqs
+            self._slots = dfly_memory.SlotTable(slots)
+            self._rates = dfly_memory.initial_rates(device)
+            self._calibration = dfly_memory.initial_calibration(num_drafts, device)
+            self._route_state = dfly_memory.initial_route_state(
+                slots + 1, num_drafts, device
+            )
             if envs.TPU_HY4_DFLY_MEMORY:
                 self._splice_points = dfly_memory.splice_points(
                     self._drafter_drafts, num_drafts, MEMORY_MAX_N
@@ -200,7 +207,15 @@ class DFlyProposer(DFlashProposer):
                             num_drafts - min(self._splice_points),
                             self._drafter_drafts,
                         )
-            self.reset_routing()
+                # Rows of whole SparseCore scan chunks.
+                width = -(-self._max_model_len // CHUNK) * CHUNK
+                self._history = torch.full(
+                    (slots + 1, width),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                self._local = dfly_memory.initial_local_rates(slots + 1, device)
         target_layers = target_model.model.layers
         registered = self.vllm_config.compilation_config.static_forward_context
         names = []
@@ -221,35 +236,6 @@ class DFlyProposer(DFlashProposer):
             target_layers[index].self_attn.selection_snapshot
             for index in self.settings.index_layers
         )
-
-    def reset_routing(self) -> None:
-        """The route state, the learned rates and the token memory as at
-        start. Per request slot (and a scratch slot for padding rows): the
-        route state and, with the memory, the request's tokens. The
-        warm-up's steps (`HYV4FlashHooks.after_warmup`) leave their
-        synthetic tokens and outcomes behind, which differ between the
-        tensor-parallel ranks: every rank must draft alike. Without draft
-        skipping (`load_model`), nothing routes."""
-        if not envs.TPU_HY4_DFLY_SKIP_DRAFTS:
-            return
-        device = self.runner.device
-        num_drafts = self.speculative_config.num_speculative_tokens
-        slots = self.vllm_config.scheduler_config.max_num_seqs
-        self._slots = dfly_memory.SlotTable(slots)
-        self._row_slots = ((), torch.empty(0))
-        self._rates = dfly_memory.initial_rates(device)
-        self._calibration = dfly_memory.initial_calibration(num_drafts, device)
-        self._route_state = dfly_memory.initial_route_state(
-            slots + 1, num_drafts, device
-        )
-        if envs.TPU_HY4_DFLY_MEMORY:
-            # Rows of whole SparseCore scan chunks.
-            width = -(-self._max_model_len // CHUNK) * CHUNK
-            self._history = torch.full(
-                (slots + 1, width), -1, dtype=torch.int32, device=device
-            )
-            self._local = dfly_memory.initial_local_rates(slots + 1, device)
-            self._table = dfly_memory.initial_table(MEMORY_MIN_N, MEMORY_MAX_N, device)
 
     def _draft_request_distribution(self, num_reqs: int) -> list[int]:
         # Every request is one verify-length block: the MLA kernel's verify
@@ -349,8 +335,8 @@ class DFlyProposer(DFlashProposer):
     ) -> tuple[torch.Tensor, ...]:
         """The drafter program's inputs for routing and skipping: the skip
         threshold, the token memory's history (or None), the learned rates,
-        the per-slot route state, each row's slot and the n-gram table (or
-        None), after this step's memory writes and calibration."""
+        the per-slot route state and each row's slot, after this step's
+        memory writes and calibration."""
         assert self._skip_below is not None and self._slots is not None
         block, padded_len = args[-2], args[-1]
         rows = padded_len // block
@@ -382,7 +368,6 @@ class DFlyProposer(DFlashProposer):
             lengths = self._zero_draft_lengths(chunk.num_reqs)
         out = _tpu_memory_write(
             self._history,
-            self._table,
             self._rates,
             self._calibration,
             self._local,
@@ -400,9 +385,8 @@ class DFlyProposer(DFlashProposer):
             next_tokens,
             lengths,
             block,
-            self.speculative_config.num_speculative_tokens,
         )
-        self._history, self._table, self._rates, self._calibration, self._local = out
+        self._history, self._rates, self._calibration, self._local = out
         return (
             self._skip_below,
             self._history,
@@ -411,7 +395,6 @@ class DFlyProposer(DFlashProposer):
             self._local,
             self._route_state,
             row_slots,
-            self._table,
         )
 
     def _draft(
@@ -471,26 +454,19 @@ class DFlyProposer(DFlashProposer):
         the token memory's and skipped (`dfly_memory.route`), and the new
         route state. The memory's search at the anchor runs first: on the
         SparseCores it overlaps the drafter's forward; its continuation of the
-        drafts (the splice) follows them. Both also look the n-gram table
-        over all requests' texts up; the route weighs every continuation
-        found, of the anchor or of the drafts from a splice point, against
-        the drafter's drafts."""
+        drafts (the splice) follows them."""
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
         if route is None:
             out = draft(input_ids, positions, hidden, words)
             return draft.draft_tokens(out, bonus)
         k = self.speculative_config.num_speculative_tokens
-        skip_below, history, rates, calibration, local, state, slots, table = route
+        skip_below, history, rates, calibration, local, state, slots = route
         rows, block = bonus.shape[0], self.block_size
         anchor = positions[: rows * block].view(rows, block)[:, 0]
         if history is None:
             zeros = torch.zeros(rows, dtype=torch.int32, device=bonus.device)
             proposals = (zeros.new_zeros((rows, k)), zeros, zeros)
-            from_table = proposals
         else:
-            assert table is not None
-            # The request's own text (on the SparseCores), and the n-gram
-            # table over all requests' texts.
             proposals = dfly_memory.lookup(
                 history,
                 slots,
@@ -500,72 +476,28 @@ class DFlyProposer(DFlashProposer):
                 length=k,
                 sc_op=self._memory_sc,
             )
-            from_table = dfly_memory.table_lookup(
-                history,
-                table,
-                dfly_memory.text_windows(history, slots, anchor, MEMORY_MAX_N),
-                slots,
-                min_n=MEMORY_MIN_N,
-                length=k,
-            )
         out = draft(input_ids, positions, hidden, words)
         drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)
-        splice, points = None, ()
-        if history is not None:
-            assert table is not None
-            # The route's candidates after the drafter's first `points[i]`
-            # drafts: the table's continuation of the anchor (0 drafts), and
-            # the own text's and the table's continuations of the drafts from
-            # each splice point, one query per row and point: after the
-            # forward, on the SparseCores where they are.
-            candidates, points = [from_table], (0,)
-            n = len(self._splice_points)
-            if n:
-                used = torch.tensor(
-                    self._splice_points, dtype=torch.int32, device=drafts.device
-                ).repeat_interleave(rows)
-                length = k - min(self._splice_points)
-                own = dfly_memory.lookup(
-                    history,
-                    slots.repeat(n),
-                    anchor.repeat(n),
-                    min_n=MEMORY_MIN_N,
-                    max_n=MEMORY_MAX_N,
-                    length=length,
-                    sc_op=self._splice_sc,
-                    tail=drafts.repeat(n, 1),
-                    tail_len=used,
-                )
-                window = dfly_memory.text_windows(
-                    history,
-                    slots.repeat(n),
-                    anchor.repeat(n),
-                    MEMORY_MAX_N,
-                    drafts.repeat(n, 1),
-                    used,
-                )
-                shared = dfly_memory.table_lookup(
-                    history,
-                    table,
-                    window,
-                    slots.repeat(n),
-                    min_n=MEMORY_MIN_N,
-                    length=length,
-                )
-                for i, point in enumerate(self._splice_points):
-                    part = slice(i * rows, (i + 1) * rows)
-                    candidates += [
-                        tuple(x[part] for x in own),
-                        tuple(x[part] for x in shared),
-                    ]
-                    points += (point, point)
-            splice = (
-                torch.stack(
-                    [F.pad(c[0], (0, k - c[0].shape[1])) for c in candidates], 1
-                ),
-                torch.stack([c[1].to(torch.int32) for c in candidates], 1),
-                torch.stack([c[2].to(torch.int32) for c in candidates], 1),
+        splice, points = None, self._splice_points
+        if history is not None and points:
+            # The memory's continuations of the drafts from each splice
+            # point, one query per row and point: after the forward, on the
+            # SparseCores where they are.
+            n = len(points)
+            used = torch.tensor(points, dtype=torch.int32, device=drafts.device)
+            found = dfly_memory.lookup(
+                history,
+                slots.repeat(n),
+                anchor.repeat(n),
+                min_n=MEMORY_MIN_N,
+                max_n=MEMORY_MAX_N,
+                length=k - min(points),
+                sc_op=self._splice_sc,
+                tail=drafts.repeat(n, 1),
+                tail_len=used.repeat_interleave(rows),
             )
+            splice = tuple(x.view(n, rows, -1).transpose(0, 1) for x in found)
+            splice = (splice[0], splice[1][..., 0], splice[2][..., 0])
         drafts = F.pad(drafts, (0, k - drafts.shape[1]))
         drafts, new_state = dfly_memory.route(
             drafts,
@@ -624,7 +556,6 @@ class DFlyProposer(DFlashProposer):
                 self._local,
                 self._route_state,
                 torch.full((rows,), scratch, dtype=torch.int32, device=device),
-                self._table,
             )
         tokens = self._draft(
             metadata,
@@ -778,7 +709,6 @@ def _tpu_clear_rows(
 @tpu_compile
 def _tpu_memory_write(
     history: torch.Tensor | None,
-    table: torch.Tensor | None,
     rates: torch.Tensor,
     calibration: torch.Tensor,
     local: torch.Tensor | None,
@@ -794,20 +724,11 @@ def _tpu_memory_write(
     next_tokens: torch.Tensor | None,
     draft_lengths: torch.Tensor,
     block_size: int,
-    num_drafts: int,
-) -> tuple[
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor | None,
-]:
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The routing state after a target forward (`dfly_memory`): the rates,
     calibration and requests' own memory rates (`local`, with the memory)
     updated with the step's verify outcomes, and with a token `history` the
-    step's tokens and each block's bonus written, its `num_drafts` rejected
-    drafts erased, and the n-gram `table` given the n-grams ending at the
-    step's verified tokens."""
+    step's tokens and each block's bonus written."""
     rows = bonus.shape[0]
     scratch = route_state.shape[0] - 1
     slots = torch.where(active, row_slots, scratch)
@@ -819,30 +740,15 @@ def _tpu_memory_write(
         rates, calibration, local = dfly_memory.calibrate(
             rates, calibration, route_state, slots, truth, known, verified, local
         )
-    if history is None or table is None:
-        return history, table, rates, calibration, local
+    if history is None:
+        return history, rates, calibration, local
     # The blocks' positions run to the token bucket, past the last block.
     anchor = block_positions[: rows * block_size].view(rows, block_size)[:, 0]
     history = dfly_memory.write_tokens(
         history, row_slots, input_ids, position_ids, query_start_loc, num_reqs
     )
-    history = dfly_memory.write_bonus(history, slots, anchor, bonus, num_drafts)
-    # The step's tokens before their block's anchor are verified (accepted
-    # drafts and prompt); the anchor's bonus is next step's first token.
-    slot, pos, row = dfly_memory.token_slots(
-        history,
-        row_slots,
-        position_ids[: input_ids.shape[0]],
-        query_start_loc,
-        num_reqs,
-    )
-    row = row.to(torch.int64)
-    ends = torch.cat([anchor, anchor.new_zeros(1)])[row]
-    keep = (row < rows) & (pos < ends) & active[torch.clamp(row, max=rows - 1)]
-    table = dfly_memory.insert_ngrams(
-        table, history, slot, pos, keep, min_n=MEMORY_MIN_N
-    )
-    return history, table, rates, calibration, local
+    history = dfly_memory.write_bonus(history, slots, anchor, bonus)
+    return history, rates, calibration, local
 
 
 @tpu_compile
