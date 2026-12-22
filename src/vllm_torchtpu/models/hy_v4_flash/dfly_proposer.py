@@ -654,7 +654,8 @@ def _tpu_memory_step(
     rows = bonus.shape[0]
     scratch = history.shape[0] - 1
     slots = torch.where(active, row_slots, scratch)
-    anchor = block_positions.view(rows, block_size)[:, 0]
+    # The blocks' positions run to the token bucket, past the last block.
+    anchor = block_positions[: rows * block_size].view(rows, block_size)[:, 0]
     history = dfly_memory.write_tokens(
         history, row_slots, input_ids, position_ids, query_start_loc, num_reqs
     )
