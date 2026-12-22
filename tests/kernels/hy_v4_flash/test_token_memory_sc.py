@@ -26,13 +26,15 @@ pytestmark = pytest.mark.tpu_test
 MIN_N, MAX_N, LENGTH = 2, 8, 13
 
 
-def _reference(row, anchor):
+def _reference(row, anchor, tail=()):
     """(tokens, match, valid): the continuation after the latest earlier end
-    of the longest suffix (MIN_N..MAX_N tokens) ending at `anchor`."""
+    (before `anchor`) of the longest suffix (MIN_N..MAX_N tokens) of the
+    row's text up to `anchor` followed by `tail`."""
+    text = list(row[: anchor + 1]) + list(tail)
     for n in range(MAX_N, MIN_N - 1, -1):
-        if anchor + 1 < n:
+        if len(text) < n:
             continue
-        key = list(row[anchor - n + 1 : anchor + 1])
+        key = text[-n:]
         for end in range(anchor - 1, n - 2, -1):
             if list(row[end - n + 1 : end + 1]) == key:
                 valid = min(anchor - end, LENGTH)
@@ -40,9 +42,10 @@ def _reference(row, anchor):
     return [], 0, 0
 
 
+@pytest.mark.parametrize("tail", [0, 7])
 @pytest.mark.parametrize("seed", range(4))
 @pytest.mark.parametrize("row_len", [token_memory_sc.CHUNK, 3 * token_memory_sc.CHUNK])
-def test_lookup_matches_the_host_search(seed, row_len):
+def test_lookup_matches_the_host_search(seed, row_len, tail):
     info = get_sparse_core_info()
     if info is None:
         pytest.skip("needs a SparseCore")
@@ -56,6 +59,13 @@ def test_lookup_matches_the_host_search(seed, row_len):
         n = [1, 5, 300, row_len // 2 + 7, row_len][i % 5]
         history[slot, :n] = rng.integers(0, 3 + i % 4, size=n)
         anchors.append(n - 1)
+    # Tails continuing the text: random, or copied from after an earlier
+    # position so that long suffixes recur.
+    tails = rng.integers(0, 4, size=(rows, tail)).astype(np.int32)
+    for i, slot in enumerate(slot_ids):
+        if i % 2 and anchors[i] > 2 * tail:
+            start = int(rng.integers(0, anchors[i] - tail))
+            tails[i] = history[slot, start : start + tail]
     tokens, match, valid = token_memory_sc.token_memory_lookup(
         jnp.asarray(history),
         jnp.asarray(slot_ids, jnp.int32),
@@ -64,10 +74,11 @@ def test_lookup_matches_the_host_search(seed, row_len):
         max_n=MAX_N,
         length=LENGTH,
         sc_info=info,
+        tail=jnp.asarray(tails) if tail else None,
     )
     tokens, match, valid = map(np.asarray, (tokens, match, valid))
     for i, slot in enumerate(slot_ids):
-        want, n, count = _reference(history[slot], anchors[i])
+        want, n, count = _reference(history[slot], anchors[i], tails[i])
         assert (int(match[i]), int(valid[i])) == (n, count), i
         assert tokens[i, :count].tolist() == want, i
 

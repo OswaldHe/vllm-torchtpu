@@ -27,7 +27,9 @@ chunks copied from HBM: for a vector of `lanes` candidate ends `e`, `max_n`
 indexed loads from the chunk compare positions `e - k` with the suffix's
 `k`-th last token, and a running maximum keeps `match * 2**shift + e` (the
 longest match, then the latest end). Its continuation's tokens come from one
-more copy. The call holds no TensorCore work, so XLA runs it while the
+more copy. With a `tail` of tokens after the anchor (a drafter's drafts),
+the suffix is that of the anchor's text continued by them: the memory's
+continuation of the drafts. The call holds no TensorCore work, so XLA runs it while the
 TensorCore computes the drafter's forward
 (`--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true`), and
 the route that reads its result comes after.
@@ -55,10 +57,10 @@ _TILE = 128
 
 
 def _kernel(
-    meta_hbm,  # [R * lanes] int32: each request's row and anchor
+    meta_hbm,  # [R * M] int32: each request's row, anchor and tail
     history_hbm,  # [S, L] int32
     out_hbm,  # [R * width] int32: tokens, then (match, valid)
-    meta_v,  # [lanes]
+    meta_v,  # [M], M a multiple of lanes
     chunk_v,  # [_TILE + CHUNK]: `_TILE` positions before the chunk, then it
     window_v,  # [W]: `_TILE` tiles holding a suffix or a continuation
     out_v,  # [width]
@@ -72,6 +74,7 @@ def _kernel(
     workers: int,
     num_cores: int,
     shift: int,
+    tail: int,
 ):
     tokens_width = out_v.shape[0] - lanes
     last = window_v.shape[0] - 1
@@ -97,17 +100,23 @@ def _kernel(
     @pl.loop(0, (rows - wid + workers - 1) // workers)
     def _(it):
         r = wid + it * workers
-        at = pl.multiple_of(r * lanes, lanes)
-        pltpu.sync_copy(meta_hbm.at[pl.ds(at, lanes)], meta_v)
+        meta_w = meta_v.shape[0]
+        at = pl.multiple_of(r * meta_w, lanes)
+        pltpu.sync_copy(meta_hbm.at[pl.ds(at, meta_w)], meta_v)
         slot, anchor = scalar(meta_v, 0), scalar(meta_v, 1)
-        # The suffix ending at the anchor, its k-th last token in `suffix[k]`
-        # (-2, matching nothing, before the row's start).
+        # The suffix ending at the anchor and then the `tail` tokens after
+        # it, its k-th last token in `suffix[k]` (-2, matching nothing,
+        # before the row's start).
         off = load_window(slot, anchor - (max_n - 1))
         suffix = []
         for k in range(max_n):
-            at = jnp.clip(off + max_n - 1 - k, 0, last)
+            if k < tail:
+                token = jnp.broadcast_to(scalar(meta_v, 2 + tail - 1 - k), (lanes,))
+                suffix.append(token)
+                continue
+            at = jnp.clip(off + max_n - 1 - (k - tail), 0, last)
             token = plsc.load_gather(window_v, [jnp.broadcast_to(at, (lanes,))])
-            suffix.append(jnp.where(anchor - k >= 0, token, -2))
+            suffix.append(jnp.where(anchor - (k - tail) >= 0, token, -2))
 
         def scan_chunk(c, best):
             c0 = c * CHUNK
@@ -175,26 +184,36 @@ def token_memory_lookup(
     max_n: int,
     length: int,
     sc_info,
+    tail: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`(tokens [R, length], match [R], valid [R])`, as
     `dfly_memory.lookup` finds them, for the `[R]` rows `slots` of `history`
-    (`[S, L]` int32, `L` a multiple of `CHUNK`) at `anchors`."""
+    (`[S, L]` int32, `L` a multiple of `CHUNK`) at `anchors`; with `tail`
+    (`[R, T]` int32), for the suffix that the anchor's text continued by the
+    `tail` tokens ends."""
     lanes = sc_info.num_lanes
     num_slots, row_len = history.shape
     rows = slots.shape[0]
-    if row_len % CHUNK or _TILE % lanes or max_n > lanes or lanes < 2:
+    num_tail = 0 if tail is None else tail.shape[1]
+    if row_len % CHUNK or _TILE % lanes or max_n > lanes or num_tail >= max_n:
         raise ValueError(
-            f"token_memory_lookup: rows of {row_len} (a multiple of {CHUNK}) "
-            f"and suffixes up to {lanes} tokens, not {max_n}"
+            f"token_memory_lookup: rows of {row_len} (a multiple of {CHUNK}), "
+            f"suffixes up to {lanes} tokens, not {max_n}, and tails shorter "
+            f"than them, not {num_tail}"
         )
     tokens_width = -(-length // lanes) * lanes
     width = tokens_width + lanes
     window = -(-(_TILE + max(max_n, tokens_width)) // _TILE) * _TILE
     shift = max(row_len - 1, 1).bit_length()
-    starts = jnp.arange(rows, dtype=jnp.int32) * lanes
-    meta = jnp.zeros((rows * lanes,), jnp.int32)
+    # Each request's ints: its row, its anchor, its tail.
+    meta_w = -(-(2 + num_tail) // lanes) * lanes
+    starts = jnp.arange(rows, dtype=jnp.int32) * meta_w
+    meta = jnp.zeros((rows * meta_w,), jnp.int32)
     meta = meta.at[starts].set(slots.astype(jnp.int32))
     meta = meta.at[starts + 1].set(jnp.clip(anchors.astype(jnp.int32), 0, row_len - 1))
+    if num_tail:
+        at = starts[:, None] + 2 + jnp.arange(num_tail, dtype=jnp.int32)
+        meta = meta.at[at.reshape(-1)].set(tail.astype(jnp.int32).reshape(-1))
     out = core_map_helper.kernel(
         functools.partial(
             _kernel,
@@ -207,6 +226,7 @@ def token_memory_lookup(
             workers=sc_info.num_cores * sc_info.num_subcores,
             num_cores=sc_info.num_cores,
             shift=shift,
+            tail=num_tail,
         ),
         out_type=jax.ShapeDtypeStruct((rows * width,), jnp.int32),
         mesh=plsc.VectorSubcoreMesh(
@@ -215,7 +235,7 @@ def token_memory_lookup(
             num_cores=sc_info.num_cores,
         ),
         scratch_types=[
-            pltpu.VMEM((lanes,), jnp.int32),
+            pltpu.VMEM((meta_w,), jnp.int32),
             pltpu.VMEM((_TILE + CHUNK,), jnp.int32),
             pltpu.VMEM((window,), jnp.int32),
             pltpu.VMEM((width,), jnp.int32),
