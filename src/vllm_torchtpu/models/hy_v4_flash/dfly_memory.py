@@ -62,8 +62,11 @@ from torch.tpu import pallas
 from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
-# Match lengths the rates are kept for (index = n; 0 is unused).
+# Match lengths the rates are kept for (index = n; 0 is unused), in a table
+# for the memory's continuations of the anchor and one, after it, for its
+# splices (`SPLICE_RATES`).
 NUM_RATES = 9
+SPLICE_RATES = NUM_RATES
 # Weight of the past in the rates' running sums, per step with outcomes.
 DECAY = 0.995
 # Prior per match length: (accepted, trials), a rate of 0.5 over 4 trials.
@@ -128,15 +131,17 @@ def splice_points(drafts: int, window: int, max_n: int) -> tuple[int, ...]:
 
 
 def initial_rates(device: torch.device) -> torch.Tensor:
-    """`[NUM_RATES, 2]` f32 (accepted, trials) running sums at the prior."""
+    """`[2 * NUM_RATES, 2]` f32 (accepted, trials) running sums at the
+    prior: the anchor's continuations', then the splices'."""
     rates = torch.tensor(PRIOR, dtype=torch.float32, device=device)
-    return rates.expand(NUM_RATES, 2).clone()
+    return rates.expand(2 * NUM_RATES, 2).clone()
 
 
 def initial_local_rates(slots: int, device: torch.device) -> torch.Tensor:
-    """`[slots, NUM_RATES, 2]` f32 (accepted, trials) sums of each request's
-    own memory outcomes, none yet (`clear_rows` resets a slot's)."""
-    return torch.zeros(slots, NUM_RATES, 2, dtype=torch.float32, device=device)
+    """`[slots, 2 * NUM_RATES, 2]` f32 (accepted, trials) sums of each
+    request's own memory outcomes, as `initial_rates` lays them out, none yet
+    (`clear_rows` resets a slot's)."""
+    return torch.zeros(slots, 2 * NUM_RATES, 2, dtype=torch.float32, device=device)
 
 
 def initial_calibration(drafts: int, device: torch.device) -> torch.Tensor:
@@ -378,10 +383,15 @@ def calibrate(
     use_s = (verified & (smatch > 0) & (md[:, 0] >= d[:, 0])).to(torch.float32)
     sums = torch.cat([sums, torch.stack([ms * use_s, trials_s * use_s], dim=1)])
     index = torch.clamp(torch.cat([match, smatch]), max=NUM_RATES - 1)
+    index = (
+        index
+        + torch.arange(2, device=index.device).repeat_interleave(match.shape[0])
+        * SPLICE_RATES
+    )
     prior = torch.tensor(PRIOR, dtype=rates.dtype, device=rates.device)
     rates = _accumulate(rates, index, sums, prior)
     if local is not None:
-        at = row_slots.to(torch.int64).repeat(2) * NUM_RATES + index
+        at = row_slots.to(torch.int64).repeat(2) * local.shape[1] + index
         local = local.view(-1, 2).index_add(0, at, sums).view(local.shape)
     seen = verified.unsqueeze(1) & proposed & reach & (j <= md)
     ok = seen & (j < md)
@@ -425,7 +435,7 @@ def route(
 
     `drafts` `[rows, K]` holds the drafter's first `D = probs.shape[1]`
     drafts, `probs` `[rows, D]` their probabilities; `tokens`, `match` and
-    `valid` are `lookup`'s; `local` `[rows, NUM_RATES, 2]` holds each row's
+    `valid` are `lookup`'s; `local` `[rows, 2 * NUM_RATES, 2]` holds each row's
     request's own memory outcomes; `splice` holds `lookup`'s `(tokens [rows,
     S, >= K - min(splice_points)], match [rows, S], valid [rows, S])` for the
     anchor's text continued by the first `splice_points[i]` drafts. The
@@ -478,7 +488,7 @@ def route(
     for i, point in enumerate(splice_points if splice is not None else ()):
         assert splice is not None and 0 < point <= d
         s_tokens, s_match, s_valid = (x[:, i] for x in splice)
-        qs = _memory_rate(rates, local, s_match).unsqueeze(1)
+        qs = _memory_rate(rates, local, s_match, SPLICE_RATES).unsqueeze(1)
         has = (
             (j >= point)
             & (j < point + s_valid.unsqueeze(1))
@@ -520,11 +530,15 @@ def route(
 
 
 def _memory_rate(
-    rates: torch.Tensor, local: torch.Tensor | None, match: torch.Tensor
+    rates: torch.Tensor,
+    local: torch.Tensor | None,
+    match: torch.Tensor,
+    table: int = 0,
 ) -> torch.Tensor:
-    """`[rows]` acceptance rate of memory proposals of match length `match`:
-    the shared rate, with each request's own outcomes when `local`."""
-    index = torch.clamp(match.to(torch.int64), max=NUM_RATES - 1)
+    """`[rows]` acceptance rate of memory proposals of match length `match`
+    in the rates from row `table` (`SPLICE_RATES`: the splices'): the shared
+    rate, with each request's own outcomes when `local`."""
+    index = torch.clamp(match.to(torch.int64), max=NUM_RATES - 1) + table
     q = (rates[:, 0] / rates[:, 1])[index]
     if local is None:
         return q
