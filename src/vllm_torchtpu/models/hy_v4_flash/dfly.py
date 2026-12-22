@@ -271,19 +271,49 @@ class HYV4FlashDFlyModel(nn.Module):
 
 
 @functools.cache
-def _int8_top_tokens_op(valid: int):
+def _int8_top_tokens_op(valid: int, with_sum: bool = False):
     """`[rows, 2]` f32: each row's largest logit of an int8 lm_head shard and
-    its shard index (`kernels/int8_top_tokens.py`)."""
+    its shard index (`kernels/int8_top_tokens.py`); with `with_sum`, `[rows,
+    3]` with the shard's softmax denominator relative to that logit."""
 
     def run(x: jax.Array, wq: jax.Array, scale: jax.Array) -> jax.Array:
-        val, idx = int8_top_tokens.int8_top_tokens(x, wq, scale, valid=valid)
-        return jnp.concatenate([val, idx.astype(jnp.float32)], axis=1)
+        val, idx, *total = int8_top_tokens.int8_top_tokens(
+            x, wq, scale, valid=valid, with_sum=with_sum
+        )
+        return jnp.concatenate([val, idx.astype(jnp.float32), *total], axis=1)
 
-    op = pallas.jax_op(f"pallas::int8_top_tokens_v{valid}", run)
+    width = 3 if with_sum else 2
+    name = f"pallas::int8_top_tokens_v{valid}" + ("_sum" if with_sum else "")
+    op = pallas.jax_op(name, run)
     op.register_fake(
-        lambda x, wq, scale: x.new_empty((x.shape[0], 2), dtype=torch.float32)
+        lambda x, wq, scale: x.new_empty((x.shape[0], width), dtype=torch.float32)
     )
     return op
+
+
+def _int8_top(
+    head: Any,
+    kernel: Any,
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The argmax token, as `get_top_tokens` finds it (each rank's (value,
+    index) pair, then the first rank with the largest value), and every
+    rank's `[rows, ranks, columns]` int8 `kernel` output, its values less the
+    largest. `head` is the target's lm_head, whose vocabulary shards the
+    kernel's indices count from."""
+    out = kernel(hidden, weight, scale)
+    start = head.shard_indices.org_vocab_start_index
+    out = torch.cat([out[:, :1], out[:, 1:2] + start, out[:, 2:]], dim=-1)
+    width = out.shape[1]
+    if head.tp_size > 1:
+        out = tensor_model_parallel_all_gather(out, dim=-1)
+    out = out.view(hidden.shape[0], head.tp_size, width)
+    rank = out[:, :, 0].argmax(dim=-1, keepdim=True)
+    tokens = out[:, :, 1].gather(dim=-1, index=rank).squeeze(-1).to(torch.int64)
+    top = out[:, :, 0].gather(dim=-1, index=rank)
+    return tokens, torch.cat([out[..., :1] - top.unsqueeze(-1), out[..., 1:]], -1)
 
 
 class HYV4FlashDFlyForCausalLM(nn.Module):
@@ -299,6 +329,7 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         )
         self._target: HYV4FlashForCausalLM | None = None
         self._int8_head: Any = None
+        self._int8_head_sum: Any = None
 
     def bind_target(self, target: HYV4FlashForCausalLM) -> None:
         # Not a submodule: the target's weights stay out of the draft's.
@@ -334,6 +365,7 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         self.register_buffer("head_int8", wq, persistent=False)
         self.register_buffer("head_scale", scale[None, :], persistent=False)
         self._int8_head = _int8_top_tokens_op(valid)
+        self._int8_head_sum = _int8_top_tokens_op(valid, with_sum=True)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self._target is not None, "bind_target first"
@@ -352,18 +384,23 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         assert target is not None, "bind_target first"
         if self._int8_head is None:
             return target.logits_processor.get_top_tokens(target.lm_head, hidden)
-        # As `get_top_tokens`: each rank's (value, index) pair, then the
-        # first rank with the largest value.
-        head = target.lm_head
-        pair = self._int8_head(hidden, self.head_int8, self.head_scale)
-        start = head.shard_indices.org_vocab_start_index
-        pair = torch.stack([pair[:, 0], pair[:, 1] + start], dim=-1)
-        if head.tp_size == 1:
-            return pair[:, 1].to(torch.int64)
-        gathered = tensor_model_parallel_all_gather(pair, dim=-1)
-        gathered = gathered.view(hidden.shape[0], head.tp_size, 2)
-        rank = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
-        return gathered[:, :, 1].gather(dim=-1, index=rank).squeeze(-1).to(torch.int64)
+        kernel = self._int8_head
+        return _int8_top(
+            target.lm_head, kernel, hidden, self.head_int8, self.head_scale
+        )[0]
+
+    def top_tokens_and_probs(
+        self, hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`top_tokens` and each token's softmax probability, both from the
+        int8 head."""
+        assert self._int8_head_sum is not None, "needs TPU_HY4_DFLY_INT8_HEAD"
+        head = cast(Any, self._target).lm_head
+        kernel = self._int8_head_sum
+        tokens, best = _int8_top(head, kernel, hidden, self.head_int8, self.head_scale)
+        # Each rank's denominator, rescaled to the best rank's logit: the
+        # best token's exp is 1 of the sum.
+        return tokens, 1.0 / (best[..., 2] * torch.exp(best[..., 0])).sum(dim=-1)
 
     def forward(
         self,
@@ -389,6 +426,24 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
             previous = self.top_tokens(corrected)
             drafts.append(previous)
         return torch.stack(drafts, dim=1)
+
+    def draft_tokens_and_probs(
+        self, hidden: torch.Tensor, bonus: torch.Tensor, count: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The first `count` of `draft_tokens`' drafts and their softmax
+        probabilities, both `[R, count]`."""
+        block = self.model.block_size
+        slots = hidden[: bonus.shape[0] * block].unflatten(0, (-1, block))
+        previous = bonus
+        drafts, probs = [], []
+        for k in range(1, count + 1):
+            corrected = self.model.hidden_correction(
+                slots[:, k], self.embed_input_ids(previous)
+            )
+            previous, prob = self.top_tokens_and_probs(corrected)
+            drafts.append(previous)
+            probs.append(prob)
+        return torch.stack(drafts, dim=1), torch.stack(probs, dim=1)
 
     @staticmethod
     def is_unused_checkpoint_weight(name: str) -> bool:

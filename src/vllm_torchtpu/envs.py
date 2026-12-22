@@ -128,6 +128,10 @@ if TYPE_CHECKING:
     TPU_HY4_DSA_SC_COMPACT: str = "2"
     TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS: int = 32
     TPU_HY4_DFLY_INT8_HEAD: bool = True
+    TPU_HY4_DFLY_SKIP_DRAFTS: bool = False
+    TPU_HY4_DFLY_SKIP_BELOW: float = 0.15
+    TPU_HY4_DFLY_DRAFTER_DRAFTS: int = 0
+    TPU_HY4_DFLY_MEMORY: bool = False
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
@@ -991,6 +995,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the lm_head shard (kernels/int8_top_tokens.py): half the bytes of bf16.
     # Drafts only; the target verifies them with its bf16 lm_head.
     "TPU_HY4_DFLY_INT8_HEAD": env_bool("TPU_HY4_DFLY_INT8_HEAD", default=True),
+    # Hy4-Flash's DFly drafter marks each draft whose survival (its
+    # estimated chance of acceptance with every earlier draft's: the product
+    # of their softmax probabilities) is below TPU_HY4_DFLY_SKIP_BELOW as
+    # skipped: the target's MoE routes it nowhere and the sampler verifies no
+    # draft from there on (models/hy_v4_flash/dfly_memory.py). Needs
+    # TPU_HY4_DFLY_INT8_HEAD.
+    "TPU_HY4_DFLY_SKIP_DRAFTS": env_bool("TPU_HY4_DFLY_SKIP_DRAFTS", default=False),
+    # The survival TPU_HY4_DFLY_SKIP_DRAFTS skips below. A device value: a new
+    # one compiles nothing.
+    "TPU_HY4_DFLY_SKIP_BELOW": env_nonnegative_float("TPU_HY4_DFLY_SKIP_BELOW", 0.15),
+    # With TPU_HY4_DFLY_SKIP_DRAFTS, how many drafts the drafter proposes
+    # (0: all); the token memory's drafts may run longer.
+    "TPU_HY4_DFLY_DRAFTER_DRAFTS": env_nonnegative_int(
+        "TPU_HY4_DFLY_DRAFTER_DRAFTS", 0
+    ),
+    # With TPU_HY4_DFLY_SKIP_DRAFTS, a device memory of each request's tokens
+    # proposes the continuation of the longest earlier match of its last
+    # tokens wherever that is expected to outlast the drafter's drafts
+    # (models/hy_v4_flash/dfly_memory.py).
+    "TPU_HY4_DFLY_MEMORY": env_bool("TPU_HY4_DFLY_MEMORY", default=False),
     # Hy4-Flash verifies the drafts of plain-temperature requests from the
     # lm_head's vocab shards (models/hy_v4_flash/vocab_verify.py) instead of
     # all-gathering each verify chunk's logits for the rejection sampler.
