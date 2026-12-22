@@ -1006,7 +1006,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one compiles nothing.
     "TPU_HY4_DFLY_SKIP_BELOW": env_nonnegative_float("TPU_HY4_DFLY_SKIP_BELOW", 0.15),
     # With TPU_HY4_DFLY_SKIP_DRAFTS, how many drafts the drafter proposes
-    # (0: all); the token memory's drafts may run longer.
+    # (0 or more than num_speculative_tokens: all), and so the mask slots of
+    # its draft blocks; the token memory's drafts may fill the rest of a
+    # verify window.
     "TPU_HY4_DFLY_DRAFTER_DRAFTS": env_nonnegative_int(
         "TPU_HY4_DFLY_DRAFTER_DRAFTS", 0
     ),

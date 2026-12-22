@@ -130,6 +130,15 @@ class DFlyProposer(DFlashProposer):
         self._slots: dfly_memory.SlotTable | None = None
         self._row_slots: tuple[tuple[int, ...], torch.Tensor] = ((), torch.empty(0))
 
+    def _query_block_size(self, K: int) -> int:
+        """1 anchor + a mask slot per draft the drafter proposes: K, or with
+        draft skipping `TPU_HY4_DFLY_DRAFTER_DRAFTS`, whose later slots in
+        the verify window only the token memory fills."""
+        drafts = (
+            envs.TPU_HY4_DFLY_DRAFTER_DRAFTS if envs.TPU_HY4_DFLY_SKIP_DRAFTS else 0
+        )
+        return min(K, drafts or K) + 1
+
     def load_model(self, target_model: Any) -> None:
         """Load the draft and tie each draft layer to its target layers."""
         if self.runner.most_model_len is not None:
@@ -161,12 +170,7 @@ class DFlyProposer(DFlashProposer):
             target_model.model.skipped_draft_token_id = self.mask_token_id
             self.skipped_draft_token_id = self.mask_token_id
             num_drafts = self.speculative_config.num_speculative_tokens
-            self._drafter_drafts = envs.TPU_HY4_DFLY_DRAFTER_DRAFTS or num_drafts
-            if self._drafter_drafts > num_drafts:
-                raise ValueError(
-                    f"TPU_HY4_DFLY_DRAFTER_DRAFTS={self._drafter_drafts} is "
-                    f"more than the {num_drafts} drafts a step verifies"
-                )
+            self._drafter_drafts = self.block_size - 1
             # Per request slot (and a scratch slot for padding rows): the
             # route state and, with the memory, the request's tokens.
             slots = self.vllm_config.scheduler_config.max_num_seqs
@@ -652,11 +656,12 @@ def _tpu_memory_step(
     scratch = route_state.shape[0] - 1
     slots = torch.where(active, row_slots, scratch)
     if next_tokens is not None:
-        tokens = fit_rows(next_tokens, rows, INVALID_TOKEN_ID)
-        accepted = (tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32) - 1
+        # The step's committed tokens: its accepted drafts, then its bonus.
+        truth = fit_rows(next_tokens, rows, INVALID_TOKEN_ID).to(torch.int32)
+        known = (truth != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
         verified = fit_rows(draft_lengths, rows, 0) > 0
         rates, calibration = dfly_memory.calibrate(
-            rates, calibration, route_state, slots, accepted, verified
+            rates, calibration, route_state, slots, truth, known, verified
         )
     if history is None:
         ints = functools.partial(torch.zeros, dtype=torch.int32, device=bonus.device)

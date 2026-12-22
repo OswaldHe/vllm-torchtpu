@@ -96,40 +96,55 @@ def _decayed(value):
     return dfly_memory.DECAY * value + (1 - dfly_memory.DECAY) * value
 
 
-def test_calibrate_learns_memory_rates_and_drafter_buckets():
+def _state(match, valid, memory, drafts, buckets):
+    return [match, valid, *memory, *drafts, *buckets]
+
+
+def test_calibrate_scores_both_routes_against_the_committed_tokens():
     cpu = torch.device("cpu")
     rates = dfly_memory.initial_rates(cpu)
     calibration = dfly_memory.initial_calibration(3, cpu)
-    # Slot 0 took the drafter (3 live drafts in buckets 14, 10 and 3), slot
-    # 1 the memory at match 4 with 3 live drafts, slot 2 the memory at match
-    # 8 with 2 live drafts; slot 3 is scratch.
     state = torch.tensor(
-        [[0, 3, 14, 10, 3], [4, 3, -1, -1, -1], [8, 2, -1, -1, -1], [0, 0, -1, -1, -1]],
+        [
+            # Memory match 4 (3 valid) right twice, then wrong; the drafter
+            # (buckets 14, 10, 3) right once, then wrong.
+            _state(4, 3, [5, 6, 9], [5, 8, 8], [14, 10, 3]),
+            # Memory match 8 right on both committed tokens (no failure
+            # seen); the drafter proposed 2 drafts, both right.
+            _state(8, 3, [7, 1, 0], [7, 1, -1], [12, 12, -1]),
+            # No memory match; not verified this step.
+            _state(0, 0, [0, 0, 0], [3, 3, 3], [5, 5, 5]),
+        ],
         dtype=torch.int32,
     )
+    truth = torch.tensor([[5, 6, 7, -1], [7, 1, -1, -1], [3, -1, -1, -1]])
     rates, calibration = dfly_memory.calibrate(
         rates,
         calibration,
         state,
-        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
-        torch.tensor([1, 3, 1, 0], dtype=torch.int32),
-        torch.tensor([True, True, True, False]),
+        torch.tensor([0, 1, 2], dtype=torch.int32),
+        truth.to(torch.int32),
+        torch.tensor([3, 2, 1], dtype=torch.int32),
+        torch.tensor([True, True, False]),
     )
-    # Match 4: all 3 accepted. Match 8: 1 accepted, then a rejection.
-    assert rates[4].tolist() == pytest.approx([_decayed(2.0) + 3, _decayed(4.0) + 3])
-    assert rates[8].tolist() == pytest.approx([_decayed(2.0) + 1, _decayed(4.0) + 2])
+    assert rates[4].tolist() == pytest.approx([_decayed(2.0) + 2, _decayed(4.0) + 3])
+    assert rates[8].tolist() == pytest.approx([_decayed(2.0) + 2, _decayed(4.0) + 2])
     assert rates[0].tolist() == [2.0, 4.0]
-    # The drafter's first draft was accepted, its second rejected, its third
-    # never judged.
     prior = dfly_memory.initial_calibration(3, cpu)
+    one = float(prior[0, 14, 0])
     assert calibration[0, 14].tolist() == pytest.approx(
-        [_decayed(float(prior[0, 14, 0])) + 1, _decayed(4.0) + 1]
+        [_decayed(one) + 1, _decayed(4.0) + 1]
     )
+    ten = float(prior[1, 10, 0])
     assert calibration[1, 10].tolist() == pytest.approx(
-        [_decayed(float(prior[1, 10, 0])), _decayed(4.0) + 1]
+        [_decayed(ten), _decayed(4.0) + 1]
+    )
+    twelve = float(prior[0, 12, 0])
+    assert calibration[0, 12].tolist() == pytest.approx(
+        [_decayed(twelve) + 1, _decayed(4.0) + 1]
     )
     changed = (calibration != prior).any(dim=-1).nonzero().tolist()
-    assert changed == [[0, 14], [1, 10]]
+    assert changed == [[0, 12], [0, 14], [1, 10], [1, 12]]
 
 
 def test_route_takes_the_longer_expected_run_and_skips_unlikely_drafts():
@@ -155,7 +170,10 @@ def test_route_takes_the_longer_expected_run_and_skips_unlikely_drafts():
     # the rest skipped. Row 1's memory (0.9, 0.81, 0.73 over 3 valid tokens)
     # beats the drafter's 0.28 + 0.08.
     assert out.tolist() == [[1, 2, -7, -7], [8, 9, 10, -7]]
-    assert state.tolist() == [[0, 2, 14, 14, -1, -1], [5, 3, -1, -1, -1, -1]]
+    assert state.tolist() == [
+        _state(0, 0, [7, 7, 7, 7], [1, 2, 0, 0], [14, 14, -1, -1]),
+        _state(5, 3, [8, 9, 10, 11], [5, 6, 0, 0], [4, 4, -1, -1]),
+    ]
 
 
 def test_calibration_moves_survival_off_the_softmax():
