@@ -365,6 +365,41 @@ TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 vllm serve tencent/Hy4-flas
   --speculative-config '{"num_speculative_tokens": 7, "method": "dfly"}'
 ```
 
+For coding that repeats its prompt at low concurrency, vLLM's batch-size
+draft schedule verifies thirteen drafts with the memory while one request
+runs and seven from two requests on. Each token bucket then verifies one
+window length (bucket 16 runs 14-token windows, the larger ones 8-token
+windows), so eight requests step as fast as on a seven-draft server, and
+only the one-request draft program searches the memory:
+
+```bash
+TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 TPU_HY4_DFLY_MEMORY=1 \
+TPU_HY4_DFLY_DRAFTER_DRAFTS=7 vllm serve tencent/Hy4-flash-FP8 ... \
+  --speculative-config '{"num_speculative_tokens": 13, "method": "dfly",
+    "num_speculative_tokens_per_batch_size": [[1, 1, 13], [2, 64, 7]]}'
+```
+
+Measured on 2026-12-22 at commit `e96a19e3` against the plain 5-draft
+configuration started from the same commit, on the prompts above (TPOT,
+c1 / c8):
+
+| Prompts | `7` + skip (adaptive) | schedule `[[1, 1, 13], [2, 64, 7]]` + memory |
+| :--- | ---: | ---: |
+| HumanEval | -13 % / -11 % | -25 % / -12 % |
+| no_robots Coding, Extract as JSON | -2 to -7 % / -6 to -7 % | -1 to -6 % / -5 % |
+| no_robots Generation | -1 % / -8 % | -1 % / -7 % |
+| Spec-Bench, 6 groups | -3 to +3 % / -1 to -6 % | -1 to +3 % / -1 to -6 % |
+
+Greedy outputs at concurrency 1 were the default's on every prompt for
+both. The schedule accepts 27 % more tokens a step than seven drafts on
+HumanEval at concurrency 1, and on JSON extraction its gain grows along the
+answer (+4 % in the first 128 tokens, +29 % past 512). Elsewhere it is up
+to 2 % slower than seven drafts at concurrency 1, where the memory's drafts
+cost verify time without being accepted. At concurrency 8 its steps take
+as long as seven drafts' (13.36 against 13.37 ms on Coding), and its TPOT is
+within 3 %. The same configuration varies by up to 3 % at concurrency 1
+between server starts.
+
 ## Limitations
 
 - Prefix caching is off: the compressed indexer and Engram keep no per-block
