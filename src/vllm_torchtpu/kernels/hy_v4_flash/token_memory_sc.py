@@ -30,10 +30,11 @@ longest match, then the latest end). Its continuation's tokens come from one
 more copy. With a `tail` of tokens after the anchor (a drafter's drafts),
 the suffix is that of the anchor's text continued by each query's first
 `tail_len` of them: the memory's continuation of the drafts from there, for
-several splice points in one call. The call holds no TensorCore work, so
-XLA runs it while the TensorCore computes the drafter's forward
-(`--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true`), and
-the route that reads its result comes after.
+several splice points in one call. A query may search another row than its
+own (a finished request's text) up to that row's end. The call holds no
+TensorCore work, so XLA runs it while the TensorCore computes the drafter's
+forward (`--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true`),
+and the route that reads its result comes after.
 """
 
 from __future__ import annotations
@@ -58,7 +59,8 @@ _TILE = 128
 
 
 def _kernel(
-    meta_hbm,  # [R * M] int32: each query's row, anchor, tail length, tail
+    meta_hbm,  # [R * M] int32: each query's row, anchor, source row and end,
+    # tail length, tail
     history_hbm,  # [S, L] int32
     out_hbm,  # [R * width] int32: tokens, then (match, valid)
     meta_v,  # [M], M a multiple of lanes
@@ -105,7 +107,9 @@ def _kernel(
         at = pl.multiple_of(r * meta_w, lanes)
         pltpu.sync_copy(meta_hbm.at[pl.ds(at, meta_w)], meta_v)
         slot, anchor = scalar(meta_v, 0), scalar(meta_v, 1)
-        used = scalar(meta_v, 2) if tail else 0
+        # The row searched and its last position searched past.
+        src, src_end = scalar(meta_v, 2), scalar(meta_v, 3)
+        used = scalar(meta_v, 4) if tail else 0
         # The suffix ending at the anchor and then the first `used` tokens
         # of the tail after it, its k-th last token in `suffix[k]` (-2,
         # matching nothing, before the row's start).
@@ -116,7 +120,7 @@ def _kernel(
             token = plsc.load_gather(window_v, [jnp.broadcast_to(at, (lanes,))])
             token = jnp.where(anchor - (k - used) >= 0, token, -2)
             if k < tail:
-                drafted = scalar(meta_v, 3 + jnp.maximum(used - 1 - k, 0))
+                drafted = scalar(meta_v, 5 + jnp.maximum(used - 1 - k, 0))
                 token = jnp.where(k < used, drafted, token)
             suffix.append(token)
 
@@ -129,7 +133,7 @@ def _kernel(
             def _():
                 pltpu.sync_copy(
                     history_hbm.at[
-                        slot, pl.ds(pl.multiple_of(c0 - _TILE, _TILE), _TILE + CHUNK)
+                        src, pl.ds(pl.multiple_of(c0 - _TILE, _TILE), _TILE + CHUNK)
                     ],
                     chunk_v,
                 )
@@ -139,13 +143,13 @@ def _kernel(
                 for j in range(_TILE // lanes):
                     chunk_v[pl.ds(j * lanes, lanes)] = jnp.full((lanes,), -1, jnp.int32)
                 pltpu.sync_copy(
-                    history_hbm.at[slot, pl.ds(0, CHUNK)],
+                    history_hbm.at[src, pl.ds(0, CHUNK)],
                     chunk_v.at[pl.ds(_TILE, CHUNK)],
                 )
 
             def scan(v, best):
                 e = c0 + v * lanes + lane
-                run = e < anchor
+                run = e < src_end
                 score = jnp.zeros((lanes,), jnp.int32)
                 for k in range(max_n):
                     h = plsc.load_gather(chunk_v, [_TILE + v * lanes + lane - k])
@@ -154,16 +158,16 @@ def _kernel(
                 key = jnp.where(score >= min_n, (score << shift) + e, -1)
                 return jnp.maximum(best, key)
 
-            used = jnp.minimum(anchor - c0, CHUNK)
+            used = jnp.minimum(src_end - c0, CHUNK)
             return lax.fori_loop(0, (used + lanes - 1) // lanes, scan, best)
 
-        chunks = (anchor + CHUNK - 1) // CHUNK
+        chunks = (src_end + CHUNK - 1) // CHUNK
         best = lax.fori_loop(0, chunks, scan_chunk, jnp.full((lanes,), -1, jnp.int32))
         best = jnp.max(best)
         match = jnp.where(best >= 0, best >> shift, 0)
         end = jnp.where(best >= 0, best & ((1 << shift) - 1), 0)
-        valid = jnp.where(match > 0, jnp.minimum(anchor - end, length), 0)
-        off = load_window(slot, end + 1)
+        valid = jnp.where(match > 0, jnp.minimum(src_end - end, length), 0)
+        off = load_window(src, end + 1)
         for j in range(tokens_width // lanes):
             out_v[pl.ds(j * lanes, lanes)] = plsc.load_gather(
                 window_v, [jnp.minimum(off + j * lanes + lane, last)]
@@ -188,12 +192,17 @@ def token_memory_lookup(
     sc_info,
     tail: jax.Array | None = None,
     tail_len: jax.Array | None = None,
+    sources: jax.Array | None = None,
+    source_ends: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`(tokens [R, length], match [R], valid [R])`, as
     `dfly_memory.lookup` finds them, for the `[R]` rows `slots` of `history`
     (`[S, L]` int32, `L` a multiple of `CHUNK`) at `anchors`; with `tail`
     (`[R, T]` int32), for the suffix that the anchor's text continued by the
-    first `tail_len` (`[R]`, default T) tokens of the tail ends."""
+    first `tail_len` (`[R]`, default T) tokens of the tail ends. With
+    `sources` and `source_ends` (`[R]`), each query searches row
+    `sources[i]` (another request's text) before `source_ends[i]`, its last
+    position, instead of its own row before its anchor."""
     lanes = sc_info.num_lanes
     num_slots, row_len = history.shape
     rows = slots.shape[0]
@@ -208,20 +217,26 @@ def token_memory_lookup(
     width = tokens_width + lanes
     window = -(-(_TILE + max(max_n, tokens_width)) // _TILE) * _TILE
     shift = max(row_len - 1, 1).bit_length()
-    # Each query's ints: its row, its anchor, then its tail's length and
-    # tokens.
-    meta_w = -(-(2 + num_tail + (num_tail > 0)) // lanes) * lanes
+    # Each query's ints: its row, its anchor, the row it searches and that
+    # row's last position, then its tail's length and tokens.
+    meta_w = -(-(4 + num_tail + (num_tail > 0)) // lanes) * lanes
     starts = jnp.arange(rows, dtype=jnp.int32) * meta_w
     meta = jnp.zeros((rows * meta_w,), jnp.int32)
     meta = meta.at[starts].set(slots.astype(jnp.int32))
-    meta = meta.at[starts + 1].set(jnp.clip(anchors.astype(jnp.int32), 0, row_len - 1))
+    anchors = jnp.clip(anchors.astype(jnp.int32), 0, row_len - 1)
+    meta = meta.at[starts + 1].set(anchors)
+    if sources is None or source_ends is None:
+        sources, source_ends = slots, anchors
+    ends = jnp.clip(source_ends.astype(jnp.int32), 0, row_len - 1)
+    meta = meta.at[starts + 2].set(sources.astype(jnp.int32))
+    meta = meta.at[starts + 3].set(ends)
     if tail is not None and num_tail:
         if tail_len is None:
             tail_len = jnp.full((rows,), num_tail, jnp.int32)
-        meta = meta.at[starts + 2].set(
+        meta = meta.at[starts + 4].set(
             jnp.clip(tail_len.astype(jnp.int32), 0, num_tail)
         )
-        at = starts[:, None] + 3 + jnp.arange(num_tail, dtype=jnp.int32)
+        at = starts[:, None] + 5 + jnp.arange(num_tail, dtype=jnp.int32)
         meta = meta.at[at.reshape(-1)].set(tail.astype(jnp.int32).reshape(-1))
     out = core_map_helper.kernel(
         functools.partial(

@@ -26,19 +26,22 @@ pytestmark = pytest.mark.tpu_test
 MIN_N, MAX_N, LENGTH = 2, 8, 13
 
 
-def _reference(row, anchor, tail=()):
-    """(tokens, match, valid): the continuation after the latest earlier end
-    (before `anchor`) of the longest suffix (MIN_N..MAX_N tokens) of the
-    row's text up to `anchor` followed by `tail`."""
+def _reference(row, anchor, tail=(), src=None, src_end=None):
+    """(tokens, match, valid): the continuation after the latest end before
+    `src_end` in `src` (default: before `anchor` in `row`) of the longest
+    suffix (MIN_N..MAX_N tokens) of the row's text up to `anchor` followed
+    by `tail`."""
     text = list(row[: anchor + 1]) + list(tail)
+    if src is None:
+        src, src_end = row, anchor
     for n in range(MAX_N, MIN_N - 1, -1):
         if len(text) < n:
             continue
         key = text[-n:]
-        for end in range(anchor - 1, n - 2, -1):
-            if list(row[end - n + 1 : end + 1]) == key:
-                valid = min(anchor - end, LENGTH)
-                return list(row[end + 1 : end + 1 + valid]), n, valid
+        for end in range(src_end - 1, n - 2, -1):
+            if list(src[end - n + 1 : end + 1]) == key:
+                valid = min(src_end - end, LENGTH)
+                return list(src[end + 1 : end + 1 + valid]), n, valid
     return [], 0, 0
 
 
@@ -100,3 +103,47 @@ def test_lookup_refuses_rows_off_the_chunks():
             length=LENGTH,
             sc_info=info,
         )
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_lookup_searches_other_rows(seed):
+    """Queries search another row (a finished request's text) up to its last
+    position, with the suffix from their own row and drafts."""
+    info = get_sparse_core_info()
+    if info is None:
+        pytest.skip("needs a SparseCore")
+    rng = np.random.default_rng(seed)
+    row_len, slots, rows, tail = 2 * token_memory_sc.CHUNK, 12, 40, 7
+    history = np.full((slots + 1, row_len), -1, np.int32)
+    lengths = [1, 9, 300, 2500, row_len, 700, 40, 1200, 3, 2048, 100, 4000]
+    for slot, n in enumerate(lengths):
+        history[slot, :n] = rng.integers(0, 3, size=n)
+    own = rng.integers(0, slots, size=rows)
+    src = rng.integers(0, slots, size=rows)
+    anchors = np.array([lengths[o] - 1 for o in own], np.int32)
+    ends = np.array([lengths[x] - 1 for x in src], np.int32)
+    tails = rng.integers(0, 3, size=(rows, tail)).astype(np.int32)
+    used = rng.integers(0, tail + 1, size=rows).astype(np.int32)
+    tokens, match, valid = token_memory_sc.token_memory_lookup(
+        jnp.asarray(history),
+        jnp.asarray(own, jnp.int32),
+        jnp.asarray(anchors),
+        min_n=MIN_N,
+        max_n=MAX_N,
+        length=LENGTH,
+        sc_info=info,
+        tail=jnp.asarray(tails),
+        tail_len=jnp.asarray(used),
+        sources=jnp.asarray(src, jnp.int32),
+        source_ends=jnp.asarray(ends),
+    )
+    tokens, match, valid = map(np.asarray, (tokens, match, valid))
+    found = 0
+    for i in range(rows):
+        want, n, count = _reference(
+            history[own[i]], anchors[i], tails[i][: used[i]], history[src[i]], ends[i]
+        )
+        assert (int(match[i]), int(valid[i])) == (n, count), i
+        assert tokens[i, :count].tolist() == want, i
+        found += n > 0
+    assert found > rows // 2
