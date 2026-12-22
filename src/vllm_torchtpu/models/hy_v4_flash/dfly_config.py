@@ -36,6 +36,9 @@ METHOD = "dfly"
 # The draft model class (`dfly.py`), registered in vLLM's model registry.
 DRAFT_ARCHITECTURE = "HYV4FlashDFlyForCausalLM"
 _SPARSE_ATTENTION = "deepseek_sparse_attention"
+# Most drafts a step verifies: the checkpoint's block, extended past its
+# trained length by the drafter's later mask slots.
+MAX_DRAFTS = 13
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,10 +193,10 @@ class HYV4FlashDFlyConfig(DFlashSpeculatorConfig):
         drafts = settings.block_size - 1
         if spec.num_speculative_tokens is None:
             spec.num_speculative_tokens = drafts
-        elif spec.num_speculative_tokens != drafts:
+        elif not drafts <= spec.num_speculative_tokens <= MAX_DRAFTS:
             raise ValueError(
-                f"DFly drafts dfly_block_size - 1 = {drafts} tokens, not "
-                f"num_speculative_tokens={spec.num_speculative_tokens}"
+                f"DFly drafts dfly_block_size - 1 = {drafts} to {MAX_DRAFTS} "
+                f"tokens, not num_speculative_tokens={spec.num_speculative_tokens}"
             )
 
     @property

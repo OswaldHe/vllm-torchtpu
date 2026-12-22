@@ -126,6 +126,7 @@ class DFlyProposer(DFlashProposer):
             )
         self._load_draft_model()
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
+        draft.model.block_size = self.block_size
         draft.bind_target(target_model)
         target_layers = target_model.model.layers
         registered = self.vllm_config.compilation_config.static_forward_context

@@ -115,9 +115,17 @@ def test_drafts_one_token_less_than_the_block(given):
     assert spec.num_speculative_tokens == 5
 
 
-def test_rejects_another_draft_count():
-    with pytest.raises(ValueError, match="dfly_block_size - 1 = 5"):
-        HYV4FlashDFlyConfig.resolve_num_speculative_tokens(_spec(3))
+@pytest.mark.parametrize("given", [7, dfly_config.MAX_DRAFTS])
+def test_drafts_past_the_block_up_to_the_most(given):
+    spec = _spec(given)
+    HYV4FlashDFlyConfig.resolve_num_speculative_tokens(spec)
+    assert spec.num_speculative_tokens == given
+
+
+@pytest.mark.parametrize("given", [3, dfly_config.MAX_DRAFTS + 1])
+def test_rejects_another_draft_count(given):
+    with pytest.raises(ValueError, match="dfly_block_size - 1 = 5 to 13"):
+        HYV4FlashDFlyConfig.resolve_num_speculative_tokens(_spec(given))
 
 
 def test_the_draft_is_the_target_checkpoint_at_its_tensor_parallel_size():

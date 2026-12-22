@@ -85,6 +85,7 @@ def test_draft_layers_take_the_target_layers_cache_and_selections(monkeypatch):
         post_proj_norm=True,
     )
     proposer._words = WORDS
+    proposer.speculative_config = SimpleNamespace(num_speculative_tokens=BLOCK - 1)
     monkeypatch.setattr(
         DFlyProposer,
         "_load_draft_model",

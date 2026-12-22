@@ -205,6 +205,9 @@ class HYV4FlashDFlyModel(nn.Module):
         settings = DFlySettings.from_config(vllm_config.model_config.hf_config)
         self.config = config
         self.settings = settings
+        # Queries per request in a draft forward: the trained block, or the
+        # proposer's longer one (`num_speculative_tokens + 1`).
+        self.block_size = settings.block_size
         self.layers = nn.ModuleList(
             DFlyDecoderLayer(
                 vllm_config, config, target, settings, f"{prefix}.layers.{i}"
@@ -254,7 +257,7 @@ class HYV4FlashDFlyModel(nn.Module):
             words: `[layers, N, 1, W]` int32 bits of the groups each layer's
                 queries attend to.
         """
-        block = self.settings.block_size
+        block = self.block_size
         # Also fuses the padding rows' first slots, whose outputs go unread.
         hidden = inputs_embeds.clone()
         hidden[::block] = self.mtp_fusion(
@@ -375,7 +378,7 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
     def draft_tokens(self, hidden: torch.Tensor, bonus: torch.Tensor) -> torch.Tensor:
         """`[R, K]` greedy drafts from `forward`'s `[N, d]` hidden states and
         the `[R]` bonus tokens, one draft after another."""
-        block = self.model.settings.block_size
+        block = self.model.block_size
         slots = hidden[: bonus.shape[0] * block].unflatten(0, (-1, block))
         previous = bonus
         drafts = []

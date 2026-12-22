@@ -92,7 +92,7 @@ def test_forward_fuses_slot_zero_and_runs_the_plain_residual():
         return run
 
     fake = SimpleNamespace(
-        settings=SimpleNamespace(block_size=3),
+        block_size=3,
         mtp_fusion=lambda anchors, target: anchors + 100 * target,
         layers=[layer(0), layer(1)],
         norm=lambda hidden, residual: (hidden + residual, None),
@@ -123,9 +123,7 @@ def test_drafts_chain_each_token_into_the_next_correction():
         seen.append(embed.clone())
         return hidden + embed
 
-    model = SimpleNamespace(
-        settings=SimpleNamespace(block_size=4), hidden_correction=correction
-    )
+    model = SimpleNamespace(block_size=4, hidden_correction=correction)
     fake = SimpleNamespace(
         model=model,
         # Token t embeds to one-hot(t + 1): each draft is the previous + 1
