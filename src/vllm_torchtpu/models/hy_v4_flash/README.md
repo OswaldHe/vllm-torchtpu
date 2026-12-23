@@ -45,6 +45,9 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   settings from the target's `config.json` (a `DFlashSpeculatorConfig`), its
   five decoder layers, and the proposer that runs them on the target's
   caches ([Speculative decoding](#speculative-decoding-dfly)).
+- `tree.py`: the one-request step that verifies a second draft path as a
+  second request on a scratch copy of the request's newest KV page
+  ([Second path at concurrency 1](#second-path-at-concurrency-1)).
 - `param_bank.py`: after loading, stacks each small per-layer tensor (norm
   weights, gates, sinks, routing biases) into one buffer per name, so the
   compiled forward takes 939 instead of 1,587 inputs. The kernels take the
@@ -441,6 +444,43 @@ from the same commit (TPOT and tokens a step, paired per request):
 
 Greedy outputs at concurrency 1 were the checkpoint correction's on every
 prompt.
+
+### Second path at concurrency 1
+
+With `TPU_HY4_DFLY_TREE=1`, a step that verifies one request also verifies
+a second draft path. The path follows the chain up to the depth where the
+drafter's runner-up token is likeliest to take over, by the drafter's own
+estimate `prod_{i < j} p_i * q_j`, then takes the runner-up and the
+drafter's greedy continuation of it. Its drafts whose survival estimate is
+below `TPU_HY4_DFLY_TREE_CUT` (0.05) become skipped tokens, and a step with
+no such branch verifies one path only. The drafter drafts the branch in its
+chain passes as one extra row.
+
+The target verifies the path as a second request in the same 16-token
+bucket. Its block table maps the request's newest KV page to the null
+block, which the forward first fills with a copy of that page
+(`kernels/page_copy.py`). When the second path accepts more drafts, its
+rows replace the first path's, and the next forwards copy the page back.
+
+Measured on 2026-12-23 at commit `17b6189a` with seven drafts, adaptive
+skipping and the retrained correction, against the same configuration with
+the second path off (commit `2c9d643a`), on the prompts of the table below
+(TPOT and tokens a step, paired per request):
+
+| Prompts | Tokens a step, c1 | TPOT c1 / c8 |
+| :--- | ---: | ---: |
+| HumanEval 100-163 | +5.0 % | +0.5 % / +1.3 % |
+| no_robots Coding (two sets) | +11.3 to +11.9 % | -3.3 to -3.4 % / -0.1 to +2.0 % |
+| no_robots Extract as JSON (two sets) | +8.5 to +10.0 % | -0.8 to -2.7 % / -2.0 to +2.0 % |
+| no_robots Generation (two sets) | +10.2 to +10.9 % | -3.2 to -3.9 % / +2.3 to +3.1 % |
+| Spec-Bench, 6 groups | +10.2 to +12.0 % | -2.5 to -4.1 % / +1.4 to +4.7 % |
+
+Greedy outputs at concurrency 1 were the single path's on every prompt.
+A second-path step costs about 0.6 ms at concurrency 1: the MoE work of the
+branch's tokens, the second request's sliding-window attention and the
+drafter's extra row. At concurrency 8 the second path runs only once one
+request is left, and TPOT rose by up to 4.7 %, so set it for single-stream
+serving only.
 
 ### Speeds of the recommended configuration
 
