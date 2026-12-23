@@ -917,6 +917,8 @@ class TPUModelRunner(GPUModelRunner):
     # `_prepare_inputs`, for model hooks that read the chunk's host inputs
     # (`ModelHooks.try_forward`); None before the first chunk.
     chunk_start_index: int | None = None
+    # The spec decode metadata of the chunk being run, for the same hooks.
+    _step_spec_decode_metadata: SpecDecodeMetadata | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
@@ -5230,6 +5232,8 @@ class TPUModelRunner(GPUModelRunner):
                         src_key, "UNKNOWN" if src_key == "phase" else 0
                     )
 
+            # For a hook that owns the forward (`try_forward`).
+            self._step_spec_decode_metadata = spec_decode_metadata
             model_kwargs = None
             if self.model_adapter is not None:
                 assert step_token_store is not None

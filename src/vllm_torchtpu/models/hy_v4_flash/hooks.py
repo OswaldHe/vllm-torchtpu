@@ -26,15 +26,18 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 import jax
 import numpy as np
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging, engram_carry
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.hy_v4_flash.tree import TreeStep, stage_second_request
 from vllm_torchtpu.models.hy_v4_flash.vocab_verify import VocabParallelVerify
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks, VerifyChunk
 
@@ -84,6 +87,8 @@ class HYV4FlashHooks(ModelHooks):
         self._staging: np.ndarray | None = None
         self._windows: VerifyWindows | None = None
         self._vocab_verify: VocabParallelVerify | None = None
+        # TPU_HY4_DFLY_TREE's second-path steps (`tree.TreeStep`), once built.
+        self._tree: Any = None
 
     def on_load(self, runner: Any) -> None:
         # 648 fewer forward inputs, each costing the host time at every launch
@@ -174,29 +179,65 @@ class HYV4FlashHooks(ModelHooks):
 
     def try_forward(self, runner: Any, inputs: ForwardInputs) -> tuple | None:
         backbone = _backbone(runner)
-        if not backbone.engram_layers():
-            return None
         num_tokens = int(inputs.positions.shape[-1])
-        target = backbone.engram_inputs
-        layout = backbone.engram_staging
-        if self._staging is None:
-            self._staging = np.zeros(target.shape, dtype=np.int32)
-        engram_sources(runner, num_tokens, layout, self._staging)
-        windows = self._verify_windows(runner, backbone)
-        if windows is not None:
-            windows.stage(runner, layout, self._staging)
-        target.copy_(
-            torch.from_numpy(self._staging).to(target.device, non_blocking=True)
+        tree = self._tree
+        path = None if tree is None else tree.path(runner, num_tokens)
+        windows = redo = None
+        if backbone.engram_layers():
+            target = backbone.engram_inputs
+            layout = backbone.engram_staging
+            if self._staging is None:
+                self._staging = np.zeros(target.shape, dtype=np.int32)
+            engram_sources(runner, num_tokens, layout, self._staging)
+            windows = self._verify_windows(runner, backbone)
+            if windows is not None:
+                windows.stage(runner, layout, self._staging)
+            if tree is not None and path is not None:
+                stage_second_request(self._staging, layout, num_tokens, tree.q)
+            target.copy_(
+                torch.from_numpy(self._staging).to(target.device, non_blocking=True)
+            )
+            if windows is not None:
+                assert inputs.input_ids is not None, "Engram needs the input ids"
+                windows.step(runner, target, layout, inputs.input_ids)
+                redo = functools.partial(windows.redo, runner, target, layout)
+        if tree is None or path is None:
+            return None
+        assert inputs.input_ids is not None and inputs.inputs_embeds is None
+        return tree.run(
+            runner,
+            inputs.input_ids,
+            inputs.positions,
+            path,
+            functools.partial(
+                runner._run_model,
+                inputs.input_ids,
+                inputs.positions,
+                None,
+                inputs.intermediate_tensors,
+                inputs.model_kwargs,
+            ),
+            redo,
         )
-        if windows is not None:
-            assert inputs.input_ids is not None, "Hy4-Flash Engram needs the input ids"
-            windows.step(runner, target, layout, inputs.input_ids)
-        return None
+
+    def _tree_step(self, runner: Any, backbone: Any) -> TreeStep | None:
+        """TPU_HY4_DFLY_TREE's steps, once the DFly drafter has loaded and
+        the caches are bound (`precompile` builds them)."""
+        if self._tree is None and envs.TPU_HY4_DFLY_TREE:
+            from vllm_torchtpu.models.hy_v4_flash.dfly_proposer import DFlyProposer
+
+            drafter = getattr(runner, "drafter", None)
+            if isinstance(drafter, DFlyProposer) and drafter.tree_drafts:
+                self._tree = TreeStep(runner, drafter, backbone)
+        return self._tree
 
     def precompile(self, runner: Any) -> None:
         if self._vocab_verify is not None:
             self._vocab_verify.precompile(runner)
         backbone = _backbone(runner)
+        tree = self._tree_step(runner, backbone)
+        if tree is not None:
+            tree.precompile(runner)
         windows = self._verify_windows(runner, backbone)
         if windows is not None:
             windows.precompile(
@@ -301,6 +342,8 @@ class VerifyWindows:
     def __init__(self, width: int, layout: EngramStaging) -> None:
         self.width = width
         self._windows: torch.Tensor | None = None
+        # The windows `step` started from (`redo`).
+        self._previous: torch.Tensor | None = None
         self._no_rejected: torch.Tensor | None = None
         # Request id -> (row, tokens) of the last step's chunks.
         self._rows: dict[str, tuple[int, int]] = {}
@@ -355,10 +398,26 @@ class VerifyWindows:
         windows = self._windows
         if windows is None:
             windows = self._start(layout, inputs.device)
+        self._previous = windows
         lookback, self._windows = self._carry(
             inputs, windows, rejected, input_ids.to(torch.int32)
         )
         inputs[layout.lookback : layout.requests].copy_(lookback)
+
+    def redo(
+        self, runner: Any, inputs: torch.Tensor, layout: EngramStaging, input_ids
+    ) -> None:
+        """Keep this step's windows from `input_ids` instead: `step` again
+        from the windows before it, after the step changed its ids. The
+        lookbacks come out as `step` put them in `inputs`."""
+        assert self._previous is not None, "step first"
+        pre = runner._pre_async_results
+        rejected = None if pre is None else pre.spec_decode_num_rejected_tokens
+        if rejected is None:
+            rejected = self._zeros(runner, inputs.device)
+        _, self._windows = self._carry(
+            inputs, self._previous, rejected, input_ids.to(torch.int32)
+        )
 
     def _zeros(self, runner: Any, device: torch.device) -> torch.Tensor:
         if self._no_rejected is None:
