@@ -482,6 +482,45 @@ drafter's extra row. At concurrency 8 the second path runs only once one
 request is left, and TPOT rose by up to 4.7 %, so set it for single-stream
 serving only.
 
+A second-path step costs more at long contexts (0.50 ms at 1k tokens, 1.03
+ms at 32k), so two settings limit where the path runs. Both default to the
+behavior above.
+
+- `TPU_HY4_DFLY_TREE_MAX_CONTEXT` (tokens; 0 sets no limit) turns the path
+  off for a request with a longer context. Its steps then run the draft
+  bucket's plain program, which compiles at warm-up next to the program
+  with the branch row.
+- `TPU_HY4_DFLY_TREE_COST`, `TPU_HY4_DFLY_TREE_COST_PER_1K` and
+  `TPU_HY4_DFLY_TREE_NODE_COST` give the path's cost as fractions of a
+  step: a fixed part, a part per 1,024 tokens of context and a part per
+  branch draft. The drafter then keeps a branch only where the expected
+  extra tokens pay for that cost.
+
+Measured on 2026-12-23 at commit `23148c10` with
+`TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096`, against the second path off from the
+same commit, concurrency 1, greedy. The prompt sets are 40 rows each that
+no tuning or training used. The sonnet rows are 8 `vllm bench serve`
+slices each, with 512 output tokens (1,024 for 3.5k, whose requests cross
+4,096 tokens).
+
+| Prompts | Tokens a step | TPOT (paired per request; sonnet: median) |
+| :--- | ---: | ---: |
+| Python code instructions (alpaca rows 6000-6039) | +10.2 % | -1.7 % |
+| XSum test summaries (rows 2000-2039) | +11.2 % | -3.5 % |
+| WMT16 German to English (rows 2000-2039) | +12.3 % | -4.4 % |
+| MMLU-Pro test, answers with reasons (40 rows) | +11.0 % | -3.4 % |
+| sonnet 3.5k / 1k | +5.0 % | +0.5 % |
+| sonnet 8k / 512 | 0.0 % | -1.7 % |
+| sonnet 16k / 512 | -0.2 % | +0.2 % |
+| sonnet 32k / 512 | 0.0 % | +0.3 % |
+
+Greedy outputs were the single path's on all 192 requests. Without the
+limit, the second path raised the median TPOT by 3.2 % at 8k and 7.1 % at
+32k on other sonnet slices. The costs 0.053, 0.0024 and 0.013 (commit
+`7c4bca4f`, 100 rows a set) cut those to 0.0 % and 3.1 %, and changed
+TPOT on the four prompt sets by -0.2 to +0.3 % against the path without
+costs.
+
 ### Speeds of the recommended configuration
 
 Measured on 2026-12-23 at commit `2c9d643a`, one server start: seven drafts
