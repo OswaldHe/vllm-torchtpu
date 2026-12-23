@@ -528,6 +528,8 @@ def tree_branch(
     *,
     cut: torch.Tensor,
     skipped_token: int,
+    cost: torch.Tensor | None = None,
+    context: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`(depth [rows] int32, path [rows, K])`: the second path a step can
     verify next to the routed `drafts` `[rows, K]`.
@@ -540,7 +542,13 @@ def tree_branch(
     their survival (that estimate times the branch's later probabilities)
     stays at `cut` or above, then `skipped_token`. Depth 0, and a path of
     skipped tokens only, where the estimate is below `cut` or the routed
-    chain doesn't verify that depth."""
+    chain doesn't verify that depth.
+
+    With `cost` `[3]` (a path's cost as a fraction of a step: fixed, per
+    1,024 tokens of `context` `[rows]`, and per branch draft) and `T` the
+    routed chain's expected tokens, a branch draft also needs a survival
+    of `T` times the per-draft cost, and the path is verified only where
+    its drafts' survivals beyond those costs add up to `T` times the rest."""
     rows, k = drafts.shape
     d = probs.shape[1]
     j = torch.arange(d, device=drafts.device).unsqueeze(0)
@@ -553,12 +561,23 @@ def tree_branch(
     score = reach.gather(1, best) * later.gather(1, best)
     score = torch.where(verified.gather(1, best) > 0, score, 0.0)
     survival = score * torch.cumprod(torch.where(j > best, later, 1.0), dim=1)
-    keep = (j >= best) & (survival >= cut)
+    if cost is None:
+        keep = (j >= best) & (survival >= cut)
+        pays = torch.ones_like(best.squeeze(1), dtype=torch.bool)
+    else:
+        assert context is not None, "a path's cost needs the context"
+        chain = torch.cumprod(probs.float() * (verified > 0), dim=1)
+        tokens = 1.0 + chain.sum(dim=1, keepdim=True)
+        per_draft = tokens * cost[2]
+        keep = (j >= best) & (survival >= torch.maximum(cut, per_draft))
+        extra = torch.where(keep, survival - per_draft, 0.0).sum(dim=1)
+        fixed = cost[0] + cost[1] * context.float() / 1024
+        pays = extra >= tokens.squeeze(1) * fixed
     path = torch.where(j < best, drafts[:, :d], torch.where(keep, branch, -1))
     path = torch.where(path < 0, skipped_token, path).to(drafts.dtype)
     if d < k:
         path = torch.nn.functional.pad(path, (0, k - d), value=skipped_token)
-    depth = torch.where(score.squeeze(1) >= cut, best.squeeze(1) + 1, 0)
+    depth = torch.where((score.squeeze(1) >= cut) & pays, best.squeeze(1) + 1, 0)
     # No branch: only skipped tokens, which the target's MoE leaves out.
     path = torch.where(depth.unsqueeze(1) > 0, path, skipped_token)
     return depth.to(torch.int32), path

@@ -167,9 +167,11 @@ class DFlyProposer(DFlashProposer):
         self._dump_path = ""
         self._dump_req_ids: list[str] = []
         # TPU_HY4_DFLY_TREE: the survival a second path's drafts keep above,
-        # the draft bucket whose program drafts it, and the latest proposal's
+        # its costs `[3]` (TPU_HY4_DFLY_TREE_COST and the two after it), the
+        # draft bucket whose program drafts it, and the latest proposal's
         # paths (`dfly_memory.tree_branch`) with the requests of their rows.
         self._tree_cut: torch.Tensor | None = None
+        self._tree_cost: torch.Tensor | None = None
         self._tree_bucket = 0
         self._tree: tuple[torch.Tensor, torch.Tensor] | None = None
         self._tree_req_ids: list[str] = []
@@ -231,6 +233,14 @@ class DFlyProposer(DFlashProposer):
             if envs.TPU_HY4_DFLY_TREE:
                 self._tree_cut = torch.tensor(
                     envs.TPU_HY4_DFLY_TREE_CUT, dtype=torch.float32, device=device
+                )
+                costs = (
+                    envs.TPU_HY4_DFLY_TREE_COST,
+                    envs.TPU_HY4_DFLY_TREE_COST_PER_1K,
+                    envs.TPU_HY4_DFLY_TREE_NODE_COST,
+                )
+                self._tree_cost = torch.tensor(
+                    costs, dtype=torch.float32, device=device
                 )
                 self._tree_bucket = self.draft_forward_buckets()[0]
             if envs.TPU_HY4_DFLY_MEMORY:
@@ -658,13 +668,15 @@ class DFlyProposer(DFlashProposer):
         state = state.index_put((slots.to(torch.int64),), new_state)
         result: tuple[torch.Tensor, ...] = (drafts, state)
         if branched is not None:
-            assert self._tree_cut is not None
+            assert self._tree_cut is not None and self._tree_cost is not None
             result += dfly_memory.tree_branch(
                 drafts,
                 probs,
                 *branched,
                 cut=self._tree_cut,
                 skipped_token=self.mask_token_id,
+                cost=self._tree_cost,
+                context=anchor,
             )
         if self._dump_states:
             result += (out[: rows * block],)

@@ -508,3 +508,41 @@ def test_tree_branch_keeps_the_branch_while_it_survives_the_cut():
         cut=torch.tensor(0.3), skipped_token=skip,
     )  # fmt: skip
     assert path[0].tolist() == [1, 20, 21, skip, skip]
+
+
+def test_tree_branch_verifies_a_path_only_where_it_pays_for_its_cost():
+    """With costs, a branch draft needs a survival of the chain's expected
+    tokens `T` times the per-draft cost, and the path needs its drafts'
+    survivals beyond that to add up to `T` times the fixed cost plus the
+    cost per 1,024 tokens of context."""
+    skip = 99
+    probs = torch.tensor([[0.9, 0.5, 0.9, 0.9]] * 2)
+    drafts = torch.tensor([[1, 2, 3, 4, skip]] * 2)
+    branch = torch.tensor([[0, 20, 21, 22]] * 2)
+    branch_probs = torch.tensor([[0.0, 0.45, 0.8, 0.8]] * 2)
+    best = torch.tensor([1, 1])
+    context = torch.tensor([1024, 4096])
+
+    def gate(fixed, per_1k, per_draft):
+        return dfly_memory.tree_branch(
+            drafts, probs, branch, branch_probs, best,
+            cut=torch.tensor(0.2), skipped_token=skip,
+            cost=torch.tensor([fixed, per_1k, per_draft]), context=context,
+        )  # fmt: skip
+
+    # T = 1 + 0.9 + 0.45 + 0.405 + 0.3645 = 3.12; the branch's survivals are
+    # 0.405, 0.324 and 0.259.
+    depth, path = gate(0.0, 0.0, 0.0)
+    assert depth.tolist() == [2, 2]
+    assert path[0].tolist() == [1, 20, 21, 22, skip]
+    # A draft costs 0.1 T = 0.312: 22 (0.259) goes.
+    depth, path = gate(0.0, 0.0, 0.1)
+    assert depth.tolist() == [2, 2]
+    assert path[0].tolist() == [1, 20, 21, skip, skip]
+    # The drafts add 0.988: a fixed 0.1 T (0.312) pays, 0.4 T (1.25) doesn't.
+    assert gate(0.1, 0.0, 0.0)[0].tolist() == [2, 2]
+    depth, path = gate(0.4, 0.0, 0.0)
+    assert depth.tolist() == [0, 0]
+    assert path.tolist() == [[skip] * 5] * 2
+    # 0.1 per 1,024 tokens: 0.1 T at 1,024 tokens pays, 0.4 T at 4,096 doesn't.
+    assert gate(0.0, 0.1, 0.0)[0].tolist() == [2, 0]

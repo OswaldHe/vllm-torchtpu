@@ -175,8 +175,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # A device value the Hy4 DFly drafter reads at load; whether it is used
     # is TPU_HY4_DFLY_SKIP_DRAFTS's, which stays in the key.
     "TPU_HY4_DFLY_SKIP_BELOW",
-    # The same for TPU_HY4_DFLY_TREE's cut.
+    # The same for TPU_HY4_DFLY_TREE's cut and costs.
     "TPU_HY4_DFLY_TREE_CUT",
+    "TPU_HY4_DFLY_TREE_COST",
+    "TPU_HY4_DFLY_TREE_COST_PER_1K",
+    "TPU_HY4_DFLY_TREE_NODE_COST",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "USE_PHASED_PROFILER",

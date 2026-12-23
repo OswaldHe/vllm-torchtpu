@@ -137,6 +137,9 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_MEMORY_SC: bool = True
     TPU_HY4_DFLY_TREE: bool = False
     TPU_HY4_DFLY_TREE_CUT: float = 0.05
+    TPU_HY4_DFLY_TREE_COST: float = 0.0
+    TPU_HY4_DFLY_TREE_COST_PER_1K: float = 0.0
+    TPU_HY4_DFLY_TREE_NODE_COST: float = 0.0
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
@@ -1045,6 +1048,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The survival (the drafter's estimate) a second path's drafts keep
     # above; the rest are skipped. A device value: a new one compiles nothing.
     "TPU_HY4_DFLY_TREE_CUT": env_nonnegative_float("TPU_HY4_DFLY_TREE_CUT", 0.05),
+    # A second path's cost as a fraction of a step: fixed, added per 1,024
+    # tokens of the request's context, and per branch draft. A step verifies
+    # the path only where the drafter's estimate of its extra tokens pays for
+    # it (`dfly_memory.tree_branch`). Device values: new ones compile nothing.
+    "TPU_HY4_DFLY_TREE_COST": env_nonnegative_float("TPU_HY4_DFLY_TREE_COST", 0.0),
+    "TPU_HY4_DFLY_TREE_COST_PER_1K": env_nonnegative_float(
+        "TPU_HY4_DFLY_TREE_COST_PER_1K", 0.0
+    ),
+    "TPU_HY4_DFLY_TREE_NODE_COST": env_nonnegative_float(
+        "TPU_HY4_DFLY_TREE_NODE_COST", 0.0
+    ),
     # Hy4-Flash verifies the drafts of plain-temperature requests from the
     # lm_head's vocab shards (models/hy_v4_flash/vocab_verify.py) instead of
     # all-gathering each verify chunk's logits for the rejection sampler.
