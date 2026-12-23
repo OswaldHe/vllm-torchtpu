@@ -321,3 +321,17 @@ def test_hands_out_the_second_path_only_for_the_one_request_it_drafted():
     proposer._tree = None
     proposer._tree_req_ids = ["a"]
     assert proposer.tree_path("a") is None
+
+
+def test_only_the_draft_bucket_within_the_context_limit_drafts_a_second_path():
+    proposer = DFlyProposer.__new__(DFlyProposer)
+    proposer._tree_cut = torch.tensor(0.05)
+    proposer._tree_bucket = 16
+    proposer._tree_active = True
+    assert proposer._drafts_tree(16)
+    assert not proposer._drafts_tree(32)
+    # Past TPU_HY4_DFLY_TREE_MAX_CONTEXT the bucket runs its plain program.
+    proposer._tree_active = False
+    assert not proposer._drafts_tree(16)
+    proposer._tree_cut, proposer._tree_active = None, True
+    assert not proposer._drafts_tree(16)

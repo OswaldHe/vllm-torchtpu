@@ -172,6 +172,11 @@ class DFlyProposer(DFlashProposer):
         # paths (`dfly_memory.tree_branch`) with the requests of their rows.
         self._tree_cut: torch.Tensor | None = None
         self._tree_cost: torch.Tensor | None = None
+        # TPU_HY4_DFLY_TREE_MAX_CONTEXT, and whether this step's request is
+        # within it: the draft bucket then runs the program that drafts a
+        # second path, else the one that doesn't (no work for the path).
+        self._tree_max_context = 0
+        self._tree_active = True
         self._tree_bucket = 0
         self._tree: tuple[torch.Tensor, torch.Tensor] | None = None
         self._tree_req_ids: list[str] = []
@@ -243,6 +248,7 @@ class DFlyProposer(DFlashProposer):
                     costs, dtype=torch.float32, device=device
                 )
                 self._tree_bucket = self.draft_forward_buckets()[0]
+                self._tree_max_context = envs.TPU_HY4_DFLY_TREE_MAX_CONTEXT
             if envs.TPU_HY4_DFLY_MEMORY:
                 self._splice_points = dfly_memory.splice_points(
                     self._drafter_drafts, num_drafts, MEMORY_MAX_N
@@ -421,6 +427,8 @@ class DFlyProposer(DFlashProposer):
         if self._tree_cut is not None:
             self._tree = None
             self._tree_req_ids = list(cast(list[str], req_ids))
+            limit = self._tree_max_context
+            self._tree_active = not limit or int(self.runner.positions_np[0]) <= limit
         device = self.runner.device
         padded = tuple(slots + [scratch] * (rows - len(slots)))
         if padded != self._row_slots[0]:
@@ -514,12 +522,22 @@ class DFlyProposer(DFlashProposer):
         if route is None:
             return out
         out, self._route_state, *rest = out
-        if self._tree_cut is not None and input_ids.shape[0] == self._tree_bucket:
+        if self._drafts_tree(input_ids.shape[0]):
             depth, path, *rest = rest
             self._tree = (depth, path)
         if self._dump_states:
             self._dump_rows(positions, bonus, out, rest[0])
         return out
+
+    def _drafts_tree(self, num_tokens: int) -> bool:
+        """Whether the draft program of `num_tokens` drafts a second path:
+        the draft bucket's, while the step's request is within
+        TPU_HY4_DFLY_TREE_MAX_CONTEXT."""
+        return (
+            self._tree_cut is not None
+            and num_tokens == self._tree_bucket
+            and self._tree_active
+        )
 
     @property
     def tree_drafts(self) -> bool:
@@ -619,7 +637,7 @@ class DFlyProposer(DFlashProposer):
                 sc_op=self._memory_sc,
             )
         out = draft(input_ids, positions, hidden, words)
-        tree = self._tree_cut is not None and input_ids.shape[0] == self._tree_bucket
+        tree = self._drafts_tree(input_ids.shape[0])
         branched: tuple[torch.Tensor, ...] | None = None
         if tree:
             drafts, probs, *rest = draft.draft_best_branch(
@@ -689,6 +707,15 @@ class DFlyProposer(DFlashProposer):
         with self.runner._precompile_timed("drafter first pass"):
             for num_tokens in self.draft_forward_buckets():
                 self._dummy_draft_forward(num_tokens, use_max_model_len=True, sync=True)
+            if self._tree_cut is not None and self._tree_max_context:
+                # The draft bucket's program without the second path.
+                self._tree_active = False
+                try:
+                    self._dummy_draft_forward(
+                        self._tree_bucket, use_max_model_len=True, sync=True
+                    )
+                finally:
+                    self._tree_active = True
 
     def _dummy_draft_forward(
         self, num_tokens: int, use_max_model_len: bool, sync: bool

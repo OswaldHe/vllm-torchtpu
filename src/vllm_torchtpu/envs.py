@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_TREE_COST: float = 0.0
     TPU_HY4_DFLY_TREE_COST_PER_1K: float = 0.0
     TPU_HY4_DFLY_TREE_NODE_COST: float = 0.0
+    TPU_HY4_DFLY_TREE_MAX_CONTEXT: int = 0
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
@@ -1058,6 +1059,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_HY4_DFLY_TREE_NODE_COST": env_nonnegative_float(
         "TPU_HY4_DFLY_TREE_NODE_COST", 0.0
+    ),
+    # The longest context (tokens) at which a request drafts and verifies a
+    # second path; past it, its steps run without one. 0: no limit.
+    "TPU_HY4_DFLY_TREE_MAX_CONTEXT": env_nonnegative_int(
+        "TPU_HY4_DFLY_TREE_MAX_CONTEXT", 0
     ),
     # Hy4-Flash verifies the drafts of plain-temperature requests from the
     # lm_head's vocab shards (models/hy_v4_flash/vocab_verify.py) instead of

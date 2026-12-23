@@ -180,6 +180,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HY4_DFLY_TREE_COST",
     "TPU_HY4_DFLY_TREE_COST_PER_1K",
     "TPU_HY4_DFLY_TREE_NODE_COST",
+    # Which of the draft bucket's two programs a step runs; both compile.
+    "TPU_HY4_DFLY_TREE_MAX_CONTEXT",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "USE_PHASED_PROFILER",
