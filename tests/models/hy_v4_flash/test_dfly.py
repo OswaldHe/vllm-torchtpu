@@ -143,6 +143,50 @@ def test_drafts_chain_each_token_into_the_next_correction():
     assert [e.argmax(-1).tolist() for e in seen] == [[3, 1], [4, 8], [5, 9]]
 
 
+def test_each_branch_takes_the_runner_up_at_its_depth_then_drafts_greedily():
+    """Branch j's draft j is the chain's runner-up there; its later drafts
+    read its own previous draft, in the same passes as the chain."""
+    vocab = 12
+
+    def top2(hidden):
+        p, t = hidden.softmax(-1).topk(2, dim=-1)
+        return t[:, 0], p[:, 0], t[:, 1], p[:, 1]
+
+    def embed(ids):
+        # Token t embeds to 3 * one-hot(t + 1): greedy drafts count up.
+        return 3.0 * torch.nn.functional.one_hot((ids + 1) % vocab, vocab).float()
+
+    model = SimpleNamespace(
+        block_size=4, hidden_correction=lambda hidden, e: hidden + e
+    )
+    fake = SimpleNamespace(
+        model=model, embed_input_ids=embed, top2_tokens_and_probs=top2
+    )
+    hidden = torch.zeros(2 * 4, vocab)
+    # Request 0's slots 1-3 hold runner-ups 8, 9 and 10.
+    hidden[1, 8], hidden[2, 9], hidden[3, 10] = 1.0, 2.0, 1.5
+
+    drafts, probs, branches, branch_probs = (
+        dfly.HYV4FlashDFlyForCausalLM.draft_branches(
+            fake, hidden, torch.tensor([2, 5]), 3
+        )
+    )
+
+    assert drafts.tolist() == [[3, 4, 5], [6, 7, 8]]
+    # Branch 1 starts on 8 and counts up from it (slot 2 then reads 8);
+    # branch 2 starts on 9, branch 3 on 10.
+    assert branches[0].tolist() == [[8, 9, 10], [0, 9, 10], [0, 0, 10]]
+    assert bool((branches[1].tril(-1) == 0).all())
+    want = (hidden[2] + embed(torch.tensor(3))).softmax(-1)[9]
+    torch.testing.assert_close(branch_probs[0, 1, 1], want)
+    want = (hidden[3] + embed(torch.tensor(9))).softmax(-1)[10]
+    torch.testing.assert_close(branch_probs[0, 1, 2], want)
+    assert bool((branch_probs.tril(-1) == 0).all())
+    torch.testing.assert_close(
+        probs[0, 0], (hidden[1] + embed(torch.tensor(2))).softmax(-1)[3]
+    )
+
+
 def test_top_tokens_are_the_argmax_of_the_logits():
     """Drafts take the vocab-parallel argmax (`get_top_tokens`): the logits'
     argmax, the first index on a tie, without gathering the logits."""
@@ -232,6 +276,44 @@ def test_int8_head_drafts_the_argmax_of_the_logits(tensor_parallel_group):
     assert got.dtype == torch.int64 and got.shape == (16,)
     assert got[1] == 5 and bool((got < org_vocab).all())
     assert torch.equal(got[clear], logits.argmax(-1)[clear])
+
+
+@pytest.mark.tpu_test
+def test_int8_head_gives_the_runner_up_and_both_probabilities(tensor_parallel_group):
+    """`top2_tokens_and_probs`: the bf16 logits' two best tokens wherever they
+    lead by more than the int8 error, with their softmax probabilities."""
+    vocab, org_vocab, k = 4224, 4200, 512
+    gen = torch.Generator().manual_seed(1)
+    weight = torch.randn(vocab, k, generator=gen) * 4 * k**-0.5
+    hidden = torch.randn(16, k, generator=gen)
+    weight, hidden = weight.bfloat16(), hidden.bfloat16()
+    draft = _int8_draft(vocab, org_vocab, weight, device="tpu")
+
+    tokens, probs, tokens2, probs2 = (
+        x.cpu()
+        for x in dfly.HYV4FlashDFlyForCausalLM.top2_tokens_and_probs(
+            draft, hidden.to("tpu")
+        )
+    )
+
+    logits = hidden.double() @ weight.double().T
+    logits[:, org_vocab:] = -torch.inf
+    top = logits.topk(3)
+    gap = 1e-2 * top.values[:, 0].abs()
+    clear = (top.values[:, 0] - top.values[:, 1] > gap) & (
+        top.values[:, 1] - top.values[:, 2] > gap
+    )
+    assert bool(clear.sum() > 8)
+    assert torch.equal(tokens[clear], top.indices[clear, 0])
+    assert torch.equal(tokens2[clear], top.indices[clear, 1])
+    assert bool((tokens2 != tokens).all())
+    softmax = logits.softmax(-1)
+    torch.testing.assert_close(
+        probs.double(), softmax.gather(1, tokens[:, None])[:, 0], rtol=0.06, atol=2e-3
+    )
+    torch.testing.assert_close(
+        probs2.double(), softmax.gather(1, tokens2[:, None])[:, 0], rtol=0.06, atol=2e-3
+    )
 
 
 class _Loader:

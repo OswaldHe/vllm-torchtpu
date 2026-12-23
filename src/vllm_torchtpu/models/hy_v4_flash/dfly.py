@@ -273,19 +273,26 @@ class HYV4FlashDFlyModel(nn.Module):
 
 
 @functools.cache
-def _int8_top_tokens_op(valid: int, with_sum: bool = False):
+def _int8_top_tokens_op(valid: int, with_sum: bool = False, with_second: bool = False):
     """`[rows, 2]` f32: each row's largest logit of an int8 lm_head shard and
     its shard index (`kernels/int8_top_tokens.py`); with `with_sum`, `[rows,
-    3]` with the shard's softmax denominator relative to that logit."""
+    3]` with the shard's softmax denominator relative to that logit; with
+    `with_second` too, `[rows, 5]` with the shard's runner-up logit and
+    index."""
+    assert with_sum or not with_second, "the runner-up rides with the sum"
 
     def run(x: jax.Array, wq: jax.Array, scale: jax.Array) -> jax.Array:
-        val, idx, *total = int8_top_tokens.int8_top_tokens(
-            x, wq, scale, valid=valid, with_sum=with_sum
+        val, idx, *rest = int8_top_tokens.int8_top_tokens(
+            x, wq, scale, valid=valid, with_sum=with_sum, with_second=with_second
         )
-        return jnp.concatenate([val, idx.astype(jnp.float32), *total], axis=1)
+        if with_second:
+            total, val2, idx2 = rest
+            rest = [total, val2, idx2.astype(jnp.float32)]
+        return jnp.concatenate([val, idx.astype(jnp.float32), *rest], axis=1)
 
-    width = 3 if with_sum else 2
+    width = 5 if with_second else 3 if with_sum else 2
     name = f"pallas::int8_top_tokens_v{valid}" + ("_sum" if with_sum else "")
+    name += "_second" if with_second else ""
     op = pallas.jax_op(name, run)
     op.register_fake(
         lambda x, wq, scale: x.new_empty((x.shape[0], width), dtype=torch.float32)
@@ -302,20 +309,28 @@ def _int8_top(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The argmax token, as `get_top_tokens` finds it (each rank's (value,
     index) pair, then the first rank with the largest value), and every
-    rank's `[rows, ranks, columns]` int8 `kernel` output, its values less the
-    largest. `head` is the target's lm_head, whose vocabulary shards the
-    kernel's indices count from."""
+    rank's `[rows, ranks, columns]` int8 `kernel` output, its values (the
+    maximum, and the runner-up of a 5-column kernel) less the largest and its
+    indices counted in the whole vocabulary. `head` is the target's lm_head,
+    whose vocabulary shards the kernel's indices count from."""
     out = kernel(hidden, weight, scale)
     start = head.shard_indices.org_vocab_start_index
-    out = torch.cat([out[:, :1], out[:, 1:2] + start, out[:, 2:]], dim=-1)
+    parts = [out[:, :1], out[:, 1:2] + start, out[:, 2:3]]
+    if out.shape[1] == 5:
+        parts += [out[:, 3:4], out[:, 4:5] + start]
+    out = torch.cat(parts, dim=-1)
     width = out.shape[1]
     if head.tp_size > 1:
         out = tensor_model_parallel_all_gather(out, dim=-1)
     out = out.view(hidden.shape[0], head.tp_size, width)
     rank = out[:, :, 0].argmax(dim=-1, keepdim=True)
     tokens = out[:, :, 1].gather(dim=-1, index=rank).squeeze(-1).to(torch.int64)
-    top = out[:, :, 0].gather(dim=-1, index=rank)
-    return tokens, torch.cat([out[..., :1] - top.unsqueeze(-1), out[..., 1:]], -1)
+    top = out[:, :, 0].gather(dim=-1, index=rank).unsqueeze(-1)
+    if width == 5:
+        return tokens, torch.cat(
+            [out[..., :1] - top, out[..., 1:3], out[..., 3:4] - top, out[..., 4:]], -1
+        )
+    return tokens, torch.cat([out[..., :1] - top, out[..., 1:]], -1)
 
 
 class HYV4FlashDFlyForCausalLM(nn.Module):
@@ -332,6 +347,7 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         self._target: HYV4FlashForCausalLM | None = None
         self._int8_head: Any = None
         self._int8_head_sum: Any = None
+        self._int8_head_second: Any = None
 
     def bind_target(self, target: HYV4FlashForCausalLM) -> None:
         # Not a submodule: the target's weights stay out of the draft's.
@@ -368,6 +384,9 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         self.register_buffer("head_scale", scale[None, :], persistent=False)
         self._int8_head = _int8_top_tokens_op(valid)
         self._int8_head_sum = _int8_top_tokens_op(valid, with_sum=True)
+        self._int8_head_second = _int8_top_tokens_op(
+            valid, with_sum=True, with_second=True
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self._target is not None, "bind_target first"
@@ -403,6 +422,75 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         # Each rank's denominator, rescaled to the best rank's logit: the
         # best token's exp is 1 of the sum.
         return tokens, 1.0 / (best[..., 2] * torch.exp(best[..., 0])).sum(dim=-1)
+
+    def top2_tokens_and_probs(
+        self, hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`top_tokens_and_probs`, then the runner-up token and its softmax
+        probability, all from the int8 head: the runner-up is the best of the
+        other ranks' maxima and the best rank's own runner-up."""
+        assert self._int8_head_second is not None, "needs TPU_HY4_DFLY_INT8_HEAD"
+        head = cast(Any, self._target).lm_head
+        kernel = self._int8_head_second
+        tokens, best = _int8_top(head, kernel, hidden, self.head_int8, self.head_scale)
+        denominator = (best[..., 2] * torch.exp(best[..., 0])).sum(dim=-1)
+        # The best rank's maximum (0 after `_int8_top`) gives way to its own
+        # runner-up; every other rank offers its maximum.
+        is_best = best[..., 0] == best[..., 0].amax(dim=-1, keepdim=True)
+        first = is_best.int().argmax(dim=-1, keepdim=True)
+        own = torch.zeros_like(is_best).scatter(-1, first, True)
+        value = torch.where(own, best[..., 3], best[..., 0])
+        index = torch.where(own, best[..., 4], best[..., 1])
+        second = value.argmax(dim=-1, keepdim=True)
+        tokens2 = index.gather(-1, second).squeeze(-1).to(torch.int64)
+        probs2 = torch.exp(value.gather(-1, second).squeeze(-1)) / denominator
+        return tokens, 1.0 / denominator, tokens2, probs2
+
+    def draft_branches(
+        self, hidden: torch.Tensor, bonus: torch.Tensor, count: int
+    ) -> tuple[torch.Tensor, ...]:
+        """`draft_tokens_and_probs` and, for every depth `j`, the branch that
+        takes the chain's runner-up at draft `j` and drafts greedily on from
+        it: `(drafts, probs, branches, branch_probs)`, the chain's `[R,
+        count]` and the branches' `[R, count, count]`, branch `j`'s draft
+        `k` at `[:, j - 1, k - 1]` for `k >= j` (zeros before). The branches
+        run in the chain's passes as extra rows, so a pass reads the head and
+        the correction once for all of them."""
+        block = self.model.block_size
+        rows = bonus.shape[0]
+        slots = hidden[: rows * block].unflatten(0, (-1, block))
+        depth = torch.arange(count, device=bonus.device)
+        previous = bonus
+        branch_previous = bonus.unsqueeze(1).expand(rows, count)
+        drafts, probs, branches, branch_probs = [], [], [], []
+        for k in range(1, count + 1):
+            inputs = torch.cat([previous.unsqueeze(1), branch_previous], dim=1)
+            states = slots[:, k].unsqueeze(1).expand(-1, count + 1, -1)
+            corrected = self.model.hidden_correction(
+                states.flatten(0, 1), self.embed_input_ids(inputs.flatten())
+            )
+            tokens, prob, tokens2, prob2 = (
+                x.view(rows, count + 1) for x in self.top2_tokens_and_probs(corrected)
+            )
+            # Branch k starts on the chain's runner-up; earlier ones go on.
+            start, going = depth == k - 1, depth < k - 1
+            token = torch.where(
+                start, tokens2[:, :1], torch.where(going, tokens[:, 1:], 0)
+            )
+            branches.append(token)
+            branch_probs.append(
+                torch.where(start, prob2[:, :1], torch.where(going, prob[:, 1:], 0.0))
+            )
+            branch_previous = torch.where(start | going, token, branch_previous)
+            previous = tokens[:, 0]
+            drafts.append(previous)
+            probs.append(prob[:, 0])
+        return (
+            torch.stack(drafts, dim=1),
+            torch.stack(probs, dim=1),
+            torch.stack(branches, dim=2),
+            torch.stack(branch_probs, dim=2),
+        )
 
     def forward(
         self,
