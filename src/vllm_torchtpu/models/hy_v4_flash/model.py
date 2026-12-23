@@ -67,6 +67,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels import dense_matmul as dense_matmul_kernel
 from vllm_torchtpu.kernels import moe_dense_expert_w8 as dense_moe_kernel
@@ -109,6 +110,7 @@ from vllm_torchtpu.models.hy_v4_flash.attention import (
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, FlashEngram
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
+from vllm_torchtpu.models.hy_v4_flash.tree import copy_tree_pages
 
 logger = init_logger(__name__)
 
@@ -1054,6 +1056,15 @@ class HYV4FlashModel(nn.Module):
             torch.zeros(self.engram_staging.size, dtype=torch.int32),
             persistent=False,
         )
+        # TPU_HY4_DFLY_TREE: the KV page copies of second-path steps, applied
+        # before the first layer (`tree.copy_tree_pages`).
+        self.register_buffer(
+            "tree_pages",
+            torch.zeros(8, dtype=torch.int32) if envs.TPU_HY4_DFLY_TREE else None,
+            persistent=False,
+        )
+        # The layers whose MLA caches the DFly drafter's layers share.
+        self.tree_shared: tuple[int, ...] = ()
         # The local heads of every Engram layer, in order: the hash kernel's
         # columns.
         engrams = sorted(
@@ -1128,6 +1139,10 @@ class HYV4FlashModel(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.tree_pages is not None:
+            copy_tree_pages(self.tree_pages[:4], self.paged_caches(shared=False))
+            copy_tree_pages(self.tree_pages[4:], self.paged_caches(shared=True))
+            self.tree_pages.zero_()
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -1173,6 +1188,26 @@ class HYV4FlashModel(nn.Module):
             hidden, out, post, out_weight, head.hc_head_fn, *stacks, indices
         )
         return x
+
+    def paged_caches(self, shared: bool | None = None) -> list[torch.Tensor]:
+        """Every layer's MLA caches and IndexPool caches, whose leading axis
+        is the KV page; none before they are bound (the memory probe). With
+        `shared`, only the MLA caches of the `tree_shared` layers, or only
+        the rest."""
+        caches: list[torch.Tensor] = []
+        for index, layer in enumerate(self.layers):
+            attn = cast(FlashDecoderLayer, layer).self_attn
+            _, _, kv_cache, _ = get_attention_context(attn.mla_attn.layer_name)
+            indexer = attn.compressed_indexer
+            if isinstance(kv_cache, torch.Tensor) or (
+                indexer is not None and indexer.tail_cache is None
+            ):
+                return []
+            if shared is None or shared == (index in self.tree_shared):
+                caches.extend(kv_cache)
+            if indexer is not None and not shared:
+                caches.extend([indexer.tail_cache, indexer.pool_cache])
+        return caches
 
     def _skipped_draft_rows(
         self, input_ids: torch.Tensor | None, num_tokens: int

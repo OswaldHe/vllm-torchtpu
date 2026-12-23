@@ -54,6 +54,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -75,6 +76,7 @@ from vllm_torchtpu.models.hy_v4_flash.model import (
     _text_config,
     dequantize_block_fp8,
 )
+from vllm_torchtpu.models.hy_v4_flash.tree import copy_tree_pages
 
 if TYPE_CHECKING:
     from vllm_torchtpu.models.hy_v4_flash.model import HYV4FlashForCausalLM
@@ -221,6 +223,8 @@ class HYV4FlashDFlyModel(nn.Module):
         self.hidden_correction = DFlyHiddenCorrection(
             config, settings.hidden_correction_width, f"{prefix}.hidden_correction"
         )
+        # The target backbone's `tree_pages`, with TPU_HY4_DFLY_TREE.
+        self.tree_pages: torch.Tensor | None = None
         width = settings.ffn_width
         if width is None and vllm_config.load_config.load_format == "dummy":
             # Random weights come with no tensors to read the width from.
@@ -259,6 +263,20 @@ class HYV4FlashDFlyModel(nn.Module):
             words: `[layers, N, 1, W]` int32 bits of the groups each layer's
                 queries attend to.
         """
+        if self.tree_pages is not None:
+            # A won second-path step's copy back of the shared caches, before
+            # the layers read them and the padding rows write the null block
+            # (`tree.py`).
+            caches: list[torch.Tensor] = []
+            for layer in self.layers:
+                attn = cast(DFlyDecoderLayer, layer).self_attn
+                _, _, kv_cache, _ = get_attention_context(attn.mla_attn.layer_name)
+                if isinstance(kv_cache, torch.Tensor):  # not bound yet
+                    caches = []
+                    break
+                caches.extend(kv_cache)
+            copy_tree_pages(self.tree_pages[4:6], caches)
+            self.tree_pages[4:6].zero_()
         block = self.block_size
         # Also fuses the padding rows' first slots, whose outputs go unread.
         hidden = inputs_embeds.clone()

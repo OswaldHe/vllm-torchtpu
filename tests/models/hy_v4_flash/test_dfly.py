@@ -94,6 +94,7 @@ def test_forward_fuses_slot_zero_and_runs_the_plain_residual():
 
     fake = SimpleNamespace(
         block_size=3,
+        tree_pages=None,
         mtp_fusion=lambda anchors, target: anchors + 100 * target,
         layers=[layer(0), layer(1)],
         norm=lambda hidden, residual: (hidden + residual, None),

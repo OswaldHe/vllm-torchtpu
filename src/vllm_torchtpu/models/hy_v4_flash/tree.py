@@ -23,14 +23,26 @@ program, and keeps whichever path the target accepts further.
 
 Both paths write their KV at the same positions, so the second gets its own
 copy of the request's current page: page 0, the KV block pool's null block,
-which the block manager never gives to a request. `copy_pages` copies the
-page there in every layer's MLA cache and IndexPool cache, and the second
-request's block table maps the page to it. After the forward the target's
-greedy tokens (from the drafter's int8 head) score both paths. When the
-second accepts more, its rows replace the first's: the hidden states, the
-input ids (so the drafts the sampler verifies, the token memory and the
-Engram carry follow), the IndexPool selections, and the page, copied back.
-Greedy requests only: the choice reads the target's greedy tokens.
+which the block manager never gives to a request. The second request's
+block table maps the page there. After the forward the target's greedy
+tokens (from the drafter's int8 head) score both paths. When the second
+accepts more, its rows replace the first's: the hidden states, the input ids
+(so the drafts the sampler verifies, the token memory and the Engram carry
+follow), the IndexPool selections, and the page, copied back. Greedy
+requests only: the choice reads the target's greedy tokens.
+
+The page copies run inside the forward programs, which hold the caches
+already (a program of its own pays about 15 us of host time per cache
+array, 1.6 ms for Hy4-Flash's 108). The backbone's `tree_pages` `[8]` int32
+holds four `(source, destination)` page pairs, `(0, 0)` copying nothing.
+Pairs 0 and 1 serve the caches the drafter doesn't share: the copy back
+that a won step leaves pending, then the step's copy to the scratch page.
+Pairs 2 and 3 do the same for the MLA caches of the target layers the
+drafter's layers share. The target's forward applies them before its first
+layer and clears them (`copy_tree_pages`). The drafter's forward runs right
+after a won step and reads the shared caches, so it applies pair 2 first
+and clears it: its padding rows then write the null block (`_null_rows`),
+and a later copy back would carry those writes into the request's page.
 """
 
 from __future__ import annotations
@@ -59,21 +71,28 @@ logger = init_logger(__name__)
 SCRATCH_PAGE = 0
 
 
-def _copy_op(pools: int):
-    """`copy_pages` on `pools` caches, each donated and updated in place."""
+def _copy(
+    src: jax.Array, dst: jax.Array, caches: list[jax.Array]
+) -> tuple[jax.Array, ...]:
+    return copy_pages(src, dst, *caches)
 
-    def run(src: jax.Array, dst: jax.Array, *caches: jax.Array):
-        return copy_pages(src, dst, *caches)
 
-    op = pallas.jax_op(
-        f"pallas::copy_pages_p{pools}",
-        run,
-        donate_argnums=tuple(range(2, 2 + pools)),
-    )
-    op.register_fake(
-        lambda src, dst, *caches: tuple(torch.empty_like(c) for c in caches)
-    )
-    return op
+# `copy_pages` on any number of caches, each donated and updated in place.
+_copy_op = pallas.jax_op("pallas::hy4_flash_copy_pages", _copy, donate_argnums=(2,))
+_copy_op.register_fake(
+    lambda src, dst, caches: tuple(torch.empty_like(c) for c in caches)
+)
+
+
+def copy_tree_pages(plan: torch.Tensor, caches: list[torch.Tensor]) -> None:
+    """In a forward: the `(source, destination)` page pairs of `plan` (a
+    slice of `tree_pages`) on every one of `caches`, in place, in order."""
+    if not caches:
+        return
+    src = plan[0::2].contiguous()
+    dst = plan[1::2].contiguous()
+    for cache, new in zip(caches, _copy_op(src, dst, caches)):
+        cache.copy_(new)
 
 
 def stage_second_request(
@@ -106,17 +125,19 @@ def add_second_request(
     distribution: torch.Tensor,
     path: torch.Tensor,
     mask: torch.Tensor | None,
+    plan: torch.Tensor,
     *,
     q: int,
     width: int,
     block_size: int,
 ) -> tuple[torch.Tensor, ...]:
     """Rows `[q, 2 q)` as a second request: the first's bonus, then `path`
-    `[1, >= q - 1]`, at the first's positions, unpadded in `mask` (all in
+    `[1, >= q - 1]`, at the first's positions, unpadded in `mask`; and in
+    `plan` the copy of the first's page that holds the window to
+    `SCRATCH_PAGE`, which the second's block table maps it to (all in
     place). Returns the step's attention metadata with that request,
-    `(query_start_loc, seq_lens, block_tables, request_distribution)`,
-    and `[1]` the first's page that holds the window, which the second's
-    block table maps to `SCRATCH_PAGE`."""
+    `(query_start_loc, seq_lens, block_tables, request_distribution)`, and
+    `[1]` that page."""
     ids = torch.cat([input_ids[:1], path[0, : q - 1].to(input_ids.dtype)])
     input_ids[q : 2 * q].copy_(ids)
     positions[q : 2 * q].copy_(positions[:q])
@@ -132,6 +153,9 @@ def add_second_request(
     columns = torch.arange(width, device=tables.device)
     shadow = torch.where(columns == page, SCRATCH_PAGE, row)
     tables = torch.cat([row, shadow, tables[2 * width :]])
+    for pair in (1, 3):
+        plan[2 * pair : 2 * pair + 1].copy_(main.to(plan.dtype))
+        plan[2 * pair + 1 : 2 * pair + 2].fill_(SCRATCH_PAGE)
     # Both windows are static verify windows (`[decode, verify, mixed]` ends).
     step = torch.tensor([0, 1, 1], dtype=distribution.dtype, device=qsl.device)
     return qsl, seq_lens, tables, distribution + step, main.to(torch.int32)
@@ -144,16 +168,16 @@ def keep_the_winner(
     main: torch.Tensor,
     snapshots: list[torch.Tensor],
     greedy: torch.Tensor,
+    plan: torch.Tensor,
     *,
     q: int,
     skipped: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     """Score both windows' drafts against the target's `greedy` tokens `[2
     q]`; where the second accepts more, its rows replace the first's in
     `input_ids` and `snapshots` (in place) and in the returned hidden
-    states, and the returned `[1]` destination of the page copy back is
-    `main`, else `SCRATCH_PAGE` (nothing to copy). Rows `[q, 2 q)` go back
-    to padding in `mask`."""
+    states, and `plan` holds the copy of `SCRATCH_PAGE` back to page `main`
+    (else no copy). Rows `[q, 2 q)` go back to padding in `mask`."""
     greedy = greedy.view(2, q)
     drafted = input_ids[: 2 * q].view(2, q)[:, 1:].to(greedy.dtype)
     right = (drafted == greedy[:, :-1]) & (drafted != skipped)
@@ -165,7 +189,11 @@ def keep_the_winner(
         snapshot[:q].copy_(torch.where(win, snapshot[q : 2 * q], snapshot[:q]))
     if mask is not None:
         mask[q : 2 * q].fill_(True)
-    return hidden, torch.where(win, main, SCRATCH_PAGE)
+    back = torch.where(win, main, SCRATCH_PAGE).to(plan.dtype)
+    plan.fill_(SCRATCH_PAGE)
+    for pair in (0, 2):
+        plan[2 * pair + 1 : 2 * pair + 2].copy_(back)
+    return hidden
 
 
 def _signature(*tensors: torch.Tensor) -> tuple:
@@ -184,61 +212,33 @@ class TreeStep:
         draft = proposer.draft_model
         q, width, block_size = self.q, self.width, self.block_size
         skipped = self._skipped
-        layers = runner.vllm_config.compilation_config.static_forward_context
-        pools: list[torch.Tensor] = []
-        for layer in backbone.layers:
-            attn = layer.self_attn
-            pools.extend(layers[attn.mla_attn.layer_name].kv_cache)
-            indexer = attn.compressed_indexer
-            if indexer is not None:
-                pools.extend([indexer.tail_cache, indexer.pool_cache])
-        assert all(p.shape[0] == pools[0].shape[0] for p in pools), "pages"
-        self._pools = pools
-        self._scratch = torch.tensor(
-            [SCRATCH_PAGE], dtype=torch.int32, device=runner.device
-        )
-        op = _copy_op(len(pools))
+        assert backbone.tree_pages is not None, "TPU_HY4_DFLY_TREE"
+        self._plan = backbone.tree_pages
 
-        def copy(src: torch.Tensor, dst: torch.Tensor, caches: list[torch.Tensor]):
-            for cache, new in zip(caches, op(src, dst, *caches)):
-                cache.copy_(new)
-
-        def prepare(
-            input_ids, positions, qsl, seq_lens, tables, distribution, path, mask
-        ):
+        def prepare(input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan):
             return add_second_request(
-                input_ids,
-                positions,
-                qsl,
-                seq_lens,
-                tables,
-                distribution,
-                path,
-                mask,
-                q=q,
-                width=width,
-                block_size=block_size,
-            )
+                input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan,
+                q=q, width=width, block_size=block_size,
+            )  # fmt: skip
 
-        def finish(hidden, input_ids, mask, main, snapshots: list[torch.Tensor]):
+        def finish(hidden, input_ids, mask, main, snapshots: list[torch.Tensor], plan):
             greedy = draft.top_tokens(hidden[: 2 * q])
             return keep_the_winner(
-                hidden, input_ids, mask, main, snapshots, greedy, q=q, skipped=skipped
-            )
+                hidden, input_ids, mask, main, snapshots, greedy, plan,
+                q=q, skipped=skipped,
+            )  # fmt: skip
 
         # The input shapes `precompile` compiled for, checked at the first step.
         self._signature: tuple | None = None
         self._checked = False
-        self._copy = tpu_compile(copy)
         self._prepare = tpu_compile(prepare)
         self._finish = tpu_compile(finish)
 
     @torch.no_grad()
     def precompile(self, runner: Any) -> None:
         """Compile the step's programs before serving (a compile mid-serving
-        allocates HBM scratch next to a full KV cache): `prepare` on zeros
-        shaped like a step's, the copy with nothing to copy, and `finish`,
-        whose two paths then tie, so it changes nothing it writes."""
+        allocates HBM scratch next to a full KV cache): `prepare` and
+        `finish` on zeros shaped like a step's and a plan of their own."""
         q, device = self.q, runner.device
         tokens = min(p for p in runner.num_tokens_paddings if p >= 2 * q)
         reqs = runner.num_reqs_max_model_len
@@ -246,7 +246,9 @@ class TreeStep:
         input_ids = torch.zeros(tokens, dtype=runner.input_ids_cpu.dtype, device=device)
         positions = torch.zeros(tokens, dtype=runner.positions_cpu.dtype, device=device)
         state = getattr(runner, "_token_padding_state", None)
-        mask = None if state is None else state.local_padding_mask
+        mask = None if state is None else state.local_padding_mask.clone()
+        plan = torch.zeros_like(self._plan)
+        snapshots = [s.clone() for s in self._proposer._snapshots]
         *_, main = self._prepare(
             input_ids,
             positions,
@@ -256,14 +258,14 @@ class TreeStep:
             torch.zeros(3, dtype=int32, device=device),
             torch.zeros((1, q - 1), dtype=torch.int64, device=device),
             mask,
+            plan,
         )
-        self._copy(self._scratch, self._scratch, self._pools)
         hidden = torch.zeros(
             (tokens, runner.model_config.get_hidden_size()),
             dtype=runner.model_config.dtype,
             device=device,
         )
-        self._finish(hidden, input_ids, mask, main, list(self._proposer._snapshots))
+        self._finish(hidden, input_ids, mask, main, snapshots, plan)
         self._signature = _signature(input_ids, positions, hidden)
         logger.info("Hy4-Flash DFly tree steps compiled for %d-token buckets", tokens)
 
@@ -335,8 +337,8 @@ class TreeStep:
             md.request_distribution,
             path[1],
             mask,
+            self._plan,
         )
-        self._copy(main, self._scratch, self._pools)
         replaced: dict[int, Any] = {}
         for value in saved.values():
             if id(value) not in replaced:
@@ -352,10 +354,9 @@ class TreeStep:
             hidden, aux = forward()
         finally:
             context.attn_metadata = saved
-        hidden, back = self._finish(
-            hidden, input_ids, mask, main, list(self._proposer._snapshots)
+        hidden = self._finish(
+            hidden, input_ids, mask, main, list(self._proposer._snapshots), self._plan
         )
-        self._copy(self._scratch, back, self._pools)
         spec = runner._step_spec_decode_metadata
         spec.draft_token_ids = compiled_extract_draft_token_ids(
             input_ids,

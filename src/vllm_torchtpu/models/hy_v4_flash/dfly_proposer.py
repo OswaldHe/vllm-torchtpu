@@ -199,6 +199,15 @@ class DFlyProposer(DFlashProposer):
                 "TPU_HY4_DFLY_MEMORY routes drafts by their survival: set "
                 "TPU_HY4_DFLY_SKIP_DRAFTS=1"
             )
+        if envs.TPU_HY4_DFLY_TREE:
+            if not envs.TPU_HY4_DFLY_SKIP_DRAFTS:
+                raise NotImplementedError(
+                    "TPU_HY4_DFLY_TREE cuts second paths by their survival: set "
+                    "TPU_HY4_DFLY_SKIP_DRAFTS=1"
+                )
+            # The drafter applies a won step's KV page copy back (`tree.py`).
+            draft.model.tree_pages = target_model.model.tree_pages
+            target_model.model.tree_shared = tuple(self.settings.kv_layers)
         if envs.TPU_HY4_DFLY_SKIP_DRAFTS:
             if not envs.TPU_HY4_DFLY_INT8_HEAD:
                 raise NotImplementedError(
@@ -501,6 +510,11 @@ class DFlyProposer(DFlashProposer):
         if self._dump_states:
             self._dump_rows(positions, bonus, out, rest[0])
         return out
+
+    @property
+    def tree_drafts(self) -> bool:
+        """Whether the drafter drafts second paths (TPU_HY4_DFLY_TREE)."""
+        return self._tree_cut is not None
 
     def tree_path(self, req_id: str) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The second path the latest proposal drafted for `req_id`, `([1]
