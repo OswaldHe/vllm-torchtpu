@@ -61,9 +61,7 @@ from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging
 from vllm_torchtpu.kernels.page_copy import copy_pages
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner.tpu_runner_async_output import (
-    compiled_extract_draft_token_ids,
-)
+from vllm_torchtpu.runner.tpu_runner_async_output import extract_draft_token_ids
 
 logger = init_logger(__name__)
 
@@ -203,30 +201,63 @@ def _signature(*tensors: torch.Tensor) -> tuple:
 class TreeStep:
     """Runs the steps whose one request's second path fits (`path`)."""
 
-    def __init__(self, runner: Any, proposer: Any, backbone: Any) -> None:
+    def __init__(
+        self,
+        runner: Any,
+        proposer: Any,
+        backbone: Any,
+        windows: Any = None,
+        layout: EngramStaging | None = None,
+    ) -> None:
+        """`windows` (`hooks.VerifyWindows`, with the Engram staging's
+        `layout`) carries the Engram lookbacks; the step runs its carries
+        inside its own two programs, which cost less host time than
+        separate ones."""
         self.q = proposer.speculative_config.num_speculative_tokens + 1
         self.block_size = runner.cache_config.block_size
         self.width = runner.max_num_blocks_per_req
         self._proposer = proposer
         self._skipped = proposer.mask_token_id
+        self._windows = windows
+        self._layout = layout
         draft = proposer.draft_model
         q, width, block_size = self.q, self.width, self.block_size
-        skipped = self._skipped
+        skipped, skipped_id = self._skipped, runner._skipped_draft_token_id
         assert backbone.tree_pages is not None, "TPU_HY4_DFLY_TREE"
         self._plan = backbone.tree_pages
+        carry = None if windows is None else windows.op
+        lookbacks = (0, 0) if layout is None else (layout.lookback, layout.requests)
 
-        def prepare(input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan):
+        def prepare(
+            input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan,
+            staged, carried, rejected,
+        ):  # fmt: skip
+            if carry is not None:
+                lookback, _ = carry(
+                    staged, carried, rejected, input_ids.to(torch.int32)
+                )
+                staged[lookbacks[0] : lookbacks[1]].copy_(lookback)
             return add_second_request(
                 input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan,
                 q=q, width=width, block_size=block_size,
             )  # fmt: skip
 
-        def finish(hidden, input_ids, mask, main, snapshots: list[torch.Tensor], plan):
+        def finish(
+            hidden, input_ids, mask, main, snapshots: list[torch.Tensor], plan,
+            logits_indices, target_indices, staged, carried, rejected,
+        ):  # fmt: skip
             greedy = draft.top_tokens(hidden[: 2 * q])
-            return keep_the_winner(
+            hidden = keep_the_winner(
                 hidden, input_ids, mask, main, snapshots, greedy, plan,
                 q=q, skipped=skipped,
             )  # fmt: skip
+            drafts = extract_draft_token_ids(
+                input_ids, logits_indices, target_indices, skipped_id
+            )
+            if carry is not None:
+                # The windows the next step carries, from the winner's ids.
+                _, carried = carry(staged, carried, rejected, input_ids.to(torch.int32))
+            return hidden, drafts, carried
 
         # The input shapes `precompile` compiled for, checked at the first step.
         self._signature: tuple | None = None
@@ -249,6 +280,12 @@ class TreeStep:
         mask = None if state is None else state.local_padding_mask.clone()
         plan = torch.zeros_like(self._plan)
         snapshots = [s.clone() for s in self._proposer._snapshots]
+        if self._windows is None:
+            staged = carried = rejected = torch.zeros(1, dtype=int32, device=device)
+        else:
+            assert self._layout is not None
+            staged = torch.zeros(self._layout.size, dtype=int32, device=device)
+            carried, rejected = self._windows.carry_inputs(runner, self._layout, device)
         *_, main = self._prepare(
             input_ids,
             positions,
@@ -259,14 +296,23 @@ class TreeStep:
             torch.zeros((1, q - 1), dtype=torch.int64, device=device),
             mask,
             plan,
+            staged,
+            carried,
+            rejected,
         )
         hidden = torch.zeros(
             (tokens, runner.model_config.get_hidden_size()),
             dtype=runner.model_config.dtype,
             device=device,
         )
-        self._finish(hidden, input_ids, mask, main, snapshots, plan)
-        self._signature = _signature(input_ids, positions, hidden)
+        # A one-request step's logits rows: its window's, padded.
+        rows = min(p for p in runner._verify_logits_paddings() if p >= q)
+        indices = torch.zeros(rows, dtype=int32, device=device)
+        self._finish(
+            hidden, input_ids, mask, main, snapshots, plan,
+            indices, indices, staged, carried, rejected,
+        )  # fmt: skip
+        self._signature = _signature(input_ids, positions, hidden, indices)
         logger.info("Hy4-Flash DFly tree steps compiled for %d-token buckets", tokens)
 
     def path(self, runner: Any, num_tokens: int) -> Any:
@@ -302,30 +348,39 @@ class TreeStep:
         positions: torch.Tensor,
         path: tuple[torch.Tensor, torch.Tensor],
         forward: Callable[[], tuple[torch.Tensor, Any]],
-        redo: Callable[[torch.Tensor], None] | None,
+        staged: torch.Tensor | None,
     ) -> tuple[torch.Tensor, Any]:
         """The step's forward with the second path in rows `[q, 2 q)`, as
         `(hidden_states, aux_hidden_states)` with the winner's in rows
-        `[0, q)`. `forward` runs the model; `redo` records the Engram carry
-        again from the winner's ids."""
+        `[0, q)`. `forward` runs the model; `staged` is the Engram staging
+        (`engram_inputs`), whose lookbacks the step carries."""
         context = get_forward_context()
         saved = context.attn_metadata
         assert isinstance(saved, dict), "per-layer attention metadata"
         md = next(iter(saved.values()))
         assert md.block_tables.numel() == md.seq_lens.numel() * self.width
+        spec = runner._step_spec_decode_metadata
         if not self._checked:
             self._checked = True
             hidden = torch.empty(
                 (input_ids.shape[0], runner.model_config.get_hidden_size()),
                 dtype=runner.model_config.dtype,
             )
-            if self._signature != _signature(input_ids, positions, hidden):
+            got = _signature(input_ids, positions, hidden, spec.final_logits_indices)
+            if self._signature != got:
                 logger.warning(
                     "Hy4-Flash DFly tree step inputs differ from the precompiled "
                     "ones (%s, not %s): the step compiles now",
-                    _signature(input_ids, positions, hidden),
+                    got,
                     self._signature,
                 )
+        if self._windows is None:
+            staged = carried = rejected = self._plan[:1]
+        else:
+            assert self._layout is not None and staged is not None
+            carried, rejected = self._windows.start_step(
+                runner, self._layout, input_ids.device
+            )
         state = getattr(runner, "_token_padding_state", None)
         mask = None if state is None else state.local_padding_mask
         qsl, seq_lens, tables, distribution, main = self._prepare(
@@ -338,6 +393,9 @@ class TreeStep:
             path[1],
             mask,
             self._plan,
+            staged,
+            carried,
+            rejected,
         )
         replaced: dict[int, Any] = {}
         for value in saved.values():
@@ -354,16 +412,19 @@ class TreeStep:
             hidden, aux = forward()
         finally:
             context.attn_metadata = saved
-        hidden = self._finish(
-            hidden, input_ids, mask, main, list(self._proposer._snapshots), self._plan
-        )
-        spec = runner._step_spec_decode_metadata
-        spec.draft_token_ids = compiled_extract_draft_token_ids(
+        hidden, spec.draft_token_ids, carried = self._finish(
+            hidden,
             input_ids,
+            mask,
+            main,
+            list(self._proposer._snapshots),
+            self._plan,
             spec.final_logits_indices,
             spec.target_logits_indices,
-            runner._skipped_draft_token_id,
+            staged,
+            carried,
+            rejected,
         )
-        if redo is not None:
-            redo(input_ids)
+        if self._windows is not None:
+            self._windows.keep(carried)
         return hidden, aux

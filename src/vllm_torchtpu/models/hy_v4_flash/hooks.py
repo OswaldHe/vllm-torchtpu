@@ -182,7 +182,7 @@ class HYV4FlashHooks(ModelHooks):
         num_tokens = int(inputs.positions.shape[-1])
         tree = self._tree
         path = None if tree is None else tree.path(runner, num_tokens)
-        windows = redo = None
+        windows = target = None
         if backbone.engram_layers():
             target = backbone.engram_inputs
             layout = backbone.engram_staging
@@ -197,10 +197,9 @@ class HYV4FlashHooks(ModelHooks):
             target.copy_(
                 torch.from_numpy(self._staging).to(target.device, non_blocking=True)
             )
-            if windows is not None:
+            if windows is not None and path is None:
                 assert inputs.input_ids is not None, "Engram needs the input ids"
                 windows.step(runner, target, layout, inputs.input_ids)
-                redo = functools.partial(windows.redo, runner, target, layout)
         if tree is None or path is None:
             return None
         assert inputs.input_ids is not None and inputs.inputs_embeds is None
@@ -217,7 +216,7 @@ class HYV4FlashHooks(ModelHooks):
                 inputs.intermediate_tensors,
                 inputs.model_kwargs,
             ),
-            redo,
+            target,
         )
 
     def _tree_step(self, runner: Any, backbone: Any) -> TreeStep | None:
@@ -228,7 +227,13 @@ class HYV4FlashHooks(ModelHooks):
 
             drafter = getattr(runner, "drafter", None)
             if isinstance(drafter, DFlyProposer) and drafter.tree_drafts:
-                self._tree = TreeStep(runner, drafter, backbone)
+                self._tree = TreeStep(
+                    runner,
+                    drafter,
+                    backbone,
+                    self._verify_windows(runner, backbone),
+                    backbone.engram_staging if backbone.engram_layers() else None,
+                )
         return self._tree
 
     def precompile(self, runner: Any) -> None:
@@ -342,12 +347,17 @@ class VerifyWindows:
     def __init__(self, width: int, layout: EngramStaging) -> None:
         self.width = width
         self._windows: torch.Tensor | None = None
-        # The windows `step` started from (`redo`).
-        self._previous: torch.Tensor | None = None
         self._no_rejected: torch.Tensor | None = None
         # Request id -> (row, tokens) of the last step's chunks.
         self._rows: dict[str, tuple[int, int]] = {}
-        self._carry = _carry_op(layout, width)
+        # The carry kernel, which `tree.TreeStep` runs inside its programs.
+        self.op = _carry_op(layout, width)
+        op = self.op
+
+        def carry(staged, windows, rejected, ids):
+            return op(staged, windows, rejected, ids)
+
+        self._carry = tpu_compile(carry)
 
     def stage(self, runner: Any, layout: EngramStaging, staging: np.ndarray) -> None:
         """Stage the carry fields (`EngramStaging`) of this step's chunk."""
@@ -391,33 +401,35 @@ class VerifyWindows:
     ) -> None:
         """Put the carried lookbacks in `inputs` (`engram_inputs`, staged),
         and keep this step's windows."""
-        pre = runner._pre_async_results
-        rejected = None if pre is None else pre.spec_decode_num_rejected_tokens
-        if rejected is None:
-            rejected = self._zeros(runner, inputs.device)
-        windows = self._windows
-        if windows is None:
-            windows = self._start(layout, inputs.device)
-        self._previous = windows
+        windows, rejected = self.start_step(runner, layout, inputs.device)
         lookback, self._windows = self._carry(
             inputs, windows, rejected, input_ids.to(torch.int32)
         )
         inputs[layout.lookback : layout.requests].copy_(lookback)
 
-    def redo(
-        self, runner: Any, inputs: torch.Tensor, layout: EngramStaging, input_ids
-    ) -> None:
-        """Keep this step's windows from `input_ids` instead: `step` again
-        from the windows before it, after the step changed its ids. The
-        lookbacks come out as `step` put them in `inputs`."""
-        assert self._previous is not None, "step first"
+    def start_step(
+        self, runner: Any, layout: EngramStaging, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The carry's inputs for this step: the windows the last step left
+        and the runner's rejected counts."""
         pre = runner._pre_async_results
         rejected = None if pre is None else pre.spec_decode_num_rejected_tokens
         if rejected is None:
-            rejected = self._zeros(runner, inputs.device)
-        _, self._windows = self._carry(
-            inputs, self._previous, rejected, input_ids.to(torch.int32)
-        )
+            rejected = self._zeros(runner, device)
+        windows = self._windows
+        if windows is None:
+            windows = self._start(layout, device)
+        return windows, rejected
+
+    def carry_inputs(
+        self, runner: Any, layout: EngramStaging, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero windows and rejected counts shaped like a step's."""
+        return self._start(layout, device), self._zeros(runner, device)
+
+    def keep(self, windows: torch.Tensor) -> None:
+        """The windows of a step that carried in a program of its own."""
+        self._windows = windows
 
     def _zeros(self, runner: Any, device: torch.device) -> torch.Tensor:
         if self._no_rejected is None:
@@ -451,8 +463,8 @@ class VerifyWindows:
 
 
 def _carry_op(layout: EngramStaging, width: int):
-    """`engram_hash.engram_carry` as a compiled function of `(staged,
-    windows, rejected, ids)`."""
+    """`engram_hash.engram_carry` as an op of `(staged, windows, rejected,
+    ids)`."""
     from torch.tpu import pallas
 
     def run(
@@ -471,13 +483,4 @@ def _carry_op(layout: EngramStaging, width: int):
             windows.new_empty(windows.shape),
         )
     )
-
-    def carry(
-        staged: torch.Tensor,
-        windows: torch.Tensor,
-        rejected: torch.Tensor,
-        ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return op(staged, windows, rejected, ids)
-
-    return tpu_compile(carry)
+    return op
