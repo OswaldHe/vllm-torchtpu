@@ -26,6 +26,8 @@ in VMEM, where the running maximum and its first index are kept, so only the
 `[rows]` value and index leave the kernel. The two parts go through the MXU
 as one matmul of twice the rows: a few rows cost about what the weight's
 passage through the MXU does, so a second matmul would double that.
+With `with_second`, the runner-up (its value and first index) is kept the
+same way, for a drafter that branches on its second-best token.
 """
 
 from __future__ import annotations
@@ -60,11 +62,12 @@ def quantize_rows(w: jax.Array) -> tuple[jax.Array, jax.Array]:
     return wq.astype(jnp.int8), scale[None, :]
 
 
-def _kernel(x_ref, w_ref, s_ref, *refs, rows, valid, split, with_sum):
-    if with_sum:
-        val_ref, idx_ref, sum_ref, xq_ref, xs_ref = refs
-    else:
-        (val_ref, idx_ref, xq_ref, xs_ref), sum_ref = refs, None
+def _kernel(x_ref, w_ref, s_ref, *refs, rows, valid, split, with_sum, with_second):
+    refs = list(refs)
+    val_ref, idx_ref = refs.pop(0), refs.pop(0)
+    sum_ref = refs.pop(0) if with_sum else None
+    val2_ref, idx2_ref = (refs.pop(0), refs.pop(0)) if with_second else (None, None)
+    xq_ref, xs_ref = refs
     j = pl.program_id(0)
     t = x_ref.shape[0]
 
@@ -84,6 +87,10 @@ def _kernel(x_ref, w_ref, s_ref, *refs, rows, valid, split, with_sum):
         idx_ref[...] = jnp.zeros(idx_ref.shape, jnp.int32)
         if sum_ref is not None:
             sum_ref[...] = jnp.zeros(sum_ref.shape, jnp.float32)
+        if val2_ref is not None:
+            assert idx2_ref is not None
+            val2_ref[...] = jnp.full(val2_ref.shape, -jnp.inf, jnp.float32)
+            idx2_ref[...] = jnp.zeros(idx2_ref.shape, jnp.int32)
 
     acc = lax.dot_general(
         xq_ref[...], w_ref[...], _NT, preferred_element_type=jnp.int32
@@ -107,12 +114,31 @@ def _kernel(x_ref, w_ref, s_ref, *refs, rows, valid, split, with_sum):
         )
     # Strictly greater: an earlier block keeps a tie, as argmax does.
     better = best > val_ref[...]
+    if val2_ref is not None:
+        assert idx2_ref is not None
+        # The block's runner-up: its best without the first maximum.
+        rest = jnp.where(col == first, -jnp.inf, logits)
+        best2 = jnp.max(rest, axis=1, keepdims=True)
+        first2 = jnp.min(
+            jnp.where(rest == best2, col, jnp.iinfo(jnp.int32).max),
+            axis=1,
+            keepdims=True,
+        )
+        # A new best demotes the old one unless the block's runner-up beats
+        # it; otherwise the block's best competes for second place. Earlier
+        # blocks keep ties.
+        up = jnp.where(best2 > val_ref[...], best2, val_ref[...])
+        up_idx = jnp.where(best2 > val_ref[...], first2, idx_ref[...])
+        down = best > val2_ref[...]
+        val2_ref[...] = jnp.where(better, up, jnp.where(down, best, val2_ref[...]))
+        idx2_ref[...] = jnp.where(better, up_idx, jnp.where(down, first, idx2_ref[...]))
     val_ref[...] = jnp.where(better, best, val_ref[...])
     idx_ref[...] = jnp.where(better, first, idx_ref[...])
 
 
 @functools.partial(
-    jax.jit, static_argnames=("valid", "split", "block_rows", "with_sum")
+    jax.jit,
+    static_argnames=("valid", "split", "block_rows", "with_sum", "with_second"),
 )
 def int8_top_tokens(
     x: jax.Array,
@@ -123,6 +149,7 @@ def int8_top_tokens(
     split: bool = True,
     block_rows: int = 2048,
     with_sum: bool = False,
+    with_second: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Each row's largest logit `x @ (wq * scale).T` and its first index.
 
@@ -135,10 +162,13 @@ def int8_top_tokens(
         block_rows: Weight rows per grid step, a multiple of 128.
         with_sum: Also return each row's `sum(exp(logits - maximum))` over
             the valid columns, from which a softmax over shards follows.
+        with_second: Also return each row's runner-up: the largest logit at
+            another index, and its first index.
 
     Returns:
         `([T, 1] f32, [T, 1] int32)`: the maximum and its index in `[0, N)`;
-        with `with_sum`, then the `[T, 1] f32` sum.
+        with `with_sum`, then the `[T, 1] f32` sum; with `with_second`, then
+        the runner-up's `[T, 1] f32` value and `[T, 1] int32` index.
     """
     num_rows, k = x.shape
     n = wq.shape[0]
@@ -149,14 +179,24 @@ def int8_top_tokens(
     assert scale.shape == (1, n) and scale.dtype == jnp.float32, scale.shape
     assert 0 < valid <= n and block_rows % 128 == 0, (valid, n, block_rows)
     rows = min(block_rows, n)
-    out_shape = (
+    pair = (
         jax.ShapeDtypeStruct((t, 1), jnp.float32),
         jax.ShapeDtypeStruct((t, 1), jnp.int32),
-    ) + ((jax.ShapeDtypeStruct((t, 1), jnp.float32),) if with_sum else ())
+    )
+    out_shape = (
+        pair
+        + ((jax.ShapeDtypeStruct((t, 1), jnp.float32),) if with_sum else ())
+        + (pair if with_second else ())
+    )
     passes = 2 if split else 1
     out = pl.pallas_call(
         functools.partial(
-            _kernel, rows=rows, valid=valid, split=split, with_sum=with_sum
+            _kernel,
+            rows=rows,
+            valid=valid,
+            split=split,
+            with_sum=with_sum,
+            with_second=with_second,
         ),
         grid=(pl.cdiv(n, rows),),
         in_specs=[

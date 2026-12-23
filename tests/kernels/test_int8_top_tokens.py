@@ -140,3 +140,54 @@ def test_int8_top_tokens_sums_the_softmax_denominator(valid, block_rows):
         jnp.asarray(x), wq, scale, valid=valid, block_rows=block_rows
     )
     np.testing.assert_array_equal(np.asarray(idx), np.asarray(plain_idx))
+
+
+@pytest.mark.parametrize(
+    "num_rows, n, valid, block_rows",
+    [(8, 15104, 15104, 2048), (13, 2944, 2900, 1024)],
+)
+def test_int8_top_tokens_finds_the_runner_up(num_rows, n, valid, block_rows):
+    rng = np.random.default_rng(3 + n)
+    k = 3072 if n == 15104 else 512
+    x = _rows(rng, num_rows, k)
+    w = (rng.standard_normal((n, k)) * 3 * k**-0.5).astype(jnp.bfloat16)
+    # Row 0's best and second best in one block, row 1's in two: weight rows
+    # on channels only row 0 (a) or row 1 (b) has.
+    a, b = 1, 2
+    x[:, [a, b]] = 0
+    x[0, a] = x[1, b] = 50
+    for row, chan, size in ((5, a, 2.0), (9, a, 1.6), (17, b, 2.0), (n - 200, b, 1.6)):
+        w[row] = 0
+        w[row, chan] = size
+    wq, scale = itt.quantize_rows(jnp.asarray(w))
+
+    val, idx, total, val2, idx2 = itt.int8_top_tokens(
+        jnp.asarray(x),
+        wq,
+        scale,
+        valid=valid,
+        block_rows=block_rows,
+        with_sum=True,
+        with_second=True,
+    )
+
+    val2, idx2 = np.asarray(val2)[:, 0], np.asarray(idx2)[:, 0]
+    idx = np.asarray(idx)[:, 0]
+    deq = np.asarray(wq, np.float64) * np.asarray(scale, np.float64).T
+    logits = x.astype(np.float64) @ deq.T
+    logits[:, valid:] = -np.inf
+    order = np.argsort(-logits, 1, kind="stable")
+    tol = np.abs(x.astype(np.float64)).max(1) * np.abs(deq).sum(1).max() * 2.0**-15
+    assert np.all(idx2 != idx) and np.all(idx2 < valid)
+    second = logits[np.arange(num_rows), order[:, 1]]
+    np.testing.assert_array_less(np.abs(val2 - second), tol)
+    np.testing.assert_array_equal(idx2[:2], [9, n - 200])
+    third = logits[np.arange(num_rows), order[:, 2]]
+    clear = (second - third > 2 * tol) & (logits.max(1) - second > 2 * tol)
+    np.testing.assert_array_equal(idx2[clear], order[clear, 1])
+    # The first outputs are unchanged by the runner-up's.
+    plain = itt.int8_top_tokens(
+        jnp.asarray(x), wq, scale, valid=valid, block_rows=block_rows, with_sum=True
+    )
+    np.testing.assert_array_equal(np.asarray(plain[1])[:, 0], idx)
+    np.testing.assert_array_equal(np.asarray(plain[2]), np.asarray(total))
