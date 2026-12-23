@@ -442,6 +442,43 @@ from the same commit (TPOT and tokens a step, paired per request):
 Greedy outputs at concurrency 1 were the checkpoint correction's on every
 prompt.
 
+### Speeds of the recommended configuration
+
+Measured on 2026-12-23 at commit `2c9d643a`, one server start: seven drafts
+with adaptive skipping and the retrained correction
+(`TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0
+TPU_HY4_DFLY_WEIGHTS=correction.safetensors`), greedy, `no_think`, up to
+1,024 output tokens, 100 prompts a set (64 for HumanEval). Output tok/s
+counts all requests together. TTFT and TPOT are per-request medians.
+
+| Prompts | c1 tok/s | c1 TTFT ms | c1 TPOT ms | c8 tok/s | c8 TTFT ms | c8 TPOT ms | Tokens a step, c1 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HumanEval 100-163 | 812 | 30 | 1.07 | 3,047 | 52 | 2.26 | 6.70 |
+| no_robots Coding, set 1 | 542 | 26 | 1.80 | 2,040 | 45 | 3.64 | 3.84 |
+| no_robots Coding, set 2 | 531 | 24 | 1.84 | 2,010 | 45 | 3.68 | 3.72 |
+| no_robots Extract as JSON, set 1 | 572 | 34 | 1.32 | 1,736 | 62 | 3.45 | 5.27 |
+| no_robots Extract as JSON, set 2 | 593 | 34 | 1.29 | 1,840 | 61 | 3.23 | 5.42 |
+| no_robots Generation, set 1 | 319 | 23 | 3.21 | 1,317 | 39 | 5.94 | 2.08 |
+| no_robots Generation, set 2 | 320 | 23 | 3.19 | 1,348 | 38 | 5.87 | 2.09 |
+| Spec-Bench math reasoning | 642 | 25 | 1.47 | 2,568 | 43 | 2.86 | 4.76 |
+| Spec-Bench translation | 410 | 24 | 2.39 | 1,699 | 40 | 4.43 | 2.85 |
+| Spec-Bench summarization | 394 | 44 | 2.39 | 1,453 | 60 | 4.99 | 2.88 |
+| Spec-Bench QA | 373 | 22 | 2.67 | 1,480 | 39 | 5.10 | 2.49 |
+| Spec-Bench RAG | 416 | 45 | 2.05 | 1,302 | 60 | 4.52 | 3.13 |
+| Spec-Bench MT-bench | 430 | 24 | 2.07 | 1,679 | 43 | 4.05 | 2.91 |
+
+Long inputs were measured on 2026-12-21 at commit `04ac55fd`, with five
+drafts and the checkpoint's correction, served with
+`--max-model-len 34816`: `vllm bench serve` on random rows with
+`--temperature 0` and 1,024 output tokens.
+
+| Input / output | c1 tok/s | c1 TTFT ms | c1 TPOT ms | c8 tok/s | c8 TTFT ms | c8 TPOT ms | Tokens a step, c1 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k / 1k | 777 | 46 | 1.29 | 2,500 | 76 | 2.64 | 5.27 |
+| 8k / 1k | 621 | 330 | 1.23 | 1,585 | 582 | 4.14 | 5.23 |
+| 16k / 1k | 463 | 702 | 1.61 | 1,092 | 1,412 | 4.94 | 4.77 |
+| 32k / 1k | 344 | 1,558 | 1.32 | 572 | 4,076 | 8.34 | 5.41 |
+
 ## Limitations
 
 - Prefix caching is off: the compressed indexer and Engram keep no per-block
