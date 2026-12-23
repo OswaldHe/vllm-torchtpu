@@ -38,6 +38,27 @@ def _bits(*groups: int) -> list[int]:
     return [w - (1 << 32) if w >= 1 << 31 else w for w in words]
 
 
+def test_appends_each_rows_slot_states_and_its_index_line(tmp_path):
+    path = str(tmp_path / "dump")
+    states = torch.arange(2 * 3 * 4, dtype=torch.float32).view(2, 3, 4).bfloat16()
+    drafts = torch.tensor([[5, 6, 7], [8, 9, 10]])
+    args = (torch.tensor([40, 12]), torch.tensor([3, 4]), drafts, states)
+
+    dfly_proposer.append_training_rows(path, ["a", "b"], *args)
+    dfly_proposer.append_training_rows(path, ["c"], *(x[:1] for x in args))
+
+    assert (tmp_path / "dump.idx").read_text().splitlines() == [
+        "a 40 3 5,6,7",
+        "b 12 4 8,9,10",
+        "c 40 3 5,6,7",
+    ]
+    raw = torch.frombuffer(
+        bytearray((tmp_path / "dump.bin").read_bytes()), dtype=torch.int16
+    )
+    got = raw.view(torch.bfloat16).view(3, 3, 4)
+    assert torch.equal(got, torch.cat([states, states[:1]]))
+
+
 def test_adds_the_groups_the_block_spans():
     words = torch.tensor([_bits(3), _bits(), _bits()], dtype=torch.int32)
     # Positions 1..6, 126..131 (across a word) and 8..13.

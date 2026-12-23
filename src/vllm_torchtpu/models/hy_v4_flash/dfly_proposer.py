@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 import torch.nn.functional as F
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import set_forward_context
 
 from vllm_torchtpu import envs
@@ -89,6 +90,24 @@ def with_block_groups(
         index = torch.clamp(group // 32, max=width - 1)
         bits.scatter_add_(1, index.unsqueeze(1), bit.unsqueeze(1).to(torch.int32))
     return words | bits.unsqueeze(1)
+
+
+def append_training_rows(
+    path: str,
+    req_ids: list[str],
+    anchors: torch.Tensor,
+    bonus: torch.Tensor,
+    drafts: torch.Tensor,
+    states: torch.Tensor,
+) -> None:
+    """Appends one row per request: `states` (bf16 `[rows, slots, hidden]`)
+    to PATH.bin, "request anchor bonus draft,draft,..." to PATH.idx."""
+    with open(path + ".bin", "ab") as f:
+        f.write(states.contiguous().view(torch.int16).numpy().tobytes())
+    with open(path + ".idx", "a") as f:
+        for i, req_id in enumerate(req_ids):
+            drafted = ",".join(str(t) for t in drafts[i].tolist())
+            f.write(f"{req_id} {int(anchors[i])} {int(bonus[i])} {drafted}\n")
 
 
 class DFlyProposer(DFlashProposer):
@@ -141,6 +160,12 @@ class DFlyProposer(DFlashProposer):
         # the anchor, and continuing the drafter's drafts (the splice).
         self._memory_sc: Any = None
         self._splice_sc: Any = None
+        # TPU_HY4_DFLY_DUMP: whether the draft program returns the slot
+        # states, the files rank 0 appends them to, and the requests of the
+        # chunk being drafted.
+        self._dump_states = False
+        self._dump_path = ""
+        self._dump_req_ids: list[str] = []
 
     def _query_block_size(self, K: int) -> int:
         """1 anchor + a mask slot per draft the drafter proposes: K, or with
@@ -183,6 +208,10 @@ class DFlyProposer(DFlashProposer):
             self.skipped_draft_token_id = self.mask_token_id
             num_drafts = self.speculative_config.num_speculative_tokens
             self._drafter_drafts = self.block_size - 1
+            # Every rank runs the program that returns the states; one writes.
+            self._dump_states = bool(envs.TPU_HY4_DFLY_DUMP)
+            if self._dump_states and get_tensor_model_parallel_rank() == 0:
+                self._dump_path = envs.TPU_HY4_DFLY_DUMP
             if envs.TPU_HY4_DFLY_MEMORY:
                 self._splice_points = dfly_memory.splice_points(
                     self._drafter_drafts, num_drafts, MEMORY_MAX_N
@@ -356,6 +385,8 @@ class DFlyProposer(DFlashProposer):
             chunk.start_index : chunk.start_index + chunk.num_reqs
         ]
         slots, new = self._slots.rows(self.runner.requests, cast(list[str], req_ids))
+        if self._dump_states:
+            self._dump_req_ids = list(cast(list[str], req_ids))
         device = self.runner.device
         padded = tuple(slots + [scratch] * (rows - len(slots)))
         if padded != self._row_slots[0]:
@@ -446,9 +477,34 @@ class DFlyProposer(DFlashProposer):
             out = self._tpu_draft_and_sample(
                 input_ids, positions, hidden, words, bonus, route
             )
-        if route is not None:
+        if route is not None and self._dump_states:
+            out, self._route_state, states = out
+            self._dump_rows(positions, bonus, out, states)
+        elif route is not None:
             out, self._route_state = out
         return out
+
+    def _dump_rows(
+        self,
+        positions: torch.Tensor,
+        bonus: torch.Tensor,
+        drafts: torch.Tensor,
+        states: torch.Tensor,
+    ) -> None:
+        """Appends the drafted chunk's request rows to the TPU_HY4_DFLY_DUMP
+        files (rank 0)."""
+        req_ids, self._dump_req_ids = self._dump_req_ids, []
+        if not self._dump_path or not req_ids:
+            return
+        rows, block, n = bonus.shape[0], self.block_size, len(req_ids)
+        append_training_rows(
+            self._dump_path,
+            req_ids,
+            positions[: rows * block].view(rows, block)[:n, 0].cpu(),
+            bonus[:n].cpu(),
+            drafts[:n].cpu(),
+            states.view(rows, block, -1)[:n, 1:].cpu(),
+        )
 
     def _memory_drafts_verified(self, num_tokens: int) -> bool:
         """Whether the draft program of the `num_tokens` bucket routes the
@@ -482,7 +538,8 @@ class DFlyProposer(DFlashProposer):
         """The draft forward and its greedy drafts, as one program; with
         `route` (`_route_inputs`), the drafter's first drafts, routed against
         the token memory's and skipped (`dfly_memory.route`), and the new
-        route state. The memory's search at the anchor runs first: on the
+        route state (and the slot states, with TPU_HY4_DFLY_DUMP). The
+        memory's search at the anchor runs first: on the
         SparseCores it overlaps the drafter's forward; its continuation of the
         drafts (the splice) follows them."""
         draft = cast(HYV4FlashDFlyForCausalLM, self.draft_model)
@@ -547,7 +604,10 @@ class DFlyProposer(DFlashProposer):
             splice_points=points,
             skipped_token=self.mask_token_id,
         )
-        return drafts, state.index_put((slots.to(torch.int64),), new_state)
+        state = state.index_put((slots.to(torch.int64),), new_state)
+        if self._dump_states:
+            return drafts, state, out[: rows * block]
+        return drafts, state
 
     @torch.no_grad()
     def precompile(self) -> None:

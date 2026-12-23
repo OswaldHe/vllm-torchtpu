@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_SKIP_BELOW: float = 0.15
     TPU_HY4_DFLY_DRAFTER_DRAFTS: int = 0
     TPU_HY4_DFLY_WEIGHTS: str = ""
+    TPU_HY4_DFLY_DUMP: str = ""
     TPU_HY4_DFLY_MEMORY: bool = False
     TPU_HY4_DFLY_MEMORY_SC: bool = True
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
@@ -1019,6 +1020,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in place of the checkpoint's of those names (for example a hidden
     # correction retrained on the drafter's own slot states).
     "TPU_HY4_DFLY_WEIGHTS": env_str("TPU_HY4_DFLY_WEIGHTS", ""),
+    # With TPU_HY4_DFLY_SKIP_DRAFTS, a path prefix: tensor-parallel rank 0
+    # appends each drafted row's slot states (PREFIX.bin, bf16 [slots, hidden])
+    # and its request id, anchor position, bonus token and drafts (PREFIX.idx),
+    # what scripts/hy4_flash_train_dfly_correction.py trains the hidden
+    # correction on. Each step then waits for the copy to the host.
+    "TPU_HY4_DFLY_DUMP": env_str("TPU_HY4_DFLY_DUMP", ""),
     # With TPU_HY4_DFLY_SKIP_DRAFTS, a device memory of each request's tokens
     # proposes the continuation of the longest earlier match of its last
     # tokens wherever that is expected to outlast the drafter's drafts
