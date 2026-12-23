@@ -166,6 +166,13 @@ class DFlyProposer(DFlashProposer):
         self._dump_states = False
         self._dump_path = ""
         self._dump_req_ids: list[str] = []
+        # TPU_HY4_DFLY_TREE: the survival a second path's drafts keep above,
+        # the draft bucket whose program drafts it, and the latest proposal's
+        # paths (`dfly_memory.tree_branch`) with the requests of their rows.
+        self._tree_cut: torch.Tensor | None = None
+        self._tree_bucket = 0
+        self._tree: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._tree_req_ids: list[str] = []
 
     def _query_block_size(self, K: int) -> int:
         """1 anchor + a mask slot per draft the drafter proposes: K, or with
@@ -212,6 +219,11 @@ class DFlyProposer(DFlashProposer):
             self._dump_states = bool(envs.TPU_HY4_DFLY_DUMP)
             if self._dump_states and get_tensor_model_parallel_rank() == 0:
                 self._dump_path = envs.TPU_HY4_DFLY_DUMP
+            if envs.TPU_HY4_DFLY_TREE:
+                self._tree_cut = torch.tensor(
+                    envs.TPU_HY4_DFLY_TREE_CUT, dtype=torch.float32, device=device
+                )
+                self._tree_bucket = self.draft_forward_buckets()[0]
             if envs.TPU_HY4_DFLY_MEMORY:
                 self._splice_points = dfly_memory.splice_points(
                     self._drafter_drafts, num_drafts, MEMORY_MAX_N
@@ -387,6 +399,9 @@ class DFlyProposer(DFlashProposer):
         slots, new = self._slots.rows(self.runner.requests, cast(list[str], req_ids))
         if self._dump_states:
             self._dump_req_ids = list(cast(list[str], req_ids))
+        if self._tree_cut is not None:
+            self._tree = None
+            self._tree_req_ids = list(cast(list[str], req_ids))
         device = self.runner.device
         padded = tuple(slots + [scratch] * (rows - len(slots)))
         if padded != self._row_slots[0]:
@@ -477,12 +492,24 @@ class DFlyProposer(DFlashProposer):
             out = self._tpu_draft_and_sample(
                 input_ids, positions, hidden, words, bonus, route
             )
-        if route is not None and self._dump_states:
-            out, self._route_state, states = out
-            self._dump_rows(positions, bonus, out, states)
-        elif route is not None:
-            out, self._route_state = out
+        if route is None:
+            return out
+        out, self._route_state, *rest = out
+        if self._tree_cut is not None and input_ids.shape[0] == self._tree_bucket:
+            depth, path, *rest = rest
+            self._tree = (depth, path)
+        if self._dump_states:
+            self._dump_rows(positions, bonus, out, rest[0])
         return out
+
+    def tree_path(self, req_id: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The second path the latest proposal drafted for `req_id`, `([1]
+        depth, [1, K] drafts)` (`dfly_memory.tree_branch`), when that
+        proposal drafted that one request alone; else None."""
+        if self._tree is None or self._tree_req_ids != [req_id]:
+            return None
+        depth, path = self._tree
+        return depth[:1], path[:1]
 
     def _dump_rows(
         self,
@@ -568,7 +595,17 @@ class DFlyProposer(DFlashProposer):
                 sc_op=self._memory_sc,
             )
         out = draft(input_ids, positions, hidden, words)
-        drafts, probs = draft.draft_tokens_and_probs(out, bonus, self._drafter_drafts)
+        tree = self._tree_cut is not None and input_ids.shape[0] == self._tree_bucket
+        branched: tuple[torch.Tensor, torch.Tensor] | None = None
+        if tree:
+            drafts, probs, *rest = draft.draft_branches(
+                out, bonus, self._drafter_drafts
+            )
+            branched = (rest[0], rest[1])
+        else:
+            drafts, probs = draft.draft_tokens_and_probs(
+                out, bonus, self._drafter_drafts
+            )
         splice = None
         points = self._splice_points if history is not None else ()
         if history is not None and points:
@@ -605,9 +642,19 @@ class DFlyProposer(DFlashProposer):
             skipped_token=self.mask_token_id,
         )
         state = state.index_put((slots.to(torch.int64),), new_state)
+        result: tuple[torch.Tensor, ...] = (drafts, state)
+        if branched is not None:
+            assert self._tree_cut is not None
+            result += dfly_memory.tree_branch(
+                drafts,
+                probs,
+                *branched,
+                cut=self._tree_cut,
+                skipped_token=self.mask_token_id,
+            )
         if self._dump_states:
-            return drafts, state, out[: rows * block]
-        return drafts, state
+            result += (out[: rows * block],)
+        return result
 
     @torch.no_grad()
     def precompile(self) -> None:

@@ -135,6 +135,8 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_DUMP: str = ""
     TPU_HY4_DFLY_MEMORY: bool = False
     TPU_HY4_DFLY_MEMORY_SC: bool = True
+    TPU_HY4_DFLY_TREE: bool = False
+    TPU_HY4_DFLY_TREE_CUT: float = 0.05
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
@@ -1035,6 +1037,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/hy_v4_flash/token_memory_sc.py) while the TensorCore computes
     # the drafter's forward, where the chip has them; else on the TensorCore.
     "TPU_HY4_DFLY_MEMORY_SC": env_bool("TPU_HY4_DFLY_MEMORY_SC", default=True),
+    # With TPU_HY4_DFLY_SKIP_DRAFTS, a step of one greedy request also
+    # verifies a second path in its token bucket's spare rows: the drafter's
+    # branch at the depth where its runner-up is likeliest to take over
+    # (models/hy_v4_flash/hooks.py).
+    "TPU_HY4_DFLY_TREE": env_bool("TPU_HY4_DFLY_TREE", default=False),
+    # The survival (the drafter's estimate) a second path's drafts keep
+    # above; the rest are skipped. A device value: a new one compiles nothing.
+    "TPU_HY4_DFLY_TREE_CUT": env_nonnegative_float("TPU_HY4_DFLY_TREE_CUT", 0.05),
     # Hy4-Flash verifies the drafts of plain-temperature requests from the
     # lm_head's vocab shards (models/hy_v4_flash/vocab_verify.py) instead of
     # all-gathering each verify chunk's logits for the rejection sampler.

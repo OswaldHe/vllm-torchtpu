@@ -302,3 +302,22 @@ def test_routes_the_memory_only_where_its_drafts_are_verified():
     assert [routes(b) for b in (16, 32, 64)] == [True, True, False]
     spec.num_speculative_tokens_per_batch_size = None
     assert routes(128)
+
+
+def test_hands_out_the_second_path_only_for_the_one_request_it_drafted():
+    proposer = DFlyProposer.__new__(DFlyProposer)
+    depth = torch.tensor([2, 0], dtype=torch.int32)
+    path = torch.arange(14).view(2, 7)
+    proposer._tree = (depth, path)
+    proposer._tree_req_ids = ["a"]
+
+    got = proposer.tree_path("a")
+
+    assert got is not None and got[0].tolist() == [2]
+    assert got[1].tolist() == [list(range(7))]
+    assert proposer.tree_path("b") is None
+    proposer._tree_req_ids = ["a", "b"]
+    assert proposer.tree_path("a") is None
+    proposer._tree = None
+    proposer._tree_req_ids = ["a"]
+    assert proposer.tree_path("a") is None
