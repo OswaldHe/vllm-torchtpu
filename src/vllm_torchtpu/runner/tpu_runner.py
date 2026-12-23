@@ -10682,6 +10682,21 @@ class TPUModelRunner(GPUModelRunner):
         )
         if owned is not None:
             return owned
+        return self._run_model(
+            input_ids, positions, inputs_embeds, intermediate_tensors, model_kwargs
+        )
+
+    def _run_model(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds,
+        intermediate_tensors,
+        model_kwargs: dict[str, Any] | None,
+    ):
+        """The model's forward (or the megakernel's) on these inputs, as
+        `(hidden_states, aux_hidden_states)`: what `forward_model` returns
+        for a step no hook owns, and what a hook that owns one may call."""
         hit, out = False, None
         if self._megakernel is not None:
             # A megakernel step returns what the stock model would; both go
