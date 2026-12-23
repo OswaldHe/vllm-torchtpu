@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_SKIP_DRAFTS: bool = False
     TPU_HY4_DFLY_SKIP_BELOW: float = 0.15
     TPU_HY4_DFLY_DRAFTER_DRAFTS: int = 0
+    TPU_HY4_DFLY_WEIGHTS: str = ""
     TPU_HY4_DFLY_MEMORY: bool = False
     TPU_HY4_DFLY_MEMORY_SC: bool = True
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
@@ -1014,6 +1015,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HY4_DFLY_DRAFTER_DRAFTS": env_nonnegative_int(
         "TPU_HY4_DFLY_DRAFTER_DRAFTS", 0
     ),
+    # A safetensors file of DFly tensors, in the checkpoint's names, that load
+    # in place of the checkpoint's of those names (for example a hidden
+    # correction retrained on the drafter's own slot states).
+    "TPU_HY4_DFLY_WEIGHTS": env_str("TPU_HY4_DFLY_WEIGHTS", ""),
     # With TPU_HY4_DFLY_SKIP_DRAFTS, a device memory of each request's tokens
     # proposes the continuation of the longest earlier match of its last
     # tokens wherever that is expected to outlast the drafter's drafts

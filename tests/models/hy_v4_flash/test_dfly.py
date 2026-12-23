@@ -18,6 +18,7 @@ weight loading."""
 from types import SimpleNamespace
 
 import pytest
+import safetensors.torch
 import torch
 
 from vllm_torchtpu.models.hy_v4_flash import dfly
@@ -280,6 +281,38 @@ def test_maps_the_checkpoint_names_and_reads_the_ffn_width():
     ]
     # down_proj is [hidden, width], gate_proj [width, hidden].
     assert loader.widths == [5, 3]
+
+
+def test_the_weights_file_replaces_the_checkpoint_tensors_of_its_names(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "dfly.safetensors"
+    new = torch.full((3, 5), 2.0)
+    name = "model.dfly_layers.hidden_correction.up_proj.weight"
+    safetensors.torch.save_file({name: new}, str(path))
+    monkeypatch.setattr(dfly.envs, "TPU_HY4_DFLY_WEIGHTS", str(path))
+    names = [name, "model.dfly_layers.hidden_correction.down_proj.weight"]
+
+    got = dict(
+        dfly.HYV4FlashDFlyForCausalLM._draft_weights(
+            _Loader(), ((n, torch.zeros(3, 5)) for n in names)
+        )
+    )
+
+    assert torch.equal(got["model.hidden_correction.up_proj.weight"], new)
+    assert not got["model.hidden_correction.down_proj.weight"].any()
+    with pytest.raises(ValueError, match="doesn't load"):
+        list(
+            dfly.HYV4FlashDFlyForCausalLM._draft_weights(
+                _Loader(), ((n, torch.zeros(3, 5)) for n in names[1:])
+            )
+        )
+    with pytest.raises(ValueError, match="checkpoint's"):
+        list(
+            dfly.HYV4FlashDFlyForCausalLM._draft_weights(
+                _Loader(), iter([(name, torch.zeros(5, 3))])
+            )
+        )
 
 
 def test_dequantizes_each_fp8_weight_with_its_block_scales():

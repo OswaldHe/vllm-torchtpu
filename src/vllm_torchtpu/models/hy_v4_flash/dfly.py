@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, cast
 import jax
 import jax.numpy as jnp
 import torch
+from safetensors.torch import load_file  # pyrefly: ignore[missing-import]
 from torch import nn
 from torch.tpu import pallas
 from vllm.compilation.decorators import support_torch_compile
@@ -481,10 +482,22 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """The DFly tensors, in this module's names; builds the FFNs at the
-        width of the first one it meets."""
+        width of the first one it meets. A tensor of the
+        `TPU_HY4_DFLY_WEIGHTS` file loads in place of the checkpoint's of its
+        name."""
+        path = envs.TPU_HY4_DFLY_WEIGHTS
+        replaced = load_file(path) if path else {}
         for name, value in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
+            if name in replaced:
+                new = replaced.pop(name)
+                if new.shape != value.shape or new.dtype != value.dtype:
+                    raise ValueError(
+                        f"{path}: {name} is {new.dtype} {list(new.shape)}, "
+                        f"the checkpoint's {value.dtype} {list(value.shape)}"
+                    )
+                value = new
             rest = name.removeprefix(CHECKPOINT_PREFIX)
             if rest == "final_norm.weight":
                 name = "model.norm.weight"
@@ -496,6 +509,10 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
                 down = ".down_proj." in name
                 self._build_mlps(value.shape[1] if down else value.shape[0])
             yield name, value
+        if replaced:
+            raise ValueError(
+                f"{path} has tensors the drafter doesn't load: {sorted(replaced)}"
+            )
 
     def _build_mlps(self, width: int) -> None:
         anchor = self.model.norm.weight
