@@ -519,6 +519,64 @@ drafts and the checkpoint's correction, served with
 | 16k / 1k | 463 | 702 | 1.61 | 1,092 | 1,412 | 4.94 | 4.77 |
 | 32k / 1k | 344 | 1,558 | 1.32 | 572 | 4,076 | 8.34 | 5.41 |
 
+A concurrency sweep of the same configuration was measured on 2026-12-23 at
+commit `deb28ac7`, one server start, with `--max-model-len 34816`. The
+sonnet rows are `vllm bench serve` on slices of vLLM's `sonnet.txt` (from
+`create_txt_slices_dataset`, raw text without the chat template), greedy,
+1,024 output tokens with `--ignore-eos`, and 4 requests per concurrency
+slot (at least 16). Spec-Bench is 80 of its prompts at concurrency 1 and all
+480 at 32 (13 categories), with `no_think` and up to 512 tokens. The reasoning rows are Spec-Bench's math reasoning with
+`reasoning_effort=high`, up to 4,096 tokens. Per chip divides by 8 chips.
+Per user is 1,000 / median TPOT.
+
+| Prompts | Concurrency | Output tok/s | Per chip | Per user | TTFT ms | TPOT ms | Tokens a step |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sonnet 1k / 1k | 1 | 638 | 80 | 735 | 48 | 1.36 | 4.82 |
+| sonnet 1k / 1k | 2 | 990 | 124 | 600 | 59 | 1.67 | 4.66 |
+| sonnet 1k / 1k | 4 | 1,451 | 181 | 469 | 68 | 2.13 | 4.64 |
+| sonnet 1k / 1k | 8 | 2,453 | 307 | 373 | 79 | 2.68 | 4.80 |
+| sonnet 1k / 1k | 16 | 3,494 | 437 | 271 | 111 | 3.69 | 4.60 |
+| sonnet 1k / 1k | 32 | 4,764 | 595 | 183 | 131 | 5.46 | 4.40 |
+| sonnet 1k / 1k | 64 | 6,514 | 814 | 130 | 222 | 7.66 | 4.45 |
+| sonnet 8k / 1k | 1 | 550 | 69 | 669 | 325 | 1.49 | 4.94 |
+| sonnet 8k / 1k | 2 | 713 | 89 | 480 | 353 | 2.09 | 4.11 |
+| sonnet 8k / 1k | 4 | 1,044 | 131 | 341 | 376 | 2.94 | 4.60 |
+| sonnet 8k / 1k | 8 | 1,386 | 173 | 233 | 502 | 4.30 | 4.51 |
+| sonnet 8k / 1k | 16 | 1,731 | 216 | 139 | 715 | 7.21 | 4.11 |
+| sonnet 8k / 1k | 32 | 2,057 | 257 | 102 | 3,577 | 9.81 | 4.25 |
+| sonnet 16k / 1k | 1 | 434 | 54 | 667 | 686 | 1.50 | 4.70 |
+| sonnet 16k / 1k | 2 | 612 | 76 | 449 | 732 | 2.23 | 4.69 |
+| sonnet 16k / 1k | 4 | 709 | 89 | 266 | 774 | 3.77 | 3.93 |
+| sonnet 16k / 1k | 8 | 997 | 125 | 180 | 855 | 5.55 | 4.59 |
+| sonnet 16k / 1k | 16 | 1,107 | 138 | 105 | 2,537 | 9.54 | 4.09 |
+| sonnet 32k / 1k | 1 | 332 | 41 | 759 | 1,533 | 1.32 | 5.57 |
+| sonnet 32k / 1k | 2 | 437 | 55 | 362 | 1,625 | 2.76 | 6.06 |
+| sonnet 32k / 1k | 4 | 523 | 65 | 196 | 1,809 | 5.09 | 5.93 |
+| sonnet 32k / 1k | 8 | 594 | 74 | 134 | 4,553 | 7.45 | 5.83 |
+| Spec-Bench | 1 | 420 | 52 | 449 | 26 | 2.23 | 2.95 |
+| Spec-Bench | 32 | 3,630 | 454 | 126 | 80 | 7.93 | 2.84 |
+| math reasoning, thinking on | 1 | 494 | 62 | 536 | 26 | 1.87 | 3.54 |
+| math reasoning, thinking on | 8 | 1,898 | 237 | 286 | 42 | 3.49 | 3.62 |
+
+At 8k / 1k c32, 16k / 1k c16 and 32k / 1k c8, prefill chunks share steps
+with decoding: the median ITL rises to 46 to 48 ms, and TTFT includes the
+wait behind the other requests' prefills.
+
+With the second path on (same commit and start settings), concurrency 1:
+
+| Prompts | Output tok/s | TTFT ms | TPOT ms | Tokens a step |
+| :--- | ---: | ---: | ---: | ---: |
+| sonnet 1k / 1k | 640 | 48 | 1.33 | 5.10 |
+| sonnet 8k / 1k | 541 | 326 | 1.54 | 5.27 |
+| sonnet 16k / 1k | 424 | 689 | 1.60 | 5.06 |
+| sonnet 32k / 1k | 325 | 1,537 | 1.39 | 6.00 |
+| Spec-Bench | 435 | 26 | 2.17 | 3.29 |
+| math reasoning, thinking on | 514 | 26 | 1.79 | 3.98 |
+
+The second path adds 6 to 12 % tokens a step. Each of its steps takes 0.47
+to 0.55 ms longer at short contexts and 1.03 ms longer at 32k, so it is
+slower on the sonnet rows from 8k on.
+
 ## Limitations
 
 - Prefix caching is off: the compressed indexer and Engram keep no per-block
