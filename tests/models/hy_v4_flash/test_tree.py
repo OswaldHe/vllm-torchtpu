@@ -23,7 +23,7 @@ from vllm_torchtpu.models.hy_v4_flash import tree
 Q, WIDTH, BLOCK = 4, 3, 8
 
 
-def test_adds_the_path_as_a_second_request_on_a_scratch_page():
+def _second_request(depth):
     input_ids = torch.tensor([5, 6, 7, 8, 0, 0, 0, 0, 0, 0])
     positions = torch.tensor([13, 14, 15, 16, 0, 0, 0, 0, 0, 0])
     mask = torch.tensor([False] * 4 + [True] * 6)
@@ -33,8 +33,7 @@ def test_adds_the_path_as_a_second_request_on_a_scratch_page():
     distribution = torch.tensor([0, 1, 1], dtype=torch.int32)
     path = torch.tensor([[6, 2, 1, 1]])
     plan = torch.tensor([0, 7, 0, 0, 0, 5, 0, 0], dtype=torch.int32)
-
-    qsl, seq_lens, tables, distribution, main = tree.add_second_request(
+    got = tree.add_second_request(
         input_ids,
         positions,
         qsl,
@@ -42,12 +41,19 @@ def test_adds_the_path_as_a_second_request_on_a_scratch_page():
         tables,
         distribution,
         path,
+        torch.tensor([depth], dtype=torch.int32),
         mask,
         plan,
         q=Q,
         width=WIDTH,
         block_size=BLOCK,
     )
+    return input_ids, positions, mask, plan, got
+
+
+def test_adds_the_path_as_a_second_request_on_a_scratch_page():
+    input_ids, positions, mask, plan, got = _second_request(2)
+    qsl, seq_lens, tables, distribution, main = got
 
     assert input_ids.tolist() == [5, 6, 7, 8, 5, 6, 2, 1, 0, 0]
     assert positions.tolist()[:8] == [13, 14, 15, 16] * 2
@@ -60,6 +66,20 @@ def test_adds_the_path_as_a_second_request_on_a_scratch_page():
     # Each group's pending copy back stays first; the copy to the scratch
     # page follows.
     assert plan.tolist() == [0, 7, 9, tree.SCRATCH_PAGE, 0, 5, 9, tree.SCRATCH_PAGE]
+
+
+def test_a_step_without_a_branch_keeps_one_request_and_copies_nothing():
+    _, _, mask, plan, got = _second_request(0)
+    qsl, seq_lens, _, distribution, _ = got
+
+    assert mask.tolist() == [False] * 4 + [True] * 6
+    assert qsl.tolist() == [0, 4, 4, 4]
+    assert seq_lens.tolist() == [17, 0, 0]
+    assert distribution.tolist() == [0, 1, 1]
+    # The pending copies back stay; the copies to the scratch page are
+    # no-ops (source equals destination).
+    s = tree.SCRATCH_PAGE
+    assert plan.tolist() == [0, 7, s, s, 0, 5, s, s]
 
 
 def _winner(second_drafts, greedy):

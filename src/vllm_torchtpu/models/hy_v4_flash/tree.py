@@ -122,6 +122,7 @@ def add_second_request(
     tables: torch.Tensor,
     distribution: torch.Tensor,
     path: torch.Tensor,
+    depth: torch.Tensor,
     mask: torch.Tensor | None,
     plan: torch.Tensor,
     *,
@@ -135,27 +136,32 @@ def add_second_request(
     `SCRATCH_PAGE`, which the second's block table maps it to (all in
     place). Returns the step's attention metadata with that request,
     `(query_start_loc, seq_lens, block_tables, request_distribution)`, and
-    `[1]` that page."""
+    `[1]` that page. Where the branch's `depth` `[1]` is 0 (no branch),
+    the step keeps one request: rows `[q, 2 q)` stay padding and nothing
+    is copied."""
+    active = depth[0] > 0
     ids = torch.cat([input_ids[:1], path[0, : q - 1].to(input_ids.dtype)])
     input_ids[q : 2 * q].copy_(ids)
     positions[q : 2 * q].copy_(positions[:q])
     if mask is not None:
-        mask[q : 2 * q].fill_(False)
+        mask[q : 2 * q].copy_(torch.logical_not(active).expand(q))
     index = torch.arange(qsl.shape[0], device=qsl.device)
-    qsl = torch.where(index >= 2, 2 * q, qsl)
+    qsl = torch.where((index >= 2) & active, 2 * q, qsl)
     index = torch.arange(seq_lens.shape[0], device=seq_lens.device)
-    seq_lens = torch.where(index == 1, seq_lens[0], seq_lens)
+    seq_lens = torch.where((index == 1) & active, seq_lens[0], seq_lens)
     page = (positions[:1] // block_size).to(torch.int64)
     row = tables[:width]
     main = row.gather(0, page)
     columns = torch.arange(width, device=tables.device)
     shadow = torch.where(columns == page, SCRATCH_PAGE, row)
     tables = torch.cat([row, shadow, tables[2 * width :]])
+    source = torch.where(active, main, SCRATCH_PAGE).to(plan.dtype)
     for pair in (1, 3):
-        plan[2 * pair : 2 * pair + 1].copy_(main.to(plan.dtype))
+        plan[2 * pair : 2 * pair + 1].copy_(source)
         plan[2 * pair + 1 : 2 * pair + 2].fill_(SCRATCH_PAGE)
     # Both windows are static verify windows (`[decode, verify, mixed]` ends).
     step = torch.tensor([0, 1, 1], dtype=distribution.dtype, device=qsl.device)
+    step = step * active.to(step.dtype)
     return qsl, seq_lens, tables, distribution + step, main.to(torch.int32)
 
 
@@ -229,8 +235,8 @@ class TreeStep:
         lookbacks = (0, 0) if layout is None else (layout.lookback, layout.requests)
 
         def prepare(
-            input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan,
-            staged, carried, rejected,
+            input_ids, positions, qsl, seq_lens, tables, rd, path, depth, mask,
+            plan, staged, carried, rejected,
         ):  # fmt: skip
             if carry is not None:
                 lookback, _ = carry(
@@ -238,8 +244,8 @@ class TreeStep:
                 )
                 staged[lookbacks[0] : lookbacks[1]].copy_(lookback)
             return add_second_request(
-                input_ids, positions, qsl, seq_lens, tables, rd, path, mask, plan,
-                q=q, width=width, block_size=block_size,
+                input_ids, positions, qsl, seq_lens, tables, rd, path, depth,
+                mask, plan, q=q, width=width, block_size=block_size,
             )  # fmt: skip
 
         def finish(
@@ -294,6 +300,7 @@ class TreeStep:
             torch.zeros(reqs * self.width, dtype=int32, device=device),
             torch.zeros(3, dtype=int32, device=device),
             torch.zeros((1, q - 1), dtype=torch.int64, device=device),
+            torch.zeros(1, dtype=int32, device=device),
             mask,
             plan,
             staged,
@@ -391,6 +398,7 @@ class TreeStep:
             md.block_tables,
             md.request_distribution,
             path[1],
+            path[0],
             mask,
             self._plan,
             staged,
