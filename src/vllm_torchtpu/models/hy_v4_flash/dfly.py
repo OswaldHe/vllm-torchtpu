@@ -464,50 +464,70 @@ class HYV4FlashDFlyForCausalLM(nn.Module):
         probs2 = torch.exp(value.gather(-1, second).squeeze(-1)) / denominator
         return tokens, 1.0 / denominator, tokens2, probs2
 
-    def draft_branches(
+    def draft_best_branch(
         self, hidden: torch.Tensor, bonus: torch.Tensor, count: int
     ) -> tuple[torch.Tensor, ...]:
-        """`draft_tokens_and_probs` and, for every depth `j`, the branch that
-        takes the chain's runner-up at draft `j` and drafts greedily on from
-        it: `(drafts, probs, branches, branch_probs)`, the chain's `[R,
-        count]` and the branches' `[R, count, count]`, branch `j`'s draft
-        `k` at `[:, j - 1, k - 1]` for `k >= j` (zeros before). The branches
-        run in the chain's passes as extra rows, so a pass reads the head and
-        the correction once for all of them."""
+        """`draft_tokens_and_probs` and the branch at the depth where the
+        chain's runner-up is likeliest to take over, by the drafter's own
+        estimate `prod_{i < j} p_i * q_j` (`q_j` the runner-up's
+        probability; the first such depth on a tie): `(drafts, probs,
+        branch, branch_probs, best)`, the chain's `[R, count]`, the
+        branch's `[R, count]` (the runner-up at its depth, then its greedy
+        drafts; zeros before), and its depth less one `[R]`.
+
+        The branch runs in the chain's passes as one extra row. A depth that
+        loses to an earlier one never wins later, and a new best's first
+        token is the chain row's runner-up, so each pass needs only the
+        current best's continuation."""
         block = self.model.block_size
         rows = bonus.shape[0]
         slots = hidden[: rows * block].unflatten(0, (-1, block))
-        depth = torch.arange(count, device=bonus.device)
-        previous = bonus
-        branch_previous = bonus.unsqueeze(1).expand(rows, count)
-        drafts, probs, branches, branch_probs = [], [], [], []
+        column = torch.arange(count, device=bonus.device)
+        previous = branch_previous = bonus
+        reach = torch.ones(rows, device=bonus.device)
+        best_take = torch.full((rows,), -1.0, device=bonus.device)
+        best = torch.zeros(rows, dtype=torch.int64, device=bonus.device)
+        branch = torch.zeros((rows, count), dtype=bonus.dtype, device=bonus.device)
+        branch_probs = torch.zeros((rows, count), device=bonus.device)
+        drafts, probs = [], []
         for k in range(1, count + 1):
-            inputs = torch.cat([previous.unsqueeze(1), branch_previous], dim=1)
-            states = slots[:, k].unsqueeze(1).expand(-1, count + 1, -1)
+            inputs = torch.stack([previous, branch_previous], dim=1)
+            states = slots[:, k].unsqueeze(1).expand(-1, 2, -1)
             corrected = self.model.hidden_correction(
                 states.flatten(0, 1), self.embed_input_ids(inputs.flatten())
             )
             tokens, prob, tokens2, prob2 = (
-                x.view(rows, count + 1) for x in self.top2_tokens_and_probs(corrected)
+                x.view(rows, 2) for x in self.top2_tokens_and_probs(corrected)
             )
-            # Branch k starts on the chain's runner-up; earlier ones go on.
-            start, going = depth == k - 1, depth < k - 1
-            token = torch.where(
-                start, tokens2[:, :1], torch.where(going, tokens[:, 1:], 0)
+            take = reach * prob2[:, 0].float()
+            new = take > best_take
+            # The branch so far goes on, or a new one starts here.
+            token = torch.where(new, tokens2[:, 0], tokens[:, 1]).to(branch.dtype)
+            chance = torch.where(new, prob2[:, 0], prob[:, 1]).float()
+            here, before = column == k - 1, column < k - 1
+            branch = torch.where(
+                here,
+                token.unsqueeze(1),
+                torch.where(before & new.unsqueeze(1), 0, branch),
             )
-            branches.append(token)
-            branch_probs.append(
-                torch.where(start, prob2[:, :1], torch.where(going, prob[:, 1:], 0.0))
+            branch_probs = torch.where(
+                here,
+                chance.unsqueeze(1),
+                torch.where(before & new.unsqueeze(1), 0.0, branch_probs),
             )
-            branch_previous = torch.where(start | going, token, branch_previous)
+            best = torch.where(new, k - 1, best)
+            best_take = torch.where(new, take, best_take)
+            branch_previous = token.to(bonus.dtype)
+            reach = reach * prob[:, 0].float()
             previous = tokens[:, 0]
             drafts.append(previous)
             probs.append(prob[:, 0])
         return (
             torch.stack(drafts, dim=1),
             torch.stack(probs, dim=1),
-            torch.stack(branches, dim=2),
-            torch.stack(branch_probs, dim=2),
+            branch,
+            branch_probs,
+            best,
         )
 
     def forward(

@@ -480,37 +480,31 @@ def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests):
     assert out[0].tolist() == [1, 2, 3, 4][:kept] + [-7] * (k - kept)
 
 
-def test_tree_branch_takes_the_likeliest_takeover_within_the_verified_chain():
-    """The second path branches at the depth where the drafter expects its
-    runner-up to take over (chain survival before it times the runner-up's
-    probability), only where the routed chain verifies, and stops where the
-    branch's survival falls below the cut."""
+def test_tree_branch_keeps_the_branch_while_it_survives_the_cut():
+    """The second path holds the chain's drafts before the branch's depth,
+    then the branch while its survival (chain reach times the runner-up's
+    chance, then the branch's later chances) stays at the cut; nothing where
+    the routed chain doesn't verify that depth."""
     skip = 99
     probs = torch.tensor([[0.9, 0.5, 0.9, 0.9], [0.9, 0.9, 0.9, 0.9]])
     drafts = torch.tensor([[1, 2, 3, 4, skip], [1, 2, skip, skip, skip]])
-    branches = torch.zeros(2, 4, 4, dtype=torch.int64)
-    branch_probs = torch.zeros(2, 4, 4)
-    for j in range(4):
-        branches[:, j, j:] = torch.arange(10 * (j + 1), 10 * (j + 1) + 4 - j)
-        branch_probs[:, j, j:] = 0.8
-    # Row 0: the runner-ups' chances 0.05, 0.45, 0.04, 0.3: depth 2 takes
-    # over with 0.9 * 0.45 = 0.405, against 0.9 * 0.5 * 0.9 * 0.3 at depth 4.
-    branch_probs[0].diagonal()[:] = torch.tensor([0.05, 0.45, 0.04, 0.3])
-    # Row 1 verifies 2 drafts: its likeliest depth (4) is past them.
-    branch_probs[1].diagonal()[:] = torch.tensor([0.02, 0.03, 0.2, 0.9])
+    # Row 0 branches at depth 2 (runner-up chance 0.45); row 1 at depth 4,
+    # past the 2 drafts it verifies.
+    branch = torch.tensor([[0, 20, 21, 22], [0, 0, 0, 40]])
+    branch_probs = torch.tensor([[0.0, 0.45, 0.8, 0.8], [0.0, 0.0, 0.0, 0.9]])
+    best = torch.tensor([1, 3])
 
     depth, path = dfly_memory.tree_branch(
-        drafts, probs, branches, branch_probs, cut=torch.tensor(0.2), skipped_token=skip
-    )
+        drafts, probs, branch, branch_probs, best,
+        cut=torch.tensor(0.2), skipped_token=skip,
+    )  # fmt: skip
 
-    # Row 0: draft 1, then branch 2's 20, 21 (0.405 * 0.8 = 0.324), 22
-    # (0.259); then 0.207 >= 0.2 would be its 4th node, past the drafts.
+    # Row 0: draft 1, then 20 (0.9 * 0.45 = 0.405), 21 (0.324), 22 (0.259).
     assert depth.tolist() == [2, 0]
     assert path[0].tolist() == [1, 20, 21, 22, skip]
-    # Row 1: depth 2 at 0.9 * 0.03 is below the cut: no branch.
-    assert path[1].tolist()[1:] == [skip] * 4 and path[1, 0] == 1
-    cut = torch.tensor(0.3)
+    assert path[1].tolist() == [skip] * 5
     _, path = dfly_memory.tree_branch(
-        drafts, probs, branches, branch_probs, cut=cut, skipped_token=skip
-    )
+        drafts, probs, branch, branch_probs, best,
+        cut=torch.tensor(0.3), skipped_token=skip,
+    )  # fmt: skip
     assert path[0].tolist() == [1, 20, 21, skip, skip]

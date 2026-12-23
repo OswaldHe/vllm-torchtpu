@@ -610,12 +610,12 @@ class DFlyProposer(DFlashProposer):
             )
         out = draft(input_ids, positions, hidden, words)
         tree = self._tree_cut is not None and input_ids.shape[0] == self._tree_bucket
-        branched: tuple[torch.Tensor, torch.Tensor] | None = None
+        branched: tuple[torch.Tensor, ...] | None = None
         if tree:
-            drafts, probs, *rest = draft.draft_branches(
+            drafts, probs, *rest = draft.draft_best_branch(
                 out, bonus, self._drafter_drafts
             )
-            branched = (rest[0], rest[1])
+            branched = (rest[0], rest[1], rest[2])
         else:
             drafts, probs = draft.draft_tokens_and_probs(
                 out, bonus, self._drafter_drafts

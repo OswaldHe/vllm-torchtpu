@@ -522,8 +522,9 @@ def route(
 def tree_branch(
     drafts: torch.Tensor,
     probs: torch.Tensor,
-    branches: torch.Tensor,
+    branch: torch.Tensor,
     branch_probs: torch.Tensor,
+    best: torch.Tensor,
     *,
     cut: torch.Tensor,
     skipped_token: int,
@@ -531,38 +532,35 @@ def tree_branch(
     """`(depth [rows] int32, path [rows, K])`: the second path a step can
     verify next to the routed `drafts` `[rows, K]`.
 
-    `probs` `[rows, D]` are the drafter's chain probabilities and
-    `branches`, `branch_probs` `[rows, D, D]` its branches
-    (`draft_branches`). The path takes the branch at the depth `j` most
-    likely to take over from the chain, by the drafter's own estimate
-    `prod_{i < j} p_i * q_j` (`q_j` the runner-up's probability), among the
-    depths the routed chain verifies; it holds the chain's first `j - 1`
-    drafts, then the branch's drafts while their survival (that estimate
-    times the branch's later probabilities) stays at `cut` or above, then
-    `skipped_token`. Depth 0, and a path of skipped tokens past the chain's
-    shared drafts, where no branch reaches `cut`."""
+    `probs` `[rows, D]` are the drafter's chain probabilities, and
+    `branch`, `branch_probs` `[rows, D]` its branch at depth `best + 1`
+    (`draft_best_branch`), the depth most likely to take over from the
+    chain by the drafter's own estimate `prod_{i < j} p_i * q_j`. The path
+    holds the chain's first `j - 1` drafts, then the branch's drafts while
+    their survival (that estimate times the branch's later probabilities)
+    stays at `cut` or above, then `skipped_token`. Depth 0, and a path of
+    skipped tokens only, where the estimate is below `cut` or the routed
+    chain doesn't verify that depth."""
     rows, k = drafts.shape
     d = probs.shape[1]
-    device = drafts.device
-    j = torch.arange(d, device=device).unsqueeze(0)
+    j = torch.arange(d, device=drafts.device).unsqueeze(0)
     verified = torch.cumprod((drafts[:, :d] != skipped_token).to(torch.int32), 1)
     reach = torch.cumprod(
         torch.nn.functional.pad(probs.float()[:, :-1], (1, 0), value=1.0), dim=1
     )
-    first = branch_probs.float().diagonal(dim1=1, dim2=2)
-    take = torch.where(verified > 0, reach * first, 0.0)
-    best = take.argmax(dim=1, keepdim=True)
-    score = take.gather(1, best)
-    index = best.view(rows, 1, 1).expand(rows, 1, d)
-    tokens = branches.gather(1, index).squeeze(1)
-    later = branch_probs.float().gather(1, index).squeeze(1)
+    best = best.view(rows, 1).to(torch.int64)
+    later = branch_probs.float()
+    score = reach.gather(1, best) * later.gather(1, best)
+    score = torch.where(verified.gather(1, best) > 0, score, 0.0)
     survival = score * torch.cumprod(torch.where(j > best, later, 1.0), dim=1)
     keep = (j >= best) & (survival >= cut)
-    path = torch.where(j < best, drafts[:, :d], torch.where(keep, tokens, -1))
+    path = torch.where(j < best, drafts[:, :d], torch.where(keep, branch, -1))
     path = torch.where(path < 0, skipped_token, path).to(drafts.dtype)
     if d < k:
         path = torch.nn.functional.pad(path, (0, k - d), value=skipped_token)
     depth = torch.where(score.squeeze(1) >= cut, best.squeeze(1) + 1, 0)
+    # No branch: only skipped tokens, which the target's MoE leaves out.
+    path = torch.where(depth.unsqueeze(1) > 0, path, skipped_token)
     return depth.to(torch.int32), path
 
 

@@ -144,9 +144,10 @@ def test_drafts_chain_each_token_into_the_next_correction():
     assert [e.argmax(-1).tolist() for e in seen] == [[3, 1], [4, 8], [5, 9]]
 
 
-def test_each_branch_takes_the_runner_up_at_its_depth_then_drafts_greedily():
-    """Branch j's draft j is the chain's runner-up there; its later drafts
-    read its own previous draft, in the same passes as the chain."""
+def test_the_branch_starts_where_the_runner_up_likeliest_takes_over():
+    """The branch starts on the chain's runner-up at the depth with the
+    largest chain reach times runner-up chance, then reads its own previous
+    draft in the chain's passes."""
     vocab = 12
 
     def top2(hidden):
@@ -165,27 +166,28 @@ def test_each_branch_takes_the_runner_up_at_its_depth_then_drafts_greedily():
     )
     hidden = torch.zeros(2 * 4, vocab)
     # Request 0's slots 1-3 hold runner-ups 8, 9 and 10.
-    hidden[1, 8], hidden[2, 9], hidden[3, 10] = 1.0, 2.0, 1.5
+    hidden[1, 8], hidden[2, 9], hidden[3, 10] = 1.0, 2.5, 2.0
 
-    drafts, probs, branches, branch_probs = (
-        dfly.HYV4FlashDFlyForCausalLM.draft_branches(
+    drafts, probs, branch, branch_probs, best = (
+        dfly.HYV4FlashDFlyForCausalLM.draft_best_branch(
             fake, hidden, torch.tensor([2, 5]), 3
         )
     )
 
     assert drafts.tolist() == [[3, 4, 5], [6, 7, 8]]
-    # Branch 1 starts on 8 and counts up from it (slot 2 then reads 8);
-    # branch 2 starts on 9, branch 3 on 10.
-    assert branches[0].tolist() == [[8, 9, 10], [0, 9, 10], [0, 0, 10]]
-    assert bool((branches[1].tril(-1) == 0).all())
-    want = (hidden[2] + embed(torch.tensor(3))).softmax(-1)[9]
-    torch.testing.assert_close(branch_probs[0, 1, 1], want)
-    want = (hidden[3] + embed(torch.tensor(9))).softmax(-1)[10]
-    torch.testing.assert_close(branch_probs[0, 1, 2], want)
-    assert bool((branch_probs.tril(-1) == 0).all())
-    torch.testing.assert_close(
-        probs[0, 0], (hidden[1] + embed(torch.tensor(2))).softmax(-1)[3]
-    )
+    chain = [(hidden[k] + embed(torch.tensor(k + 1))).softmax(-1) for k in (1, 2, 3)]
+    runner_up = [chain[0][8], chain[1][9], chain[2][10]]
+    reach = [1.0, chain[0][3], chain[0][3] * chain[1][4]]
+    take = [r * q for r, q in zip(reach, runner_up)]
+    want = max(range(3), key=lambda j: take[j])
+    assert want == 1 and int(best[0]) == want
+    # The branch starts on 9 at depth 2 and counts up from it.
+    assert branch[0].tolist() == [0, 9, 10]
+    torch.testing.assert_close(branch_probs[0, 1], runner_up[1])
+    after = (hidden[3] + embed(torch.tensor(9))).softmax(-1)[10]
+    torch.testing.assert_close(branch_probs[0, 2], after)
+    assert float(branch_probs[0, 0]) == 0.0
+    torch.testing.assert_close(probs[0, 0], chain[0][3])
 
 
 def test_top_tokens_are_the_argmax_of_the_logits():
