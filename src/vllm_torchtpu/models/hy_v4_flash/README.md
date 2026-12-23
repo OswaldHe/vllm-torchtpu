@@ -400,6 +400,48 @@ as long as seven drafts' (13.36 against 13.37 ms on Coding), and its TPOT is
 within 3 %. The same configuration varies by up to 3 % at concurrency 1
 between server starts.
 
+### Retrained hidden correction
+
+The checkpoint's drafter was trained for blocks of six (five drafts), so a
+seven-draft window reads two slots past that. Retraining only
+`DFlyHiddenCorrection` (47M parameters) on the drafter's own slot states
+raises acceptance; the drafter layers, the embedding and the LM head stay
+as they are:
+
+1. Serve the seven-draft configuration above with
+   `TPU_HY4_DFLY_DUMP=PREFIX` and send it training prompts. Each step then
+   appends its rows' slot states and drafts to `PREFIX.bin` and `PREFIX.idx`
+   (43 KB a row).
+2. Train on one chip:
+   `python scripts/hy4_flash_train_dfly_correction.py --checkpoint DIR --dump PREFIX --out correction.safetensors`.
+   It holds out a tenth of the requests and prints their accepted drafts a
+   step before and after.
+3. Serve with `TPU_HY4_DFLY_WEIGHTS=correction.safetensors`, which loads
+   those tensors in place of the checkpoint's.
+
+We dumped 15,369 prompts that none of the measurements use (MBPP,
+python_code_instructions_18k_alpaca 0-2999, no_robots train rows outside
+the sets below, U-Math), 2.3M rows in 40 minutes at concurrency 32 and
+48, and trained one epoch at learning rate 1.5e-4. On the held-out
+requests, a step's accepted drafts rose from 1.65 to 1.86; a fifth of the
+data gave less than half of that gain.
+
+Measured on 2026-12-23 at commit `b6d85a69`, seven drafts with adaptive
+skipping, the retrained correction against the checkpoint's, both started
+from the same commit (TPOT and tokens a step, paired per request):
+
+| Prompts | Tokens a step, c1 | TPOT c1 / c8 |
+| :--- | ---: | ---: |
+| HumanEval 100-163 | +3.0 % | -2.4 % / -2.3 % |
+| no_robots Coding (two sets) | +3.0 to +3.8 % | -1.6 to -2.6 % / -2.4 to -2.7 % |
+| no_robots Extract as JSON (two sets) | +5.4 to +6.1 % | -0.9 to -5.1 % / -1.4 to -1.8 % |
+| no_robots Generation (two sets) | +6.2 to +6.5 % | -3.7 to -6.7 % / -4.5 to -5.1 % |
+| Spec-Bench math reasoning | +8.1 % | -6.6 % / -6.7 % |
+| Spec-Bench, the other 5 groups | -0.7 to +4.3 % | -4.0 to +1.0 % / -2.6 to +2.2 % |
+
+Greedy outputs at concurrency 1 were the checkpoint correction's on every
+prompt.
+
 ## Limitations
 
 - Prefix caching is off: the compressed indexer and Engram keep no per-block
