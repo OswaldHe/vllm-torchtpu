@@ -457,13 +457,14 @@ TPU_HY4_DFLY_TREE=1 TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096 vllm serve tencent/Hy4-fl
   --speculative-config '{"num_speculative_tokens": 7, "method": "dfly"}'
 ```
 
-Each set has 40 prompts at concurrency 1 and 100 at concurrency 8. No
-tuning or training used the first four: python_code_instructions_18k_alpaca
-rows 6600-6699, XSum test rows 2300-2399 (summarize in a few sentences),
-WMT16 German to English test rows 2300-2399 and MMLU-Pro test questions
-(answer with reasons). The JSON and writing sets scored earlier decisions:
-NousResearch json-mode-eval, and the no_robots test prompts of the Extract
-category (asked for JSON) and of the Generation category. Tokens a step
+Each set has 40 prompts at concurrency 1 and 100 at concurrency 8 (the
+Extract set has 83). No tuning or training used the first four:
+python_code_instructions_18k_alpaca rows 6600-6699, XSum test rows
+2300-2399 (summarize in a few sentences), WMT16 German to English test rows
+131-230 and MMLU-Pro test questions (answer with reasons). The JSON and
+writing sets scored earlier decisions: NousResearch json-mode-eval, and the
+no_robots train prompts 100-182 of the Extract category (asked for JSON)
+and 200-299 of the Generation category. Tokens a step
 and the acceptance by position come from the server's counters; TPOT
 changes are paired per request.
 
@@ -802,6 +803,15 @@ With the second path on (same commit and start settings), concurrency 1:
 The second path adds 6 to 12 % tokens a step. Each of its steps takes 0.47
 to 0.55 ms longer at short contexts and 1.03 ms longer at 32k, so it is
 slower on the sonnet rows from 8k on.
+
+## Reproducing the measurements
+
+`scripts/hy4_flash/` holds the scripts behind the results above: the
+serving commands, the smoke test, the accuracy harness, the benchmark
+drivers, the standard-task client and its scoring, the prompt-set builders
+and each experiment's driver. Its `prepare_data.sh` downloads the datasets
+at the revisions these measurements used and builds every prompt set, and
+its README maps each section of this file to its scripts.
 
 ## Limitations
 
