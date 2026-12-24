@@ -257,8 +257,8 @@ def program_compact_runs(runs: int, num_tokens: int) -> int:
     0 below `TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS`. A program with any
     SparseCore call idles the TensorCore ~14 us at its start and ~8 us at
     its end (the drafter's ~9 and ~8 us), and its conditionals move XLA's
-    weight prefetches; one request's window never won that back on a v6e-8,
-    not even at 32k context."""
+    weight prefetches. With one request's window that ties at 1k and 8k
+    contexts and wins at 80k."""
     return runs if num_tokens >= envs.TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS else 0
 
 

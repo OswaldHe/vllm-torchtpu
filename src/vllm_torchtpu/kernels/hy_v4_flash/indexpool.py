@@ -679,28 +679,44 @@ def _select_words(scores, upper, num_chunks, budget, width, select):
     kth, cut = lax.cond(select, radix, keep_all)
     over = upper > budget
 
-    r_row = lax.broadcasted_iota(jnp.int32, (128, 4 * width), 0)
-    r_col = lax.broadcasted_iota(jnp.int32, (128, 4 * width), 1)
+    # A chunk's 128 groups make 4 words, so 32 chunks fill a tile of 128
+    # words. A chunk's matmul spreads its bits over the 4 byte planes of its
+    # tile: column `128 k + 4 i + j` takes byte `k` of word `j` of the tile's
+    # chunk `i`. The work a chunk does stays the same however long the row.
+    r_row = lax.broadcasted_iota(jnp.int32, (128, 4 * 128), 0)
+    r_col = lax.broadcasted_iota(jnp.int32, (128, 4 * 128), 1)
     bit_value = (jnp.int32(1) << mod(r_row, 8)).astype(jnp.float32)
+    first_target = 128 * div(mod(r_row, 32), 8) + div(r_row, 32)
+    padded = -(-width // 128) * 128
+    word_tile = div(lax.broadcasted_iota(jnp.int32, (rows, padded), 1), 128)
 
-    def pack(c, acc):
-        key = keys(c)
-        group = c * 128 + lane
-        visible = group < upper
-        chosen = (key > kth) | ((key == kth) & (group <= cut))
-        chosen = ((chosen | jnp.logical_not(over)) & visible) | (group == upper)
-        target = width * div(mod(r_row, 32), 8) + 4 * c + div(r_row, 32)
-        spread = jnp.where(r_col == target, bit_value, 0.0).astype(jnp.bfloat16)
-        chosen = jnp.where(chosen, 1.0, 0.0).astype(jnp.bfloat16)
-        return acc + jnp.dot(chosen, spread, preferred_element_type=jnp.float32)
+    def pack_tile(t, words):
+        def pack(i, acc):
+            c = t * 32 + i
+            key = keys(c)
+            group = c * 128 + lane
+            visible = group < upper
+            chosen = (key > kth) | ((key == kth) & (group <= cut))
+            chosen = ((chosen | jnp.logical_not(over)) & visible) | (group == upper)
+            spread = jnp.where(r_col == first_target + 4 * i, bit_value, 0.0)
+            chosen = jnp.where(chosen, 1.0, 0.0).astype(jnp.bfloat16)
+            return acc + jnp.dot(
+                chosen, spread.astype(jnp.bfloat16), preferred_element_type=jnp.float32
+            )
 
-    acc = lax.fori_loop(
-        0, num_chunks, pack, jnp.zeros((rows, 4 * width), jnp.float32)
-    ).astype(jnp.int32)
-    words = acc[:, :width]
-    for k in range(1, 4):
-        words = words | (acc[:, k * width : (k + 1) * width] << (8 * k))
-    return words
+        chunks = jnp.minimum(32, num_chunks - t * 32)
+        acc = lax.fori_loop(
+            0, chunks, pack, jnp.zeros((rows, 4 * 128), jnp.float32)
+        ).astype(jnp.int32)
+        tile = acc[:, :128]
+        for k in range(1, 4):
+            tile = tile | (acc[:, k * 128 : (k + 1) * 128] << (8 * k))
+        return jnp.where(word_tile == t, jnp.tile(tile, (1, padded // 128)), words)
+
+    words = lax.fori_loop(
+        0, div(num_chunks + 31, 32), pack_tile, jnp.zeros((rows, padded), jnp.int32)
+    )
+    return words[:, :width]
 
 
 def _select_kernel(

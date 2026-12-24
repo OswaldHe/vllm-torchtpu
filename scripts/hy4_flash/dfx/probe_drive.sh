@@ -16,10 +16,10 @@
 # Pareto probe of one build: the server setup of every probe (131,072-token context, prefix
 # caching on, 128 sequences, the final DFly configuration without the second path) with extra
 # environment, then dfx/probe_cmds.sh. Usage: probe_drive.sh TAG ["ENV=..."]  (SRC=DIR serves
-# another source tree.)
+# another source tree; SERVE_EXTRA adds vllm serve flags.)
 . "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
 TAG=$1; EXTRA=${2:-}
 FINAL="TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 TPU_HY4_DFLY_WEIGHTS=$HY4_KIT/dfx/corr/serve7.safetensors VLLM_SERVER_DEV_MODE=1"
 K7='{"method": "dfly", "num_speculative_tokens": 7}'
-SERVE_ARGS="--max-model-len 131072 --max-num-seqs 128 --enable-prompt-tokens-details --enable-prefix-caching" \
+SERVE_ARGS="--max-model-len 131072 --max-num-seqs 128 --enable-prompt-tokens-details --enable-prefix-caching $SERVE_EXTRA" \
   TAG=$TAG SPEC="$K7" dfx/session.sh "PR_$TAG" "$FINAL $EXTRA" dfx/probe_cmds.sh

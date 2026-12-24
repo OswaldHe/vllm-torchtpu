@@ -36,6 +36,8 @@ R=bench_hy4/agentic_$TAG; mkdir -p $R
 KEEP=(python3 -I dfx/agentic_replay.py --traces data/agentx/traces.jsonl --pool data/agentx/vllm034_py.u32 --max-context 131072)
 P=("${KEEP[@]}" --reset-cache)
 "${P[@]}" --check-sessions 3 --check-turns 8 --out $R/check.json > $R/check.log 2>&1
+# The same turns in batches of 4 identical copies (32 tokens a step, as concurrency 4 runs).
+"${P[@]}" --check-sessions 3 --check-turns 8 --check-copies 4 --out $R/check_x4.json > $R/check_x4.log 2>&1
 for c in 1 4; do
   "${P[@]}" --concurrency $c --duration 300 --out $R/c$c.json > $R/c$c.log 2>&1
 done

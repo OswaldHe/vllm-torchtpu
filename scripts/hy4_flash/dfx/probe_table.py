@@ -63,7 +63,7 @@ def main():
     base_check = load(f"bench_hy4/agentic_{tags[0]}/check.json")
     head = (["Probe"] + [f"sonnet {n} (out tok/s / per user / TTFT ms)" for n, _, _ in SONNET]
             + ["agentic c1 (TTFT ms / per user / total / out)", "agentic c4", "smoke",
-               "c1 outputs = base", "agentic outputs = base"])
+               "c1 outputs = base", "agentic outputs = base", "agentic batched x4 = base"])
     print("| " + " | ".join(head) + " |")
     print("| :--- |" + " ---: |" * (len(head) - 1))
     for tag in tags:
@@ -81,6 +81,12 @@ def main():
         check = load(f"bench_hy4/agentic_{tag}/check.json")
         if check and base_check:
             pairs = list(zip(base_check["requests"], check["requests"]))
+            cells.append(f"{sum(a['token_ids'] == b['token_ids'] for a, b in pairs)} of {len(pairs)}")
+        else:
+            cells.append("-")
+        x4 = load(f"bench_hy4/agentic_{tag}/check_x4.json")
+        if x4 and base_check:
+            pairs = list(zip(base_check["requests"], x4["requests"]))
             cells.append(f"{sum(a['token_ids'] == b['token_ids'] for a, b in pairs)} of {len(pairs)}")
         else:
             cells.append("-")

@@ -35,3 +35,20 @@ def test_programs_below_the_minimum_tokens_do_not_compact(
 ):
     monkeypatch.setattr(envs, "TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS", min_tokens)
     assert program_compact_runs(runs, num_tokens) == expected
+
+
+@pytest.mark.parametrize(
+    ("tree", "min_tokens", "expected"),
+    [("0", None, 16), ("1", None, 32), ("1", "64", 64), ("0", "32", 32)],
+)
+def test_minimum_tokens_default_follows_the_second_path(
+    monkeypatch, tree, min_tokens, expected
+):
+    # The second path's 16-token programs must not compact
+    # (tree.check_compaction), so its default stays above them.
+    monkeypatch.setenv("TPU_HY4_DFLY_TREE", tree)
+    if min_tokens is None:
+        monkeypatch.delenv("TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS", min_tokens)
+    assert expected == envs.TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS
