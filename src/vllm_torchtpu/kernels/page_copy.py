@@ -94,7 +94,9 @@ def copy_pages(
             out_specs=[any_spec] * len(pools),
             scratch_shapes=[*pages, pltpu.SemaphoreType.DMA((2, len(pools)))],
         ),
-        out_shape=[jax.ShapeDtypeStruct(pool.shape, pool.dtype) for pool in pools],
+        # The pools stay in HBM: XLA would otherwise move those that fit into
+        # VMEM around the call, and back, for the few pages it copies.
+        out_shape=[pltpu.HBM(pool.shape, pool.dtype) for pool in pools],
         input_output_aliases={2 + p: p for p in range(len(pools))},
         cost_estimate=estimate(bytes_accessed=2 * pairs * page_bytes),
         # The pages, with room for Mosaic's own scratch.
