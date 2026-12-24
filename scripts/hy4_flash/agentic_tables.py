@@ -56,7 +56,8 @@ def main():
                        f"{100 * d['prefix_cache_hit_rate']:.1f} % | "
                        f"{100 * d.get('external_hit_rate', 0):.1f} % | "
                        f"{d['spec_decode_acceptance_length'] or 0:.2f} |")
-            points.append([f"Claude Code sessions, caching {name}", f"caching {name}", c,
+            label = "host offload" if "offload" in name else f"caching {name}"
+            points.append([f"Claude Code sessions, caching {name}", label, c,
                            d["median_ttft_ms"], tpot, 1000 / tpot, d["total_token_throughput"],
                            d["output_throughput"], d["output_throughput"] / CHIPS,
                            d["spec_decode_acceptance_length"] or 0])

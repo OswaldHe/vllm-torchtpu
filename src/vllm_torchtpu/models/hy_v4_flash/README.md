@@ -818,6 +818,16 @@ requests wait: output tok/s stays at 2,139, 1,182 and 609, and TTFT includes
 the wait. At 1k / 1k c128, the 128 requests of 8 tokens fill each
 1,024-token step, and TTFT rises to 6.2 s.
 
+Steps of 2,048 tokens don't raise the peak. At the default HBM share, the
+rejection sampler's precompile runs out of HBM: one f32 copy of the
+`[2048, 120832]` verify logits takes 944 MiB. With
+`--max-num-batched-tokens 2048 --gpu-memory-utilization 0.85` the server
+starts, and 1k / 1k gives 6,174, 6,763 and 6,842 output tok/s at
+concurrency 64, 128 and 256. With 1,024-token steps the same commit
+(`6900b2ea`) gives 6,626, 7,095 and 7,326
+(`scripts/hy4_flash/dfx/sonnet_points.sh`). Step time grows with the step's
+tokens.
+
 With the second path on (measured on 2026-12-23 at commit `deb28ac7` with
 `--max-model-len 34816`), concurrency 1:
 
@@ -840,7 +850,13 @@ Measured on 2026-12-24 at commit `b2bb15dc`, two server starts
 (`scripts/hy4_flash/dfx/agentic_drive.sh`): seven drafts with adaptive
 skipping and the retrained correction, without the second path, with
 `--max-model-len 131072 --max-num-seqs 64`, prefix caching off and then on.
-The KV cache holds 304,128 tokens.
+The KV cache holds 304,128 tokens. The host-offload rows serve commit
+`6900b2ea` (`scripts/hy4_flash/dfx/offload_drive.sh`) with prefix caching
+and vLLM's KV connector `TPURaidenOffloadingConnector`, which keeps the
+blocks the device cache evicts in a 600 GB host store over the 8 ranks. The
+store can't be emptied, so each of its points gets a new server. That commit
+also speeds up long-context decode
+([Long-context decode at low concurrency](#long-context-decode-at-low-concurrency)).
 
 The requests replay SemiAnalysis's Claude Code traces
 (`semianalysisai/cc-traces-weka-062126`). Each trace's main agent stream is
@@ -853,30 +869,36 @@ session at a seeded turn between 25 % and 75 % of its turns, sends the
 turns back to back without think time, then takes the next session. A point
 starts requests for 600 s and ends when the last one finishes. The caching
 run empties the prefix cache before each point. Per user is 1,000 / median
-TPOT, and the cache hit rate is the share of input tokens served from the
-cache.
+TPOT. Device cache hits and host hits are the shares of input tokens served
+from the device's prefix cache and from the host store.
 
-| Prefix caching | Concurrency | Requests | Mean input tokens | TTFT ms | TPOT ms | Per user tok/s | Total tok/s | Output tok/s | Cache hit rate | Tokens a step |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| off | 1 | 87 | 76,876 | 5,498 | 2.63 | 380 | 11,143 | 86 | 0.0 % | 4.27 |
-| off | 2 | 92 | 79,151 | 7,777 | 8.06 | 124 | 12,132 | 93 | 0.0 % | 4.30 |
-| off | 4 | 98 | 79,163 | 15,233 | 15.83 | 63 | 12,778 | 109 | 0.0 % | 4.28 |
-| off | 8 | 102 | 79,495 | 40,670 | 15.50 | 65 | 12,499 | 113 | 0.0 % | 4.17 |
-| off | 16 | 108 | 76,295 | 93,615 | 10.71 | 93 | 12,156 | 156 | 0.0 % | 4.44 |
-| off | 32 | 130 | 73,318 | 182,347 | 10.40 | 96 | 12,069 | 175 | 0.0 % | 4.24 |
-| on | 1 | 207 | 83,262 | 214 | 2.76 | 362 | 28,110 | 313 | 90.6 % | 4.32 |
-| on | 2 | 271 | 80,311 | 234 | 3.99 | 251 | 35,247 | 408 | 90.6 % | 4.09 |
-| on | 4 | 152 | 82,512 | 8,421 | 9.45 | 106 | 20,471 | 190 | 52.3 % | 4.26 |
-| on | 8 | 101 | 79,966 | 42,698 | 15.67 | 64 | 12,455 | 113 | 0.0 % | 4.16 |
-| on | 16 | 106 | 76,592 | 93,499 | 12.95 | 77 | 12,000 | 154 | 0.0 % | 4.18 |
-| on | 32 | 129 | 73,166 | 183,576 | 10.77 | 93 | 12,139 | 177 | 0.0 % | 4.02 |
+| Prefix caching | Concurrency | Requests | Mean input tokens | TTFT ms | TPOT ms | Per user tok/s | Total tok/s | Output tok/s | Device cache hits | Host hits | Tokens a step |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 1 | 87 | 76,876 | 5,498 | 2.63 | 380 | 11,143 | 86 | 0.0 % | 0.0 % | 4.27 |
+| off | 2 | 92 | 79,151 | 7,777 | 8.06 | 124 | 12,132 | 93 | 0.0 % | 0.0 % | 4.30 |
+| off | 4 | 98 | 79,163 | 15,233 | 15.83 | 63 | 12,778 | 109 | 0.0 % | 0.0 % | 4.28 |
+| off | 8 | 102 | 79,495 | 40,670 | 15.50 | 65 | 12,499 | 113 | 0.0 % | 0.0 % | 4.17 |
+| off | 16 | 108 | 76,295 | 93,615 | 10.71 | 93 | 12,156 | 156 | 0.0 % | 0.0 % | 4.44 |
+| off | 32 | 130 | 73,318 | 182,347 | 10.40 | 96 | 12,069 | 175 | 0.0 % | 0.0 % | 4.24 |
+| on | 1 | 207 | 83,262 | 214 | 2.76 | 362 | 28,110 | 313 | 90.6 % | 0.0 % | 4.32 |
+| on | 2 | 271 | 80,311 | 234 | 3.99 | 251 | 35,247 | 408 | 90.6 % | 0.0 % | 4.09 |
+| on | 4 | 152 | 82,512 | 8,421 | 9.45 | 106 | 20,471 | 190 | 52.3 % | 0.0 % | 4.26 |
+| on | 8 | 101 | 79,966 | 42,698 | 15.67 | 64 | 12,455 | 113 | 0.0 % | 0.0 % | 4.16 |
+| on | 16 | 106 | 76,592 | 93,499 | 12.95 | 77 | 12,000 | 154 | 0.0 % | 0.0 % | 4.18 |
+| on | 32 | 129 | 73,166 | 183,576 | 10.77 | 93 | 12,139 | 177 | 0.0 % | 0.0 % | 4.02 |
+| on, host offload | 1 | 231 | 82,147 | 204 | 2.32 | 432 | 31,851 | 357 | 90.5 % | 0.0 % | 4.24 |
+| on, host offload | 2 | 319 | 79,941 | 239 | 3.06 | 327 | 42,640 | 551 | 90.5 % | 0.0 % | 4.31 |
+| on, host offload | 4 | 378 | 80,084 | 1,223 | 4.13 | 242 | 50,655 | 597 | 47.4 % | 42.8 % | 4.16 |
+| on, host offload | 8 | 384 | 79,166 | 7,946 | 4.18 | 239 | 49,172 | 598 | 0.0 % | 89.1 % | 4.46 |
+| on, host offload | 16 | 337 | 78,706 | 20,142 | 4.15 | 241 | 43,159 | 572 | 0.0 % | 87.3 % | 4.25 |
+| on, host offload | 32 | 371 | 77,217 | 40,390 | 4.44 | 225 | 43,766 | 492 | 0.0 % | 84.5 % | 4.08 |
 
 ![Total tok/s against tok/s per user, Claude Code sessions](../../../../docs/assets/hy4_flash/agentic_pareto_total.png)
 
 ![Output tok/s against tok/s per user, Claude Code sessions](../../../../docs/assets/hy4_flash/agentic_pareto_output.png)
 
-`scripts/hy4_flash/agentic_tables.py AGOFF AGON` makes the table and the
-plot points.
+`scripts/hy4_flash/agentic_tables.py AGOFF AGON OFF4` makes the table and
+the plot points.
 
 Without caching, every turn prefills its whole history, 73,000 to 79,000
 tokens on average, and the server stays near 12,000 total tok/s from
@@ -892,6 +914,61 @@ A cache hit covers whole 1,024-token blocks, so each turn recomputes up to
 1,023 tokens of its history along with its new tokens. In a check replay of
 22 turns from 3 sessions, one at a time with up to 128 tokens each, the
 greedy outputs with caching on equal those with caching off.
+
+With host offload, the blocks the device evicts stay in host memory, and a
+later turn loads its history back from there. At concurrency 4 to 32, 84 to
+90 % of the input tokens come from the device cache or the host store.
+Total tok/s is 43,000 to 51,000: 2.5 times the device-only caching run at
+concurrency 4, and 3.6 to 3.9 times from concurrency 8 on. Median TPOT stays
+at 4.1 to 4.4 ms. From concurrency 8 on, TTFT is mostly the wait for KV
+cache space: at about 80,000 tokens a session, the device runs three or four
+sessions at a time. At concurrency 1 and 2 the device cache holds every
+history and the host store serves nothing; the lower TPOT there comes from
+the long-context decode change in `6900b2ea`. A 300 GB store (1,362 blocks
+of 1,024 tokens) served the concurrency 32 sessions no hits, as their
+histories needed about 2.4 million tokens.
+
+The IndexPool caches move with each block (the `connector_kv_caches` runner
+hook). In a check replay that empties the device cache before each of the 22
+turns (`agentic_replay.py --check-evict`, on commit `c6679fe8`), 84 % of the
+input tokens came from the host store, and the greedy outputs equal those of
+the caching run without offload. `scripts/hy4_flash/dfx/offload_drive.sh`
+holds the connector's settings.
+
+### Long-context decode at low concurrency
+
+Measured on 2026-12-24, two server starts
+(`scripts/hy4_flash/dfx/probe_drive.sh`): seven drafts with adaptive
+skipping and the retrained correction, prefix caching on,
+`--max-model-len 131072 --max-num-seqs 128`, before and after commit
+`6900b2ea`. That commit changes two things in the DSA layers:
+
+- The SparseCores compact the verify window of a single request too
+  (`TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS` now defaults to 16, or 32 with the
+  second path). Before, a step of one or two requests streamed every KV block
+  of the context through the verify call.
+- The IndexPool selection packs its chosen groups one 128-word tile at a
+  time. One selection call takes 71.0 µs at 70k tokens of context (was 83.4)
+  and 115.4 µs at 126k (was 152.8), with the same output words.
+
+| Workload | Concurrency | Before | After |
+| :--- | ---: | ---: | ---: |
+| Claude Code replay, tok/s per user | 1 | 379 | 451 |
+| Claude Code replay, total tok/s | 1 | 35,387 | 37,973 |
+| Claude Code replay, tok/s per user | 4 | 135 | 159 |
+| Claude Code replay, total tok/s | 4 | 26,075 | 27,674 |
+| sonnet 1k / 1k, output tok/s | 1 | 606 | 616 |
+| sonnet 1k / 1k, output tok/s | 64 | 6,528 | 6,629 |
+| sonnet 8k / 1k, output tok/s | 1 | 487 | 491 |
+
+The Claude Code rows replay the sessions of the previous section for 300 s.
+In a profile of a 70k-token cached context at concurrency 1, the device time
+of a decode step fell from 9.0 to 7.1 ms. A step at 1k tokens of context
+takes 6.1 ms. The sonnet c1 outputs are identical (160 of 160). The
+long-context outputs at concurrency 1 now take the compacted path, which
+batches of four or more requests already took. Before the change, the server
+gave different greedy outputs for the same 22 turns sent alone and in
+batches of four identical copies (`dfx/batchvar_drive.sh`).
 
 ## Reproducing the measurements
 
@@ -918,5 +995,8 @@ its README maps each section of this file to its scripts.
   verification) is not run.
 - The IndexPool caches live outside the MLA KV cache spec; the
   `kv_cache_budget` runner hook sets aside their share (about 12.5 % of the
-  KV budget at TP8). They are not covered by KV offloading or disaggregated
-  serving.
+  KV budget at TP8). The host KV offload moves them with their blocks;
+  disaggregated serving doesn't cover them.
+- The 30 sliding-window layers keep the whole context in the KV cache,
+  though they read only its last 512 tokens, so the cache holds 304,128
+  tokens at `--max-model-len 131072`.

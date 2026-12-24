@@ -1,0 +1,32 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Sonnet 1k / 1k points (bench_sweep.sh's rows, 4 requests per slot) on one DFly server:
+# K drafts (default 7) with adaptive skipping and the retrained correction, at CONCS
+# (default "32 64 96 128"). SERVE_EXTRA adds vllm serve flags, ENV_EXTRA environment
+# variables, SCHEDULE a num_speculative_tokens_per_batch_size list.
+# Usage: sonnet_points.sh TAG   (results: bench_hy4/sweep_TAG; SRC=DIR serves another tree)
+# The 2,048-token step test: SERVE_EXTRA="--max-num-batched-tokens 2048
+# --gpu-memory-utilization 0.85" CONCS="64 128 256" sonnet_points.sh BS_2k.
+. "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
+TAG=$1; K=${K:-7}
+T7="TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 TPU_HY4_DFLY_WEIGHTS=$HY4_KIT/dfx/corr/serve7.safetensors"
+SPEC="{\"method\": \"dfly\", \"num_speculative_tokens\": $K${SCHEDULE:+, \"num_speculative_tokens_per_batch_size\": $SCHEDULE}}"
+mkdir -p $HY4_KIT/dfx/runs
+cat > $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh <<CMDS
+cd \$HY4_KIT
+L1="${CONCS:-32 64 96 128}" L8="" L16="" L32="" LS="" LT="" bash bench_sweep.sh \$TAG > \$RUN/sweep.log 2>&1
+CMDS
+SERVE_ARGS="--max-num-seqs 256 $SERVE_EXTRA" TAG=$TAG SPEC="$SPEC" \
+  dfx/session.sh "$TAG" "$T7 $ENV_EXTRA" $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh

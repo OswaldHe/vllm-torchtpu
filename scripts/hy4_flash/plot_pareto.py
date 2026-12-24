@@ -15,8 +15,8 @@
 tok/s and output tok/s against interactivity (output tok/s per user), one line
 per `series` column value (at most four), in the CSV's order.
 
-Usage: PLOTVENV/bin/python plot_pareto.py POINTS.csv OUT_PREFIX "TITLE"
-Writes OUT_PREFIX_total.png and OUT_PREFIX_output.png. A filled marker is on
+Usage: PLOTVENV/bin/python plot_pareto.py POINTS.csv OUT_PREFIX "TITLE" [LEGEND_LOC]
+(LEGEND_LOC: a matplotlib legend location, default "upper right"). Writes OUT_PREFIX_total.png and OUT_PREFIX_output.png. A filled marker is on
 its series' Pareto front (no other concurrency of that series is at least as
 fast on both axes); a hollow one isn't.
 """
@@ -66,7 +66,7 @@ def front(pts):
     return [not any(q[0] >= p[0] and q[1] >= p[1] and q[:2] != p[:2] for q in pts) for p in pts]
 
 
-def plot(series, ykey, ylabel, title, path):
+def plot(series, ykey, ylabel, title, path, legend_loc):
     fig, ax = plt.subplots(figsize=(8, 5.2))
     labels, points = [], []
     for (name, rows), (color, marker) in zip(series.items(), STYLE):
@@ -99,7 +99,7 @@ def plot(series, ykey, ylabel, title, path):
     for s in ("left", "bottom"):
         ax.spines[s].set_color(INK2)
     ax.tick_params(colors=INK2, labelsize=8)
-    ax.legend(fontsize=8, frameon=False, loc="upper right")
+    ax.legend(fontsize=8, frameon=False, loc=legend_loc)
     fig.tight_layout()
     place(ax, fig, labels, points)
     fig.savefig(path, dpi=150)
@@ -108,6 +108,7 @@ def plot(series, ykey, ylabel, title, path):
 
 def main():
     csv_path, prefix, title = sys.argv[1], sys.argv[2], sys.argv[3]
+    legend_loc = sys.argv[4] if len(sys.argv) > 4 else "upper right"
     series = defaultdict(list)
     for r in csv.DictReader(open(csv_path)):
         series[r["series"]].append(dict({k: float(v) for k, v in r.items() if k not in ("series", "label")},
@@ -115,9 +116,9 @@ def main():
     assert len(series) <= len(STYLE), "at most four series"
     os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
     plot(series, "total_tok_s", "Total tok/s, input and output (8 chips, log scale)", title,
-         f"{prefix}_total.png")
+         f"{prefix}_total.png", legend_loc)
     plot(series, "output_tok_s", "Output tok/s (8 chips, log scale)", title,
-         f"{prefix}_output.png")
+         f"{prefix}_output.png", legend_loc)
 
 
 main()
