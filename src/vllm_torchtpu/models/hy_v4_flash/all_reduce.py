@@ -33,6 +33,11 @@ latent MoE's up projection, which adds the shared expert's output
 The ring reduces tensors whose buffers would not fit in VMEM in row chunks:
 the Engram projection `[1024, 15360]` (30 MiB) in 2, 325.8 (320.1). Shapes
 no kernel can split keep vLLM's all-reduce.
+
+For sequence parallelism (`sequence_parallel.py`) the ring's two phases also
+run alone over blocks of whole rows: `[1024, 3072]` reduce-scattered in 37.7
+and all-gathered in 36.7 (ring all-reduce 69.2); `[512, 3072]` 22.3 and
+21.8 (38.4).
 """
 
 from __future__ import annotations
@@ -69,6 +74,8 @@ _COLLECTIVE_IDS = {
     "one-shot": 2,
     "matmul-two-shot": 3,
     "gated-output-two-shot": 4,
+    "ring-scatter": 5,
+    "ring-gather": 6,
 }
 
 
@@ -144,6 +151,7 @@ class PallasAllReduce:
         self.size = group.world_size
         ring = ring_order([_chip_coords().get(int(d.id)) for d in mesh.devices.flat])
         self._ops = {kind: _build_op(mesh, kind, ring) for kind in _COLLECTIVE_IDS}
+        self._ops["ring-rows"] = _build_rows_op(mesh, ring)
         logger.info_once(
             "Hy4-Flash: TP all-reduces run the Pallas two-shot (up to %d KiB), "
             "one-shot or ring kernel; ring order %s",
@@ -162,6 +170,27 @@ class PallasAllReduce:
         rows, cols = x.shape
         kind = kernel_for(rows, cols, self.size)
         return None if kind is None else self._ops[kind](x)
+
+    def splits_rows(self, rows: int, cols: int) -> bool:
+        """Whether `reduce_scatter` and `all_gather` take a bf16 `[rows,
+        cols]` tensor."""
+        layout = all_reduce_kernel.ring_rows_layout(rows, cols, self.size)
+        return bool(self._ops) and layout is not None
+
+    def reduce_scatter(self, x: torch.Tensor) -> torch.Tensor:
+        """`[T, D]` summed over the group, this rank's `T / n` rows of it
+        (`all_reduce_kernel.ring_row_blocks`)."""
+        return self._ops["ring-scatter"](x)
+
+    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        """Every rank's `[T / n, D]` rows, as `reduce_scatter` splits them,
+        back into `[T, D]`."""
+        return self._ops["ring-gather"](x)
+
+    def take_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's rows of `x` `[T, ...]`, as `reduce_scatter` keeps
+        them."""
+        return self._ops["ring-rows"](x)
 
     def matmul_all_reduce(
         self, x: torch.Tensor, w: torch.Tensor, addend: torch.Tensor
@@ -201,7 +230,7 @@ class PallasAllReduce:
         return self._ops[kind](*tensors)
 
 
-def _installed() -> PallasAllReduce | None:
+def installed_pallas_all_reduce() -> PallasAllReduce | None:
     """The Pallas all-reduce if it is the model all-reduce in use, so every
     rank runs its kernels."""
     impl = installed_model_all_reduce()
@@ -213,7 +242,7 @@ def matmul_all_reduce(
 ) -> torch.Tensor | None:
     """`PallasAllReduce.matmul_all_reduce` over the TP group, if the model's
     Pallas all-reduce is the one in use."""
-    impl = _installed()
+    impl = installed_pallas_all_reduce()
     return None if impl is None else impl.matmul_all_reduce(x, w, addend)
 
 
@@ -226,7 +255,7 @@ def gated_output_all_reduce(
 ) -> torch.Tensor | None:
     """`PallasAllReduce.gated_output_all_reduce` over the TP group, if the
     model's Pallas all-reduce is the one in use."""
-    impl = _installed()
+    impl = installed_pallas_all_reduce()
     if impl is None:
         return None
     return impl.gated_output_all_reduce(attn, x, w_uv, w_gate, w_o)
@@ -255,6 +284,8 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_ring_shard, ring=ring, **common
         )
+    elif kind in ("ring-scatter", "ring-gather"):
+        return _build_rows_collective_op(mesh, kind, ring, common)
     else:
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_shard, oneshot=kind == "one-shot", **common
@@ -274,6 +305,64 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
         output_partition_specs=spec,
     )
     op.register_fake(lambda x: torch.empty_like(x))
+    return op
+
+
+def _build_rows_collective_op(
+    mesh, kind: str, ring: tuple[int, ...], common: dict[str, Any]
+) -> Any:
+    spec = P(mesh.axis_names[0])
+    n = mesh.size
+    scatter = kind == "ring-scatter"
+    shard = (
+        all_reduce_kernel.reduce_scatter_ring_shard
+        if scatter
+        else all_reduce_kernel.all_gather_ring_shard
+    )
+    kernel = functools.partial(shard, ring=ring, **common)
+
+    def run(x: jax.Array) -> jax.Array:
+        x = jax.device_put(x, NamedSharding(mesh, spec))
+        return jax.shard_map(
+            kernel, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False
+        )(x)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_{kind.replace('-', '_')}_{n}",
+        run,
+        mesh=mesh,
+        input_partition_specs=(spec,),
+        output_partition_specs=spec,
+    )
+    if scatter:
+        op.register_fake(lambda x: x.new_empty(x.shape[0] // n, x.shape[1]))
+    else:
+        op.register_fake(lambda x: x.new_empty(x.shape[0] * n, x.shape[1]))
+    return op
+
+
+def _build_rows_op(mesh, ring: tuple[int, ...]) -> Any:
+    (axis,) = mesh.axis_names
+    spec = P(axis)
+    n = mesh.size
+    take = functools.partial(
+        all_reduce_kernel.take_ring_rows, axis_name=axis, num_devices=n, ring=ring
+    )
+
+    def run(x: jax.Array) -> jax.Array:
+        x = jax.device_put(x, NamedSharding(mesh, spec))
+        return jax.shard_map(
+            take, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False
+        )(x)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_ring_rows_{n}",
+        run,
+        mesh=mesh,
+        input_partition_specs=(spec,),
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x: x.new_empty(x.shape[0] // n, *x.shape[1:]))
     return op
 
 

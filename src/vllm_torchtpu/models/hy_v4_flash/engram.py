@@ -63,6 +63,7 @@ from vllm.distributed import (
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
 from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
+from vllm_torchtpu.models.hy_v4_flash import sequence_parallel as seqpar
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.entry import sparse_core_gather
 from vllm_torchtpu.models.hy_v4_flash.param_bank import stacked_entries
@@ -614,17 +615,19 @@ class FlashEngram(nn.Module):
                 and shape_variants.can_branch_on_token_count()
             ):
                 rows = tensor_model_parallel_all_gather(rows, dim=-1)
-                proj = self._gathered_project_op(rows, *weights)
+                # With split streams, only this rank's tokens.
+                proj = self._gathered_project_op(seqpar.take(rows), *weights)
             else:
                 proj = self._local_project_op(rows, *weights)
-                proj = tensor_model_parallel_all_reduce(proj)
+                proj = seqpar.take(tensor_model_parallel_all_reduce(proj))
         else:
             # The layer's small weights as their banks' stacks and its indices.
             (lookup_norm, bias), indices = stacked_entries(
                 rows.device, (self, "lookup_norm_weight"), (self, "proj_bias")
             )
             proj = self._project_op(rows, lookup_norm, self.proj_weight, bias, indices)
-            proj = tensor_model_parallel_all_reduce(proj)
+            proj = seqpar.take(tensor_model_parallel_all_reduce(proj))
+        live = seqpar.take(live)
         out, post, out_norm = pending
         stacks, indices = stacked_entries(
             hidden.device,

@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_TREE_NODE_COST: float = 0.0
     TPU_HY4_DFLY_TREE_MAX_CONTEXT: int = 0
     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
+    TPU_HY4_SEQUENCE_PARALLEL: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
     TPU_PP_LONE_PROMPT_CHUNKS: bool = True
@@ -1074,6 +1075,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HY4_VOCAB_PARALLEL_VERIFY": env_bool(
         "TPU_HY4_VOCAB_PARALLEL_VERIFY", default=True
     ),
+    # In Hy4-Flash steps of 512 tokens or more, each TP rank keeps the iHC
+    # residual streams of its own tokens: block outputs are reduce-scattered
+    # instead of all-reduced, and each iHC mix's output is all-gathered
+    # (models/hy_v4_flash/sequence_parallel.py).
+    "TPU_HY4_SEQUENCE_PARALLEL": env_bool("TPU_HY4_SEQUENCE_PARALLEL", default=False),
     # Slice the rotary cos_sin caches to max model len at load to
     # minimize xla layout data copy overhead. Text-only.
     "TPU_ROPE_CACHE_TRUNCATE": env_bool("TPU_ROPE_CACHE_TRUNCATE"),

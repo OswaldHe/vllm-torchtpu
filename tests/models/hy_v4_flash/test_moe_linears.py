@@ -81,7 +81,7 @@ def _latent_moe(up_proj):
 def test_combine_adds_the_shared_output_and_reduces_once(
     tensor_parallel_group, monkeypatch, dense_matmul
 ):
-    from vllm_torchtpu.models.hy_v4_flash import model
+    from vllm_torchtpu.models.hy_v4_flash import model, sequence_parallel
 
     fused = []
 
@@ -109,7 +109,9 @@ def test_combine_adds_the_shared_output_and_reduces_once(
     monkeypatch.setattr(model, "_dense_matmul_add_op", built_in_forward)
     reduced = []
     monkeypatch.setattr(
-        model, "tensor_model_parallel_all_reduce", lambda t: reduced.append(t) or 8 * t
+        sequence_parallel,
+        "tensor_model_parallel_all_reduce",
+        lambda t: reduced.append(t) or 8 * t,
     )
 
     got = model.combine_latent_moe(moe, x, latent)
@@ -131,7 +133,7 @@ def test_combine_reduces_in_the_up_projection_where_one_kernel_can(
 ):
     """Where the Pallas all-reduce runs the up projection, the shared output's
     add and the all-reduce as one kernel, nothing else runs."""
-    from vllm_torchtpu.models.hy_v4_flash import model
+    from vllm_torchtpu.models.hy_v4_flash import model, sequence_parallel
 
     monkeypatch.setattr(model, "_dense_matmul_add_op", lambda: None)
     up_proj = _linear(8, 32)
@@ -148,7 +150,9 @@ def test_combine_reduces_in_the_up_projection_where_one_kernel_can(
         pytest.fail("the up projection or all-reduce ran on its own")
 
     monkeypatch.setattr(up_proj.quant_method, "apply_with_addend", must_not_run)
-    monkeypatch.setattr(model, "tensor_model_parallel_all_reduce", must_not_run)
+    monkeypatch.setattr(
+        sequence_parallel, "tensor_model_parallel_all_reduce", must_not_run
+    )
 
     assert model.combine_latent_moe(moe, x, latent) == "reduced"
     ((got_latent, got_weight, got_shared),) = calls

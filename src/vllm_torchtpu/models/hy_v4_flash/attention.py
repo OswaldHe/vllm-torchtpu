@@ -42,7 +42,6 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -79,6 +78,7 @@ from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     should_quantize_on_load,
 )
+from vllm_torchtpu.models.hy_v4_flash import sequence_parallel as seqpar
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import gated_output_all_reduce
 from vllm_torchtpu.models.hy_v4_flash.config import HYV4FlashTextConfig
 from vllm_torchtpu.models.hy_v4_flash.entry import (
@@ -985,6 +985,8 @@ class HyFlashAttention(nn.Module):
                 hidden_states.dtype
             )
             out = self.o_proj(out)[0]
+            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                out = seqpar.take(out)
         return self.post_proj_norm(out) if normalize else out
 
     def _fused_gated_output(
@@ -992,16 +994,16 @@ class HyFlashAttention(nn.Module):
     ) -> torch.Tensor:
         """`o_proj(up_project(out) * sigmoid(linear_gate(x)))` by the fused
         kernel, all-reduced if `o_proj` reduces: in the same kernel where the
-        Pallas all-reduce's two-shot would reduce it."""
+        Pallas all-reduce's two-shot would reduce it (reduce-scattered with
+        split streams, `sequence_parallel`)."""
         weights = (self.mla_attn.W_UV, self.linear_gate.weight, self.o_proj.weight)
         if not (self.o_proj.reduce_results and self.o_proj.tp_size > 1):
             return self._output_op(out, hidden_states, *weights)
-        reduced = gated_output_all_reduce(out, hidden_states, *weights)
-        if reduced is not None:
-            return reduced
-        return tensor_model_parallel_all_reduce(
-            self._output_op(out, hidden_states, *weights)
-        )
+        if not seqpar.active():
+            reduced = gated_output_all_reduce(out, hidden_states, *weights)
+            if reduced is not None:
+                return reduced
+        return seqpar.reduce(self._output_op(out, hidden_states, *weights))
 
 
 def quant_or_none(

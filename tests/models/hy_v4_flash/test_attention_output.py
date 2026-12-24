@@ -95,7 +95,7 @@ def test_fused_paths_take_only_unquantized_linears():
 def test_fused_output_reduces_in_one_kernel_where_it_can(
     monkeypatch, reduce_results, fused, want_calls, want
 ):
-    from vllm_torchtpu.models.hy_v4_flash import attention
+    from vllm_torchtpu.models.hy_v4_flash import attention, sequence_parallel
 
     calls = []
     weights = (torch.zeros(1), torch.zeros(2), torch.zeros(3))
@@ -116,7 +116,10 @@ def test_fused_output_reduces_in_one_kernel_where_it_can(
         return "reduced"
 
     monkeypatch.setattr(attention, "gated_output_all_reduce", gated_output_all_reduce)
-    monkeypatch.setattr(attention, "tensor_model_parallel_all_reduce", all_reduce)
+    # Unsplit streams: the block output is all-reduced.
+    monkeypatch.setattr(
+        sequence_parallel, "tensor_model_parallel_all_reduce", all_reduce
+    )
     layer = SimpleNamespace(
         mla_attn=SimpleNamespace(W_UV=weights[0]),
         linear_gate=SimpleNamespace(weight=weights[1]),

@@ -97,6 +97,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.hy_v4_flash import sequence_parallel as seqpar
 from vllm_torchtpu.models.hy_v4_flash.all_reduce import (
     PallasAllReduce,
     matmul_all_reduce,
@@ -496,12 +497,12 @@ class FlashGatedMLP(GatedMLP):
     def forward(
         self, hidden_states: torch.Tensor, sequence_parallel: bool = False
     ) -> torch.Tensor:
+        reduces = self.down_proj.reduce_results and self.down_proj.tp_size > 1
         if not self.fused or sequence_parallel:
-            return super().forward(hidden_states, sequence_parallel)
+            out = super().forward(hidden_states, sequence_parallel)
+            return seqpar.take(out) if reduces else out
         out = self._op(hidden_states, self.gate_up_proj.weight, self.down_proj.weight)
-        if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
-            out = tensor_model_parallel_all_reduce(out)
-        return out
+        return seqpar.reduce(out) if reduces else out
 
 
 class DenseFeedForward(nn.Module):
@@ -823,13 +824,14 @@ def combine_latent_moe(
     shared = moe.shared_experts(x)
     method = up_proj.quant_method
     if isinstance(method, DenseMatmulLinearMethod) and method.out_dtype == shared.dtype:
-        reduced = matmul_all_reduce(latent, up_proj.weight, shared)
-        if reduced is not None:
-            return reduced
+        if not seqpar.active():
+            reduced = matmul_all_reduce(latent, up_proj.weight, shared)
+            if reduced is not None:
+                return reduced
         out = method.apply_with_addend(up_proj, latent, shared)
     else:
         out = up_proj(latent)[0] + shared
-    return tensor_model_parallel_all_reduce(out)
+    return seqpar.reduce(out)
 
 
 class FlashMoE(nn.Module):
@@ -892,6 +894,8 @@ class FlashMoE(nn.Module):
         out = self.moe(x)
         if self.moe.caller_combines:
             out = combine_latent_moe(self.moe, x, out)
+        else:
+            out = seqpar.take(out)
         return self.combine_output_norm(out) if normalize else out
 
 
@@ -946,6 +950,9 @@ class FlashDecoderLayer(nn.Module):
         its post gates; this layer's is returned the same way, so the norm and
         the addition fuse into the next iHC mix. `after_attention` gets the
         attention's output as soon as it exists.
+
+        With split streams (`sequence_parallel`), `hidden`, the block outputs
+        and the post gates hold this rank's tokens only.
         """
         if self.engram_layer is not None:
             # Engram layers follow layer 0, so a block output is pending.
@@ -957,7 +964,7 @@ class FlashDecoderLayer(nn.Module):
             )
             pending = None
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
-        x = self.self_attn(positions, x, normalize=False)
+        x = self.self_attn(positions, seqpar.gather(x), normalize=False)
         if after_attention is not None:
             after_attention(x)
         hidden, x, post = self.hc_mlp_layer.mix(
@@ -965,7 +972,8 @@ class FlashDecoderLayer(nn.Module):
             self.post_attention_layernorm,
             (x, post, self.self_attn.output_norm),
         )
-        return hidden, (self.mlp(x, normalize=False), post, self.mlp.output_norm)
+        out = self.mlp(seqpar.gather(x), normalize=False)
+        return hidden, (out, post, self.mlp.output_norm)
 
 
 @support_torch_compile(
@@ -1148,12 +1156,15 @@ class HYV4FlashModel(nn.Module):
             inputs_embeds = self.embed_input_ids(input_ids)
         # The iHC streams start as `hc_mult` copies of the embeddings; the
         # first layer's iHC kernels read the one stream for all of them.
-        hidden = inputs_embeds
-        engram_rows, live = self._engram_inputs(input_ids, positions.shape[0])
+        num_tokens = positions.shape[0]
+        split = seqpar.enabled(num_tokens, self.config.hidden_size)
+        engram_rows, live = self._engram_inputs(input_ids, num_tokens)
         rows: list[torch.Tensor] = []
         pending = None
-        skipped = self._skipped_draft_rows(input_ids, positions.shape[0])
-        with token_padding.extra_padding(skipped):
+        skipped = self._skipped_draft_rows(input_ids, num_tokens)
+        with seqpar.rows(split), token_padding.extra_padding(skipped):
+            # Split streams start as this rank's rows of the embeddings.
+            hidden = seqpar.take(inputs_embeds)
             for index, layer in enumerate(self.layers):
                 # The table rows of the Engram layers `ENGRAM_GATHER_AHEAD`
                 # layers on, from this layer's input or its attention's
@@ -1187,7 +1198,8 @@ class HYV4FlashModel(nn.Module):
         _, x, _ = self._head_op(
             hidden, out, post, out_weight, head.hc_head_fn, *stacks, indices
         )
-        return x
+        with seqpar.rows(split):
+            return seqpar.gather(x)
 
     def paged_caches(self, shared: bool | None = None) -> list[torch.Tensor]:
         """Every layer's MLA caches and IndexPool caches, whose leading axis
