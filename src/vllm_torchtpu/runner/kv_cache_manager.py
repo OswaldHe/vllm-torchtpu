@@ -101,7 +101,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
-from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.runner.model_adapters import ModelAdapter, model_hooks
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -2003,6 +2003,9 @@ class KVCacheManager:
         if not has_kv_transfer_group():
             return False
         kv_connector = get_kv_transfer_group()
+        side = model_hooks(self.runner).connector_kv_caches(self.runner)
+        if side:
+            kv_caches = {**kv_caches, **side}
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no

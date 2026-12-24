@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """README table (markdown) and Pareto points (CSV) from dfx/agentic_replay.py
-sweeps, prefix caching off and on.
+sweeps: prefix caching off, on, and on with the host KV offload.
 
-Usage: python3 agentic_tables.py OFF_TAG ON_TAG   (reads bench_hy4/agentic_TAG/cN.json;
-writes bench_hy4/pareto_agentic.csv)
-One row per caching setting and concurrency: requests finished, their mean
-input tokens, median TTFT and TPOT, interactivity (1,000 / median TPOT),
-total tok/s (input and output tokens over the run), output tok/s, the
-server's prefix cache hit rate and tokens a step (the acceptance length).
+Usage: python3 agentic_tables.py OFF_TAG ON_TAG [OFFLOAD_TAG]   (reads
+bench_hy4/agentic_TAG/cN.json; writes bench_hy4/pareto_agentic.csv)
+One row per setting and concurrency: requests finished, their mean input
+tokens, median TTFT and TPOT, interactivity (1,000 / median TPOT), total
+tok/s (input and output tokens over the run), output tok/s, the shares of
+input tokens served from the device prefix cache and from host memory, and
+tokens a step (the acceptance length).
 """
 import csv
 import glob
@@ -36,10 +37,12 @@ def fmt(x, nd=0):
 
 def main():
     out = ["| Prefix caching | Concurrency | Requests | Mean input tokens | TTFT ms | TPOT ms | "
-           "Per user tok/s | Total tok/s | Output tok/s | Cache hit rate | Tokens a step |",
-           "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+           "Per user tok/s | Total tok/s | Output tok/s | Device cache hits | Host hits | "
+           "Tokens a step |",
+           "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     points = []
-    for tag, name in zip(sys.argv[1:3], ("off", "on")):
+    names = ("off", "on", "on, host offload")
+    for tag, name in zip(sys.argv[1:4], names):
         paths = glob.glob(f"bench_hy4/agentic_{tag}/c[0-9]*.json")
         runs = sorted(((int(re.search(r"c(\d+)\.json$", p).group(1)), p) for p in paths))
         runs = [(c, json.load(open(p))) for c, p in runs]
@@ -51,6 +54,7 @@ def main():
                        f"{fmt(d['median_ttft_ms'])} | {tpot:.2f} | {fmt(1000 / tpot)} | "
                        f"{fmt(d['total_token_throughput'])} | {fmt(d['output_throughput'])} | "
                        f"{100 * d['prefix_cache_hit_rate']:.1f} % | "
+                       f"{100 * d.get('external_hit_rate', 0):.1f} % | "
                        f"{d['spec_decode_acceptance_length'] or 0:.2f} |")
             points.append([f"Claude Code sessions, caching {name}", f"caching {name}", c,
                            d["median_ttft_ms"], tpot, 1000 / tpot, d["total_token_throughput"],

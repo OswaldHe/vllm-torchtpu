@@ -308,7 +308,7 @@ def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
     )
 
 
-def has_multi_shapes_kv_caches() -> bool:
+def has_multi_shapes_kv_caches(vllm_config: VllmConfig | None = None) -> bool:
     """Whether the KV cache holds MLA-family arrays of different shapes.
 
     Such a cache (MLA latents next to indexer keys, compressed or
@@ -326,6 +326,10 @@ def has_multi_shapes_kv_caches() -> bool:
     path takes full-attention leaves only next to MLA-family layers of two
     or more geometries (MiniMax M3 with its DSpark drafter).
 
+    A sparse-MLA model (an `index_topk` in its text config, given
+    `vllm_config`) is multi-shape with one geometry too: the runner splits
+    each sparse layer's cache into (nope, rope) arrays of different shapes.
+
     Raises RuntimeError when nothing was recorded.
     """
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
@@ -336,7 +340,10 @@ def has_multi_shapes_kv_caches() -> bool:
         for leaf in leaves
         if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
     }
-    return len(geometries) > 1
+    if len(geometries) > 1:
+        return True
+    text_config = vllm_config.model_config.hf_text_config if vllm_config else None
+    return bool(geometries) and hasattr(text_config, "index_topk")
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -2008,7 +2015,7 @@ def resolve_kernel_geometry(
     Shared between the scheduler (capacity sizing, sub-hash factor) and worker ranks
     (device view reconstruction) to guarantee exact geometry parity.
     """
-    if has_multi_shapes_kv_caches():
+    if has_multi_shapes_kv_caches(vllm_config):
         return _resolve_multi_shapes_kv_geometry(vllm_config, kv_cache_config)
     spec0, kernel_block_size, per_block_shape = resolve_attention_geometry(
         vllm_config, kv_cache_config
@@ -2067,7 +2074,7 @@ def check_kv_leaves_registered(
     without K/V layers are not checked.
     """
     kv_leaves = list(_iter_named_kv_leaves(kv_cache_config))
-    if not kv_leaves or not has_multi_shapes_kv_caches():
+    if not kv_leaves or not has_multi_shapes_kv_caches(vllm_config):
         return
     per_block_shapes = resolve_kernel_geometry(vllm_config, kv_cache_config)[1]
     assert isinstance(per_block_shapes, set)

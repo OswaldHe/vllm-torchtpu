@@ -148,6 +148,16 @@ class HYV4FlashHooks(ModelHooks):
                 block_size,
             )
 
+    def connector_kv_caches(self, runner: Any) -> dict[str, Any]:
+        """The IndexPool caches, so a KV offload saves and restores each
+        block's pooled keys and tail ring with its MLA entries."""
+        caches = {}
+        for i, indexer in enumerate(_backbone(runner).indexers()):
+            if indexer.tail_cache is not None:
+                caches[f"hy_v4_flash.indexpool.{i}.tail"] = indexer.tail_cache
+                caches[f"hy_v4_flash.indexpool.{i}.pool"] = indexer.pool_cache
+        return caches
+
     def kv_cache_budget(self, runner: Any, available: int) -> int:
         """Leave room for the IndexPool caches, which hold per-block state
         outside the MLA KV cache spec (see `on_kv_cache_config`)."""

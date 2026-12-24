@@ -141,6 +141,13 @@ class ModelHooks:
         del runner
         return available
 
+    def connector_kv_caches(self, runner: Any) -> dict[str, torch.Tensor]:
+        """Per-block side buffers (first dimension: the KV block count) that a
+        KV connector moves with each block, keyed by a unique name; the
+        runner registers them with the KV caches."""
+        del runner
+        return {}
+
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
         """Top of `_sample_spec_verify_chunk`: the chunk's
         [num_reqs, 1 + K] selected tokens when the model samples it, else

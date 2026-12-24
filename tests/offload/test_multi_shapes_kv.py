@@ -323,6 +323,26 @@ def test_decision_from_the_recorded_specs(layout):
     )
 
 
+@pytest.mark.parametrize("index_topk", [None, 2048])
+def test_one_sparse_mla_geometry_is_multi_shape(index_topk):
+    # A sparse-MLA model whose layers share one geometry (Hy4-Flash keeps its
+    # indexer state outside the KV cache spec) still splits each layer's
+    # cache into (nope, rope) arrays of different shapes.
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([_LAYOUTS["deepseek_v3"]] * 8)
+    text_config = (
+        SimpleNamespace()
+        if index_topk is None
+        else SimpleNamespace(index_topk=index_topk)
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text_config)
+    )
+    assert raiden_store.has_multi_shapes_kv_caches(vllm_config) is (
+        index_topk is not None
+    )
+    assert raiden_store.has_multi_shapes_kv_caches() is False
+
+
 @pytest.mark.parametrize("layout", _MULTI_SHAPES_LAYOUTS)
 def test_geometry_on_worker_and_flattened_scheduler_config(layout):
     worker = _LAYOUTS[layout]

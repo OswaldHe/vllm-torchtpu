@@ -28,12 +28,17 @@ fits `--max-context`, starts it at a seeded turn between 25 % and 75 % of its
 turns, sends its turns back to back (no think time), then takes the next
 session. No new request starts after `--duration` seconds; the run ends when
 the last one finishes. With `--reset-cache` it first resets the server's
-prefix cache (the server needs VLLM_SERVER_DEV_MODE=1).
+prefix cache and its KV connector's store (the server needs
+VLLM_SERVER_DEV_MODE=1).
 
 Check mode (`--check-sessions K --check-turns T`): one request at a time,
 turns T of the first K sessions by trace id from their 25 % point, up to
 `--check-max-tokens` each; saves every request's output token ids, so two
-servers' runs can be compared (`--compare A B`).
+servers' runs can be compared (`--compare A B`). `--check-evict` empties the
+device prefix cache before each request after the first, so a server with a
+KV offload connector loads each history from its host store.
+`--check-copies N` sends N identical copies of each request at once (the
+first copy's output is kept), to compare batched with lone outputs.
 
 Usage:
   python3 agentic_replay.py --traces traces.jsonl --pool pool.u32 \
@@ -56,7 +61,8 @@ import urllib.request
 BLOCK = 64
 METRICS = ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_hits_total",
            "vllm:spec_decode_num_drafts_total", "vllm:spec_decode_num_accepted_tokens_total",
-           "vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:num_preemptions_total")
+           "vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:num_preemptions_total",
+           "vllm:external_prefix_cache_queries_total", "vllm:external_prefix_cache_hits_total")
 
 
 def load_sessions(path, max_context):
@@ -174,6 +180,8 @@ def summarize(args, recs, before, after, wall):
         "median_tpot_ms": statistics.median(tpots) if tpots else None, "p90_tpot_ms": pct(tpots, 0.9),
         "prefix_cache_hit_rate": (d["vllm:prefix_cache_hits_total"] / d["vllm:prefix_cache_queries_total"]
                                   if d["vllm:prefix_cache_queries_total"] else 0.0),
+        # Hits a KV connector (host offload) served, as a share of the input tokens.
+        "external_hit_rate": (d["vllm:external_prefix_cache_hits_total"] / inp if inp else 0.0),
         "spec_decode_acceptance_length": (1 + d["vllm:spec_decode_num_accepted_tokens_total"] / drafts
                                           if drafts else None),
         "server_prompt_tokens": d["vllm:prompt_tokens_total"],
@@ -218,15 +226,53 @@ def sweep(args, sessions, pool, log):
     return recs, before, scrape(args.url), time.perf_counter() - t0
 
 
+def reset(base, external):
+    """Empty the server's prefix cache (and, with `external`, the KV connector's
+    store); retries while blocks are still held. A connector whose store can't
+    be reset (the Raiden offload store) keeps it: then only the device cache is
+    reset, and a run that needs an empty store starts a new server."""
+    for attempt in range(60):
+        ext = external and attempt < 3
+        url = f"{base}/reset_prefix_cache?reset_external={'true' if ext else 'false'}"
+        req = urllib.request.Request(url, method="POST")
+        body = urllib.request.urlopen(req, timeout=60).read().decode()
+        if '"success":false' not in body.replace(" ", ""):
+            if external and not ext:
+                print("the connector's store can't be reset: reset the device cache only",
+                      flush=True)
+            return
+        time.sleep(1)
+    raise RuntimeError(f"reset_prefix_cache kept failing: {body}")
+
+
 def check(args, sessions, pool, log):
     recs = []
     before, t0 = scrape(args.url), time.perf_counter()
     for trace, turns in sessions[:args.check_sessions]:
         start = len(turns) // 4
         for k in range(start, min(len(turns), start + args.check_turns)):
+            if args.check_evict and recs:
+                reset(args.url, external=False)
             prompt = pool.prompt(trace, turns[k][0])
-            rec = stream(args.url, args.model, prompt, args.check_max_tokens, log,
-                         {"trace": trace, "turn": k}, want_ids=True)
+            meta = {"trace": trace, "turn": k}
+            if args.check_copies > 1:
+                # Identical copies at once, so the server batches them.
+                copies = [None] * args.check_copies
+
+                def send(i, prompt=prompt, meta=meta, copies=copies):
+                    copies[i] = stream(args.url, args.model, prompt, args.check_max_tokens,
+                                       log, meta, want_ids=True)
+
+                threads = [threading.Thread(target=send, args=(i,)) for i in range(len(copies))]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                rec = copies[0]
+                rec["copies_agree"] = all(c.get("token_ids") == rec.get("token_ids") for c in copies)
+            else:
+                rec = stream(args.url, args.model, prompt, args.check_max_tokens, log, meta,
+                             want_ids=True)
             recs.append(rec)
             print(f"{trace[:8]} turn {k}: {len(prompt)} in, cached {rec.get('cached_tokens')}, "
                   f"ttft {rec.get('ttft') or 0:.3f} s", flush=True)
@@ -263,6 +309,8 @@ def main():
     ap.add_argument("--check-sessions", type=int, default=0)
     ap.add_argument("--check-turns", type=int, default=8)
     ap.add_argument("--check-max-tokens", type=int, default=128)
+    ap.add_argument("--check-evict", action="store_true")
+    ap.add_argument("--check-copies", type=int, default=1)
     ap.add_argument("--compare", nargs=2)
     ap.add_argument("--out")
     args = ap.parse_args()
@@ -272,8 +320,8 @@ def main():
     print(f"{len(sessions)} sessions fit {args.max_context} tokens", flush=True)
     pool = Pool(args.pool)
     if args.reset_cache:
-        req = urllib.request.Request(args.url + "/reset_prefix_cache", method="POST")
-        print("reset_prefix_cache:", urllib.request.urlopen(req, timeout=60).status, flush=True)
+        reset(args.url, external=True)
+        print("reset the prefix cache and the connector's store", flush=True)
     with open(args.out + ".log.jsonl", "w") as log:
         if args.check_sessions:
             args.sessions_started = args.check_sessions

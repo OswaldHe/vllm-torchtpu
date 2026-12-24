@@ -1,0 +1,38 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Agentic replay with prefix caching and the host KV offload connector
+# (TPURaidenOffloadingConnector, CPU_BYTES host bytes over all ranks), otherwise the server
+# of agentic_drive.sh's caching run. The output check empties the device prefix cache before
+# each turn, so every history after the first comes back from host memory; its outputs are
+# compared with the caching run's. Then the sweep (CONCS, 600 s a point), a new server for
+# each point, as the store can't be emptied. Usage: offload_drive.sh TAG  (SRC=DIR serves
+# another source tree.)
+. "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
+TAG=$1
+FINAL="TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 TPU_HY4_DFLY_WEIGHTS=$HY4_KIT/dfx/corr/serve7.safetensors VLLM_SERVER_DEV_MODE=1"
+K7='{"method": "dfly", "num_speculative_tokens": 7}'
+# No spaces: session.sh splits SERVE_ARGS on whitespace.
+KVT='{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":'"${CPU_BYTES:-600000000000}"',"raiden_controller_port":27801,"raiden_job_name":"hy4-offload"}}'
+export SERVE_ARGS="--max-model-len 131072 --max-num-seqs 64 --enable-prompt-tokens-details --enable-prefix-caching --kv-transfer-config $KVT"
+export TAG RESET=--reset-cache SPEC="$K7"
+# The store can't be emptied, so each run gets a new server: the check (NO_CHECK=1 skips
+# it), then one per point.
+if [ -z "${NO_CHECK:-}" ]; then
+  CONCS="" CHECK_ARGS="--check-evict" COMPARE_WITH=bench_hy4/agentic_AGON/check.json \
+    dfx/session.sh "$TAG" "$FINAL" dfx/agentic_cmds.sh
+fi
+for c in ${CONCS:-1 2 4 8 16 32}; do
+  CONCS=$c SKIP_CHECK=1 dfx/session.sh "${TAG}_c$c" "$FINAL" dfx/agentic_cmds.sh
+done

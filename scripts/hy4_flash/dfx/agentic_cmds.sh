@@ -14,14 +14,21 @@
 # limitations under the License.
 
 # Against this session's server: the output-comparison replay, then the concurrency sweep
-# (CONCS, 600 s a point). RESET=--reset-cache empties the prefix cache before each run.
+# (CONCS, 600 s a point). RESET=--reset-cache empties the prefix cache before each run,
+# CHECK_ARGS adds check-mode flags, COMPARE_WITH compares the check's outputs with a file,
+# and SKIP_CHECK=1 skips the check.
 . "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
 cd $HY4_KIT
 R=bench_hy4/agentic_$TAG; mkdir -p $R
 P=(python3 -I dfx/agentic_replay.py --traces data/agentx/traces.jsonl --pool data/agentx/vllm034_py.u32 --max-context 131072)
-"${P[@]}" $RESET --check-sessions 3 --check-turns 8 --out $R/check.json > $R/check.log 2>&1
-echo "$(date +%H:%M) $TAG check: $(tail -n 3 $R/check.log | tr '\n' ' ')" >> $RUN/agentic.log
+if [ -z "$SKIP_CHECK" ]; then
+  "${P[@]}" $RESET $CHECK_ARGS --check-sessions 3 --check-turns 8 --out $R/check.json > $R/check.log 2>&1
+  echo "$(date +%H:%M) $TAG check: $(tail -n 3 $R/check.log | tr '\n' ' ')" >> $RUN/agentic.log
+  if [ -n "$COMPARE_WITH" ]; then
+    "${P[@]}" --compare $COMPARE_WITH $R/check.json >> $RUN/agentic.log 2>&1
+  fi
+fi
 for c in $CONCS; do
   "${P[@]}" $RESET --concurrency $c --duration 600 --out $R/c$c.json > $R/c$c.log 2>&1
-  echo "$(date +%H:%M) $TAG c$c: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in ('completed','failed','median_ttft_ms','median_tpot_ms','output_throughput','total_token_throughput','prefix_cache_hit_rate')})" $R/c$c.json 2>&1)" >> $RUN/agentic.log
+  echo "$(date +%H:%M) $TAG c$c: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in ('completed','failed','median_ttft_ms','median_tpot_ms','output_throughput','total_token_throughput','prefix_cache_hit_rate','external_hit_rate')})" $R/c$c.json 2>&1)" >> $RUN/agentic.log
 done
