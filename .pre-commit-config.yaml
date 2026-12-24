@@ -59,6 +59,9 @@ repos:
     rev: v0.10.0.1
     hooks:
     -   id: shellcheck
+        # The Hy4-Flash measurement scripts stay as they ran (see the ruff
+        # exclude in pyproject.toml).
+        exclude: ^scripts/hy4_flash/
 - repo: https://github.com/lk16/detect-missing-init
   rev: v0.1.6
   hooks:

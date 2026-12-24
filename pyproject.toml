@@ -171,7 +171,9 @@ force-exclude = true
 
 # protoc writes this file; see scripts/update_xplane_proto.sh. Reformatting it
 # would make every regeneration produce a spurious diff.
-exclude = ["src/vllm_torchtpu/tools/xplane_pb2.py"]
+# scripts/hy4_flash/ holds the Hy4-Flash measurement scripts as they ran, so
+# that each result in the model's README can be rerun with the code behind it.
+exclude = ["src/vllm_torchtpu/tools/xplane_pb2.py", "scripts/hy4_flash/**"]
 
 [tool.ruff.lint]
 # E pycodestyle, F pyflakes, I import sorting, UP outdated syntax, B likely

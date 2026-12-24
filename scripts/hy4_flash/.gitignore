@@ -1,0 +1,19 @@
+# Downloads, prompt sets, weights, snapshots and results the scripts write.
+data/
+eval_out/
+bench_hy4/
+logs/
+dfx/out/
+dfx/runs/
+dfx/tasks*/
+dfx/corr/
+dfx/snap/
+sc2/runs/
+sc2/prof/
+sc2/logs/
+runs/*/prof/
+trace_cache/
+*.log
+*.nohup
+*.npz
+__pycache__/
