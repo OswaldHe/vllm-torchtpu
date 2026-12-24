@@ -14,7 +14,9 @@ background job are gone. The license header is new.
 2. Run `./prepare_data.sh`. It downloads the datasets at the revisions the
    measurements used, checks the Spec-Bench and sonnet text files against
    their SHA-256 hashes and cuts the sonnet slices. It then builds the prompt
-   sets in `dfx/tasks*/` and fetches the retrained drafter correction to
+   sets in `dfx/tasks*/`, downloads SemiAnalysis's Claude Code traces and
+   builds the agentic replay's token pool in `data/agentx/` (both checked
+   against SHA-256 hashes), and fetches the retrained drafter correction to
    `dfx/corr/serve7.safetensors`. The correction is in the private
    Hugging Face repo `OswaldHe123/hy4-flash-drafter`, so this last step
    needs `HF_TOKEN` with read access to it. A run of the script on
@@ -55,6 +57,7 @@ have. The plots in the model README came from a separate one:
 | Second path at concurrency 1 | `dfx/tree_drive.sh`, `dfx/tfix_drive.sh`, `dfx/tfix2_drive.sh`, `dfx/tmerge_drive.sh`, `dfx/tone_drive.sh`, `dfx/tgate_drive.sh`, `dfx/tcost_drive.sh`, `dfx/tcut_drive.sh`, `dfx/tpad_drive.sh`, `dfx/tprof_drive.sh`, `dfx/tprof2_drive.sh`, `dfx/hot_drive.sh`, `dfx/qf_drive.sh`, `dfx/qr_drive.sh`, `dfx/qx_drive.sh`, `dfx/qy_drive.sh`, `dfx/qz_drive.sh`, `dfx/pc8_drive.sh`, `dfx/sim_tree.py`, `dfx/sim_tree2.py`, `dfx/route_sim.py` |
 | Methods measured and not used | `dfx/train_ttt.py`, `dfx/sim_ttt.py`, `dfx/sim_knn.py`, `dfx/sim_corpus*.py`, `dfx/plugins.sh`, `dfx/k3_drive.sh`, `dfx/tdump13_drive.sh`, `dfx/after13.sh`, `dfx/t13_drive.sh`, `dfx/tb_drive.sh`, `dfx/qt_drive.sh` |
 | `serving_cost_2026-12-24.md` (throughput up to 256 requests and the cost of serving) | `dfx/conc_drive.sh`, `dfx/conc_cmds.sh`, `cost_model.py` |
+| Prefix caching on Claude Code sessions | `dfx/agentic_drive.sh`, `dfx/agentic_cmds.sh`, `dfx/agentic_replay.py` (the replay client and the output comparison), `dfx/agentic_pool.py` (its token pool), `agentic_tables.py`, `plot_pareto.py` |
 
 `dfx/client.py` is the streaming client of the standard-task runs. It
 computes TTFT and TPOT the way `vllm bench serve` does, keeps each

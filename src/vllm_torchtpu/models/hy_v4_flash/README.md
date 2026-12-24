@@ -18,9 +18,9 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
 - `config.py`: `HYV4FlashConfig`, the checkpoint's top-level config (vLLM
   0.34 has no `hy_v4_flash` config), registered with transformers by a
   `plugin_load` patch.
-- `entry.py`: `TPUHYV4FlashConfig`, the import-clean config hook, which turns
-  off prefix caching, rejects unsupported parallelism, pins each worker's
-  threads to its chip's NUMA node (`tpu_cpu_pinning`), requires the
+- `entry.py`: `TPUHYV4FlashConfig`, the import-clean config hook, which
+  rejects unsupported parallelism, pins each worker's threads to its chip's
+  NUMA node (`tpu_cpu_pinning`), requires the
   TensorCore sparse-MLA cache layout the kernels below read, and warns when
   the routed experts run without the faster MoE settings of the serving
   command or the Engram reads without its scheduler flag.
@@ -116,7 +116,7 @@ LIBTPU_INIT_ARGS=--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=tru
 USE_MOE_SPARSE_CORE=0 TPU_MOE_SKIP_PADDED_TOKENS=1 ONEHOT_MOE_PERMUTE_THRESHOLD=1024 \
 vllm serve tencent/Hy4-flash-FP8 \
   --tensor-parallel-size 8 --enable-expert-parallel --enable-ep-weight-filter \
-  --kv-cache-dtype fp8 --no-enable-prefix-caching \
+  --kv-cache-dtype fp8 \
   --max-model-len 10240 --max-num-batched-tokens 1024 --max-num-seqs 64
 ```
 
@@ -834,6 +834,65 @@ The second path adds 6 to 12 % tokens a step. Each of its steps takes 0.47
 to 0.55 ms longer at short contexts and 1.03 ms longer at 32k, so it is
 slower on the sonnet rows from 8k on.
 
+### Prefix caching on Claude Code sessions
+
+Measured on 2026-12-24 at commit `b2bb15dc`, two server starts
+(`scripts/hy4_flash/dfx/agentic_drive.sh`): seven drafts with adaptive
+skipping and the retrained correction, without the second path, with
+`--max-model-len 131072 --max-num-seqs 64`, prefix caching off and then on.
+The KV cache holds 304,128 tokens.
+
+The requests replay SemiAnalysis's Claude Code traces
+(`semianalysisai/cc-traces-weka-062126`). Each trace's main agent stream is
+one session; subagent requests aren't replayed. 85 of the 393 traces fit
+131,072 tokens. A prompt is its trace's hash blocks in order, each block 64
+tokens from a pool of vLLM's own Python files, so the turns of a session
+share the prefixes the trace records. Each request asks for its recorded
+output length, greedy, with `ignore_eos`. Each concurrency slot starts a
+session at a seeded turn between 25 % and 75 % of its turns, sends the
+turns back to back without think time, then takes the next session. A point
+starts requests for 600 s and ends when the last one finishes. The caching
+run empties the prefix cache before each point. Per user is 1,000 / median
+TPOT, and the cache hit rate is the share of input tokens served from the
+cache.
+
+| Prefix caching | Concurrency | Requests | Mean input tokens | TTFT ms | TPOT ms | Per user tok/s | Total tok/s | Output tok/s | Cache hit rate | Tokens a step |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 1 | 87 | 76,876 | 5,498 | 2.63 | 380 | 11,143 | 86 | 0.0 % | 4.27 |
+| off | 2 | 92 | 79,151 | 7,777 | 8.06 | 124 | 12,132 | 93 | 0.0 % | 4.30 |
+| off | 4 | 98 | 79,163 | 15,233 | 15.83 | 63 | 12,778 | 109 | 0.0 % | 4.28 |
+| off | 8 | 102 | 79,495 | 40,670 | 15.50 | 65 | 12,499 | 113 | 0.0 % | 4.17 |
+| off | 16 | 108 | 76,295 | 93,615 | 10.71 | 93 | 12,156 | 156 | 0.0 % | 4.44 |
+| off | 32 | 130 | 73,318 | 182,347 | 10.40 | 96 | 12,069 | 175 | 0.0 % | 4.24 |
+| on | 1 | 207 | 83,262 | 214 | 2.76 | 362 | 28,110 | 313 | 90.6 % | 4.32 |
+| on | 2 | 271 | 80,311 | 234 | 3.99 | 251 | 35,247 | 408 | 90.6 % | 4.09 |
+| on | 4 | 152 | 82,512 | 8,421 | 9.45 | 106 | 20,471 | 190 | 52.3 % | 4.26 |
+| on | 8 | 101 | 79,966 | 42,698 | 15.67 | 64 | 12,455 | 113 | 0.0 % | 4.16 |
+| on | 16 | 106 | 76,592 | 93,499 | 12.95 | 77 | 12,000 | 154 | 0.0 % | 4.18 |
+| on | 32 | 129 | 73,166 | 183,576 | 10.77 | 93 | 12,139 | 177 | 0.0 % | 4.02 |
+
+![Total tok/s against tok/s per user, Claude Code sessions](../../../../docs/assets/hy4_flash/agentic_pareto_total.png)
+
+![Output tok/s against tok/s per user, Claude Code sessions](../../../../docs/assets/hy4_flash/agentic_pareto_output.png)
+
+`scripts/hy4_flash/agentic_tables.py AGOFF AGON` makes the table and the
+plot points.
+
+Without caching, every turn prefills its whole history, 73,000 to 79,000
+tokens on average, and the server stays near 12,000 total tok/s from
+concurrency 2 on. With caching at concurrency 1 and 2, 91 % of the input
+tokens come from the cache, TTFT is 0.21 to 0.23 s, and total tok/s is 2.5
+and 2.9 times the uncached runs. At concurrency 4, four sessions need about 330,000 tokens of
+KV cache and the cache holds 304,128, so the sessions evict each other's
+blocks and the hit rate drops to 52 %. From concurrency 8 on, a waiting
+turn's history is gone before it runs, and the results equal the uncached
+runs.
+
+A cache hit covers whole 1,024-token blocks, so each turn recomputes up to
+1,023 tokens of its history along with its new tokens. In a check replay of
+22 turns from 3 sessions, one at a time with up to 128 tokens each, the
+greedy outputs with caching on equal those with caching off.
+
 ## Reproducing the measurements
 
 `scripts/hy4_flash/` holds the scripts behind the results above: the
@@ -845,13 +904,18 @@ its README maps each section of this file to its scripts.
 
 ## Limitations
 
-- Prefix caching is off: the compressed indexer and Engram keep no per-block
-  state that it could share.
+- Prefix caching shares whole 1,024-token KV blocks: a cache hit recomputes
+  up to 1,023 tokens of the cached context.
+- Past about 125k tokens of `--max-model-len`, the SparseCores' IndexPool
+  key rows don't fit in their shared SPMEM, and the TensorCore selects every
+  block.
+- A server with `--max-model-len 131072` and the second path
+  (`TPU_HY4_DFLY_TREE=1`) halted the TPU in its precompile. Serve long
+  contexts without the second path, which runs only up to 4,096-token
+  contexts anyway.
 - No pipeline, data or context parallelism. DFly is the only speculative
   method, its drafts are greedy, and its confidence head (adaptive
   verification) is not run.
-- No reasoning parser: in `reasoning_effort=high` mode the reasoning and its
-  closing `</think:opensource>` tag arrive in `content`.
 - The IndexPool caches live outside the MLA KV cache spec; the
   `kv_cache_budget` runner hook sets aside their share (about 12.5 % of the
   KV budget at TP8). They are not covered by KV offloading or disaggregated
