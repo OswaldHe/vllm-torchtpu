@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.kernels import moe_dense_expert_w8
 from vllm_torchtpu.models.hy_v4_flash import dfly_memory
 
 WIDTH = 64
@@ -453,8 +454,11 @@ def test_sparse_core_lookup_matches_the_tensor_core_one(device, tails):
         assert got[0][r, :count].cpu().tolist() == want[0][r, :count].cpu().tolist()
 
 
-@pytest.mark.parametrize("requests", [1, 8])
-def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests):
+# One request: 1.84 tokens a 6.6 ms step, a threshold of 0.014. Eight: 14.7
+# tokens a 12.2 ms step, 0.06. Sixteen: 80 verify rows, more than the MoE
+# kernel runs densely, so every draft is verified.
+@pytest.mark.parametrize(("requests", "kept"), [(1, 4), (8, 3), (16, 4)])
+def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests, kept):
     cpu = torch.device("cpu")
     k = 4
     calibration = dfly_memory.initial_calibration(k, cpu)
@@ -474,9 +478,7 @@ def test_adaptive_skipping_keeps_fewer_drafts_in_fuller_steps(requests):
         skip_below=torch.tensor(0.0),
         skipped_token=-7,
     )
-    # One request: 1.84 tokens a 6.6 ms step, a threshold of 0.014. Eight:
-    # 14.7 tokens a 12.2 ms step, 0.06.
-    kept = 4 if requests == 1 else 3
+    assert (requests * (1 + k) > moe_dense_expert_w8.GATHER_ROWS) == (requests == 16)
     assert out[0].tolist() == [1, 2, 3, 4][:kept] + [-7] * (k - kept)
 
 

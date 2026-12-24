@@ -1014,8 +1014,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_HY4_DFLY_INT8_HEAD.
     "TPU_HY4_DFLY_SKIP_DRAFTS": env_bool("TPU_HY4_DFLY_SKIP_DRAFTS", default=False),
     # The survival TPU_HY4_DFLY_SKIP_DRAFTS skips below; 0 adapts it to each
-    # step's requests and expected tokens (`dfly_memory.route`). A device
-    # value: a new one compiles nothing.
+    # step's requests and expected tokens, and skips nothing in steps of more
+    # verify rows than the MoE kernel runs densely (`dfly_memory.route`). A
+    # device value: a new one compiles nothing.
     "TPU_HY4_DFLY_SKIP_BELOW": env_nonnegative_float("TPU_HY4_DFLY_SKIP_BELOW", 0.15),
     # With TPU_HY4_DFLY_SKIP_DRAFTS, how many drafts the drafter proposes
     # (0 or more than num_speculative_tokens: all), and so the mask slots of

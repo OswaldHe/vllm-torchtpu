@@ -59,6 +59,7 @@ import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
 
+from vllm_torchtpu.kernels import moe_dense_expert_w8
 from vllm_torchtpu.kernels.hy_v4_flash import token_memory_sc
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
@@ -83,7 +84,14 @@ SPLICE_STRIDE = 2
 # The adaptive skip threshold's cost model, measured for Hy4-Flash FP8 on a
 # v6e-8 (TP8 + EP): a step of B requests takes about STEP_US + B *
 # STEP_REQUEST_US, and each draft it verifies about VERIFY_TOKEN_US more
-# (what skipping saved per skipped draft, at 1 and 8 requests alike).
+# (what skipping saved per skipped draft, at 1 and 8 requests alike). That
+# cost is the MoE kernel's: up to `moe_dense_expert_w8.GATHER_ROWS` tokens
+# it runs every token through each routed expert, so a draft's routes add
+# work. Above, it gathers each expert's tokens into tiles of 128 rows, which
+# a few more routes rarely change, and a skipped draft's row still runs the
+# rest of the layer: verifying a draft costs about nothing more, so a step
+# with more verify rows keeps every draft (at 64 to 128 requests of 1 + 7
+# rows, 3 to 5 % more tokens a step at the same step time).
 STEP_US = 5800.0
 STEP_REQUEST_US = 800.0
 VERIFY_TOKEN_US = 50.0
@@ -441,7 +449,9 @@ def route(
     verify time would yield at the step's expected rate, `VERIFY_TOKEN_US *
     tokens / step time`, where `tokens` is the expected accepted drafts and
     bonus tokens of all its requests. At one request writing prose that is
-    ~0.015, at 8 requests drafting code ~0.25."""
+    ~0.015, at 8 requests drafting code ~0.25. A step whose verify windows
+    have more rows than the MoE kernel runs densely keeps every draft
+    (`GATHER_ROWS`)."""
     rows, k = drafts.shape
     d = probs.shape[1]
     device = drafts.device
@@ -502,7 +512,9 @@ def route(
     live = live.to(torch.float32)
     tokens_per_step = (live * (1 + survival.sum(dim=1))).sum()
     step_us = STEP_US + STEP_REQUEST_US * live.sum()
-    adaptive = VERIFY_TOKEN_US * tokens_per_step / step_us
+    gathered = live.sum() * (1 + k) > moe_dense_expert_w8.GATHER_ROWS
+    verify_us = torch.where(gathered, 0.0, VERIFY_TOKEN_US)
+    adaptive = verify_us * tokens_per_step / step_us
     keep = survival >= torch.where(skip_below > 0, skip_below, adaptive)
     out = torch.where(keep, out, skipped_token)
     state = [
