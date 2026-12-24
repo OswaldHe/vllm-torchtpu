@@ -14,7 +14,8 @@
 # limitations under the License.
 # Sonnet 1k / 1k points (bench_sweep.sh's rows, 4 requests per slot) on one DFly server:
 # K drafts (default 7) with adaptive skipping and the retrained correction, at CONCS
-# (default "32 64 96 128"). SERVE_EXTRA adds vllm serve flags, ENV_EXTRA environment
+# (default "32 64 96 128"), and Spec-Bench at SPEC_CONCS (default none; 480 prompts above
+# concurrency 1). SERVE_EXTRA adds vllm serve flags, ENV_EXTRA environment
 # variables, SCHEDULE a num_speculative_tokens_per_batch_size list. PROFILE_CONC=N then
 # profiles 8 steps (the phased profiler's) at concurrency N into $RUN/prof/cN. CHECK=1
 # first saves 16 greedy outputs of 256 tokens at concurrency 1 ($RUN/check_c1.json), for
@@ -40,7 +41,7 @@ vllm bench serve --backend vllm --model tencent/Hy4-flash-FP8 --base-url http://
 CMDS
 fi
 cat >> $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh <<CMDS
-L1="${CONCS:-32 64 96 128}" L8="" L16="" L32="" LS="" LT="" bash bench_sweep.sh \$TAG > \$RUN/sweep.log 2>&1
+L1="${CONCS:-32 64 96 128}" L8="" L16="" L32="" LS="${SPEC_CONCS:-}" LT="" bash bench_sweep.sh \$TAG > \$RUN/sweep.log 2>&1
 CMDS
 if [ -n "$PROFILE_CONC" ]; then
   cat >> $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh <<CMDS
