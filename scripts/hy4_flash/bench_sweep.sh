@@ -33,8 +33,11 @@ run() {  # ISL CONC
   echo "$(date +%H:%M) sonnet isl $isl c $c: $(grep -E 'Output token throughput' logs/sweep_${TAG}_sonnet_isl${isl}_c${c}.log)"
 }
 # C1ONLY=1 runs only the concurrency-1 points (and Spec-Bench c1, thinking c1).
-if [ -n "$C1ONLY" ]; then L1=1; L8=1; L16=1; L32=1; LS="1"; LT="1"
-else L1="1 2 4 8 16 32 64"; L8="1 2 4 8 16 32"; L16="1 2 4 8 16"; L32="1 2 4 8"; LS="1 32"; LT="1 8"; fi
+# L1, L8, L16, L32 (sonnet 1k / 8k / 16k / 32k), LS (Spec-Bench) and LT
+# (thinking) set a row's concurrencies when given; an empty one skips the row.
+if [ -n "$C1ONLY" ]; then D1=1; D8=1; D16=1; D32=1; DS="1"; DT="1"
+else D1="1 2 4 8 16 32 64"; D8="1 2 4 8 16 32"; D16="1 2 4 8 16"; D32="1 2 4 8"; DS="1 32"; DT="1 8"; fi
+L1=${L1-$D1}; L8=${L8-$D8}; L16=${L16-$D16}; L32=${L32-$D32}; LS=${LS-$DS}; LT=${LT-$DT}
 for c in $L1; do run 1024 $c; done
 for c in $L8; do run 8192 $c; done
 for c in $L16; do run 16384 $c; done

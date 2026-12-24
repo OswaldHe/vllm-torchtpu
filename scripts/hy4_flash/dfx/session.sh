@@ -25,7 +25,8 @@ ADD=${PROFADD:-'{"phased_profiler_decode_only_kv_len_threshold": 1100, "phased_p
 RUN=dfx/runs/$NAME; mkdir -p $RUN
 # SPEC=none serves without speculation (the reference outputs).
 if [ "$SPEC" = none ]; then SPECARGS=(); else SPECARGS=(--speculative-config "$SPEC"); fi
-env $ENVS sc2/serve.sh $RUN "${SPECARGS[@]}" --additional-config "$ADD" > $RUN.nohup 2>&1 &
+# SERVE_ARGS adds vllm serve flags, which override the ones sc2/serve.sh sets.
+env $ENVS sc2/serve.sh $RUN "${SPECARGS[@]}" --additional-config "$ADD" $SERVE_ARGS > $RUN.nohup 2>&1 &
 PID=$!
 echo "$(date +%H:%M) $NAME pid $PID ($ENVS)"
 ok=0
