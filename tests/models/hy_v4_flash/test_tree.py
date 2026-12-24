@@ -15,6 +15,7 @@
 and Engram staging, and the winner's rows replacing the first's."""
 
 import numpy as np
+import pytest
 import torch
 
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging
@@ -157,3 +158,14 @@ def test_stages_the_second_requests_engram_inputs_like_the_firsts():
     requests = staging[layout.requests : layout.num_reqs].reshape(2, 3)
     assert requests[:, 1].tolist() == [4, 4] and staging[layout.num_reqs] == 2
     assert (fields[:, 1] == fields[:, 0]).all()
+
+
+def test_refuses_dsa_compaction_in_the_second_path_programs(monkeypatch):
+    monkeypatch.setenv("TPU_HY4_DSA_SC_COMPACT", "2")
+    monkeypatch.setenv("TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS", "32")
+    tree.check_compaction(16)
+    monkeypatch.setenv("TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS", "16")
+    with pytest.raises(NotImplementedError, match="above 16"):
+        tree.check_compaction(16)
+    monkeypatch.setenv("TPU_HY4_DSA_SC_COMPACT", "0")
+    tree.check_compaction(16)

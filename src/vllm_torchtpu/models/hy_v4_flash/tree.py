@@ -57,6 +57,7 @@ import torch
 from torch.tpu import pallas
 from vllm.forward_context import get_forward_context
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging
 from vllm_torchtpu.kernels.page_copy import copy_pages
@@ -80,6 +81,22 @@ _copy_op = pallas.jax_op("pallas::hy4_flash_copy_pages", _copy, donate_argnums=(
 _copy_op.register_fake(
     lambda src, dst, caches: tuple(torch.empty_like(c) for c in caches)
 )
+
+
+def check_compaction(bucket: int) -> None:
+    """Refuse the SparseCores' DSA KV compaction in the programs of the
+    second-path step's `bucket`: with the second request's verify window it
+    broke the outputs (sonnet slices at 16k degenerated from the first
+    tokens), where the same programs without the second path stay exact."""
+    if (
+        int(envs.TPU_HY4_DSA_SC_COMPACT)
+        and bucket >= envs.TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS
+    ):
+        raise NotImplementedError(
+            f"TPU_HY4_DFLY_TREE verifies second paths in {bucket}-token "
+            f"programs, which must not compact DSA windows: set "
+            f"TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS above {bucket}"
+        )
 
 
 def copy_tree_pages(plan: torch.Tensor, caches: list[torch.Tensor]) -> None:

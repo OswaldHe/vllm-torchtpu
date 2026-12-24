@@ -51,7 +51,7 @@ from vllm_torchtpu.kernels.hy_v4_flash.indexpool import mask_words
 from vllm_torchtpu.kernels.hy_v4_flash.token_memory_sc import CHUNK
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.layers.adapter import token_padding
-from vllm_torchtpu.models.hy_v4_flash import dfly_memory
+from vllm_torchtpu.models.hy_v4_flash import dfly_memory, tree
 from vllm_torchtpu.models.hy_v4_flash.dfly import HYV4FlashDFlyForCausalLM
 from vllm_torchtpu.models.hy_v4_flash.dfly_config import DFlySettings
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -249,6 +249,15 @@ class DFlyProposer(DFlashProposer):
                 )
                 self._tree_bucket = self.draft_forward_buckets()[0]
                 self._tree_max_context = envs.TPU_HY4_DFLY_TREE_MAX_CONTEXT
+                # The target's second-path steps: one request's window and
+                # the path's in the smallest bucket that holds both.
+                tree.check_compaction(
+                    min(
+                        p
+                        for p in self.runner.num_tokens_paddings
+                        if p >= 2 * (num_drafts + 1)
+                    )
+                )
             if envs.TPU_HY4_DFLY_MEMORY:
                 self._splice_points = dfly_memory.splice_points(
                     self._drafter_drafts, num_drafts, MEMORY_MAX_N
