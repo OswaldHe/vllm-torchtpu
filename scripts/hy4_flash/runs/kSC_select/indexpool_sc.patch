@@ -1,0 +1,263 @@
+diff --git a/src/vllm_torchtpu/kernels/hy_v4_flash/indexpool.py b/src/vllm_torchtpu/kernels/hy_v4_flash/indexpool.py
+index 3e1d05ae..c662b841 100644
+--- a/src/vllm_torchtpu/kernels/hy_v4_flash/indexpool.py
++++ b/src/vllm_torchtpu/kernels/hy_v4_flash/indexpool.py
+@@ -43,10 +43,11 @@ from jax.experimental import pallas as pl
+ from jax.experimental.pallas import tpu as pltpu
+
+ from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+-from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
++from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit, select_sc
+ from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
+ from vllm_torchtpu.kernels.pow2_div import floor_div as div
+ from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
++from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+
+ DIM = 128
+ ROPE_START = 64
+@@ -519,6 +520,26 @@ def _sortable(x: jax.Array) -> jax.Array:
+     return jnp.where(bits < 0, bits ^ jnp.int32(0x7FFFFFFF), bits)
+
+
++def _to_keys(scores, upper, num_chunks):
++    """Overwrite each row's scores with their sort keys (as f32 bits), the
++    minimum key for groups `>= upper`, over `num_chunks` 128-group chunks.
++
++    Args:
++        scores: `[R, G]` f32 VMEM ref.
++        upper: `[R, 1]` int32 visible group count.
++        num_chunks: Dynamic number of chunks.
++    """
++    lane = lax.broadcasted_iota(jnp.int32, (scores.shape[0], 128), 1)
++
++    def body(c, carry):
++        cols = pl.ds(pl.multiple_of(c * 128, 128), 128)
++        key = jnp.where(c * 128 + lane < upper, _sortable(scores[:, cols]), _INT_MIN)
++        scores[:, cols] = pltpu.bitcast(key, jnp.float32)
++        return carry
++
++    lax.fori_loop(0, num_chunks, body, None)
++
++
+ def _select_words(scores, upper, num_chunks, budget, width, select):
+     """Pack each row's selection as group bits.
+
+@@ -558,14 +579,7 @@ def _select_words(scores, upper, num_chunks, budget, width, select):
+         # below all lie above it, so the passes need no visibility mask. (Its
+         # rows have more than `budget` visible keys above it, so the k-th
+         # largest is above it too.)
+-        def to_keys(c, carry):
+-            key = jnp.where(
+-                c * 128 + lane < upper, _sortable(scores[:, cols(c)]), _INT_MIN
+-            )
+-            scores[:, cols(c)] = pltpu.bitcast(key, jnp.float32)
+-            return carry
+-
+-        lax.fori_loop(0, num_chunks, to_keys, None)
++        _to_keys(scores, upper, num_chunks)
+
+         # Radix select of the budget-th largest key (unsigned order, MSB
+         # first).
+@@ -632,6 +646,7 @@ def _select_kernel(
+     rows: int,
+     budget: int,
+     weight_scale: float,
++    keys_out: bool = False,
+ ):
+     """Score and select a block of `rows` tokens.
+
+@@ -640,9 +655,16 @@ def _select_kernel(
+     Prefill (one grid step per request): the request's tokens in blocks of
+     `rows`, sharing the request's keys, into the decode call's words (taken
+     aliased, as the first of `refs`).
++
++    With `keys_out` (decode), a step that selects writes its rows' sort keys
++    (`_to_keys`) to the second output instead of words, for the SparseCores
++    to select (`select_sc`); one within the budget still makes the words.
+     """
+     if not decode:
+         refs = refs[1:]
++    keys_hbm = None  # [rows, Gk] f32 bits of int32 sort keys
++    if keys_out:
++        keys_hbm, refs = refs[1], refs[:1] + refs[2:]
+     (
+         words_hbm,  # [T, 1, W] int32
+         q_buf,  # [rows, H, 128] bf16
+@@ -832,8 +854,21 @@ def _select_kernel(
+             def _():
+                 prep(t0, n, positions)
+                 stream(lambda k: first_req + items[0, k], count, score)
++                if keys_hbm is not None:
++                    _to_keys(scores, upper, div(upper_max, 128) + 1)
++                    cp = pltpu.make_async_copy(
++                        scores.at[:, pl.ds(0, keys_hbm.shape[1])], keys_hbm, sems.at[1]
++                    )
++                    cp.start()
++                    cp.wait()
+
+-            finish(t0, n, upper, upper_max)
++            if keys_hbm is None:
++                finish(t0, n, upper, upper_max)
++            else:
++
++                @pl.when(upper_max <= budget)
++                def _():
++                    finish(t0, n, upper, upper_max)
+
+     else:
+         req = first_req + pl.program_id(0)
+@@ -883,6 +918,39 @@ def _select_kernel(
+             lax.fori_loop(0, (q_len + rows - 1) // rows, block, None)
+
+
++def _select_on_sparse_core(
++    words: jax.Array,
++    keys: jax.Array,
++    seq_lens: jax.Array,
++    distribution: jax.Array,
++    *,
++    budget: int,
++    sc_info,
++) -> jax.Array:
++    """The decode tokens' words from their sort keys on the SparseCores,
++    when some decode token selects; else `words`, which the TensorCore made."""
++    rows = keys.shape[0]
++    num_decodes = distribution[0]
++    seq_lens = jnp.pad(seq_lens, (0, max(rows - seq_lens.shape[0], 0)))[:rows]
++    upper = div(seq_lens - 1, GROUP)
++    selects = jnp.max(jnp.where(jnp.arange(rows) < num_decodes, upper, -1)) > budget
++    meta = jnp.concatenate(
++        [jnp.full((select_sc.META_HEAD,), num_decodes, jnp.int32), upper]
++    )
++    return lax.cond(
++        selects,
++        lambda: select_sc.select_words(
++            keys,
++            meta,
++            tokens=words.shape[0],
++            width=words.shape[2],
++            budget=budget,
++            sc_info=sc_info,
++        ),
++        lambda: words,
++    )
++
++
+ def select_groups(
+     query: jax.Array,
+     head_weights: jax.Array,
+@@ -896,6 +964,7 @@ def select_groups(
+     group_topk: int,
+     prefill_rows: int | None = None,
+     num_bufs: int = 4,
++    sparse_core: bool = True,
+     interpret: bool = False,
+ ) -> jax.Array:
+     """`[T, 1, W]` int32 group bits of each token's attended groups (rows
+@@ -913,6 +982,10 @@ def select_groups(
+             `group_topk - 1` groups are kept plus the own group.
+         prefill_rows: Tokens per prefill block, a multiple of 8. By default
+             128, or 64 for very long contexts.
++        sparse_core: Where the chip has SparseCores, select the decode
++            tokens' groups on them (`select_sc`) when some decode token sees
++            more than the budget; the TensorCore only scores. Else, or if
++            False, the TensorCore selects too.
+     """
+     tokens, heads, _ = query.shape
+     num_slots = seq_lens.shape[0]
+@@ -970,6 +1043,10 @@ def select_groups(
+         )
+
+     decodes = min(num_slots, tokens)
++    sc_info = None if interpret or not sparse_core else get_sparse_core_info()
++    sc_lanes = 0 if sc_info is None else sc_info.num_lanes
++    # The keys the SparseCores read: whole 32-word blocks of groups.
++    key_columns = -(-num_groups // (32 * sc_lanes)) * 32 * sc_lanes if sc_lanes else 0
+     for decode, rows, segment, grid, max_items in (
+         (
+             True,
+@@ -987,19 +1064,24 @@ def select_groups(
+         ),
+     ):
+         aliased = () if words is None else (words,)
+-        words = pl.pallas_call(
++        keys_out = decode and sc_info is not None
++        out_shape = pltpu.HBM((tokens, 1, width), jnp.int32)
++        if keys_out:
++            out_shape = (out_shape, pltpu.HBM((rows, key_columns), jnp.float32))
++        out = pl.pallas_call(
+             functools.partial(
+                 _select_kernel,
+                 decode=decode,
+                 rows=rows,
+                 budget=budget,
+                 weight_scale=heads**-0.5 * DIM**-0.5,
++                keys_out=keys_out,
+             ),
+             grid_spec=pltpu.PrefetchScalarGridSpec(
+                 num_scalar_prefetch=4,
+                 grid=(grid,),
+                 in_specs=[hbm, vmem, vmem, vmem, hbm] + [hbm] * len(aliased),
+-                out_specs=hbm,
++                out_specs=(hbm, hbm) if keys_out else hbm,
+                 scratch_shapes=[
+                     pltpu.VMEM((rows, heads, DIM), jnp.bfloat16),
+                     pltpu.VMEM((rows * heads, DIM), jnp.bfloat16),
+@@ -1012,7 +1094,7 @@ def select_groups(
+                     pltpu.VMEM((tokens + pad, heads), jnp.float32),
+                 ],
+             ),
+-            out_shape=pltpu.HBM((tokens, 1, width), jnp.int32),
++            out_shape=out_shape,
+             input_output_aliases={9: 0} if aliased else {},
+             compiler_params=pltpu.CompilerParams(
+                 dimension_semantics=("arbitrary",),
+@@ -1033,4 +1115,9 @@ def select_groups(
+             *common,
+             *aliased,
+         )
++        words = out
++        if keys_out:
++            words = _select_on_sparse_core(
++                *out, seq_lens, distribution, budget=budget, sc_info=sc_info
++            )
+     return words
+diff --git a/tests/kernels/hy_v4_flash/test_indexpool.py b/tests/kernels/hy_v4_flash/test_indexpool.py
+index cd14172a..29a82117 100644
+--- a/tests/kernels/hy_v4_flash/test_indexpool.py
++++ b/tests/kernels/hy_v4_flash/test_indexpool.py
+@@ -127,8 +127,9 @@ def _in_stack(entry, index, rng):
+     return jnp.asarray(stack)
+
+
++@pytest.mark.parametrize("sparse_core", [False, True])
+ @pytest.mark.parametrize("group_topk", [6, 64])
+-def test_indexpool_matches_reference_over_steps(group_topk):
++def test_indexpool_matches_reference_over_steps(group_topk, sparse_core):
+     # Compiled on a TPU, emulated elsewhere.
+     interpret = jax.default_backend() != "tpu"
+     rng = np.random.default_rng(0)
+@@ -194,6 +195,8 @@ def test_indexpool_matches_reference_over_steps(group_topk):
+             theta=THETA,
+             group_topk=group_topk,
+             prefill_rows=16,
++            # Where the chip has SparseCores they select the decode tokens'.
++            sparse_core=sparse_core,
+             interpret=interpret,
+         )
+         words = np.asarray(words)
+@@ -263,8 +266,13 @@ def test_caches_stay_in_hbm():
+     (operands,) = re.findall(r"@tpu_custom_call\(([^)]*)\)", config)
+     for arg in range(7, 12):
+         assert f"%arg{arg}" in operands.split(", "), (arg, operands)
++    # The TensorCore's calls (the SparseCores' would add a third).
+     select = functools.partial(
+-        indexpool.select_groups, theta=THETA, group_topk=8, prefill_rows=16
++        indexpool.select_groups,
++        theta=THETA,
++        group_topk=8,
++        prefill_rows=16,
++        sparse_core=False,
+     )
+     configs = _custom_call_configs(
+         select, spec((64, HEADS, 128), bf16), spec((64, HEADS), f32), pool, *meta

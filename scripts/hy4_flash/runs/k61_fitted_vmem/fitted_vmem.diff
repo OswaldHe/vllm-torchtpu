@@ -1,0 +1,254 @@
+diff --git a/src/vllm_torchtpu/kernels/hy_v4_flash/mla.py b/src/vllm_torchtpu/kernels/hy_v4_flash/mla.py
+index 034394ce..3f2a3b7c 100644
+--- a/src/vllm_torchtpu/kernels/hy_v4_flash/mla.py
++++ b/src/vllm_torchtpu/kernels/hy_v4_flash/mla.py
+@@ -48,6 +48,7 @@ from jax import lax
+ from jax.experimental import pallas as pl
+ from jax.experimental.pallas import tpu as pltpu
+
++from vllm_torchtpu.kernels import scoped_vmem
+ from vllm_torchtpu.kernels.cost_estimate import estimate
+ from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+
+@@ -798,6 +799,21 @@ def _decode_call(
+         k_scale=k_scale,
+         use_words=use_words,
+     )
++    scratch = [
++        pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
++        pltpu.VMEM((q_rows, heads, ROPE_LANES), jnp.bfloat16),
++        pltpu.VMEM((q_rows, 1, width) if use_words else (1, 1, 128), jnp.int32),
++        pltpu.VMEM((num_bufs, bkv, 128), jnp.uint32),
++        pltpu.VMEM((num_bufs, bkv // GROUP, 128), jnp.uint32),
++        pltpu.VMEM((2, 1, heads, LATENT), jnp.bfloat16),
++        pltpu.SemaphoreType.DMA((2, num_bufs)),
++        pltpu.SemaphoreType.DMA((5,)),
++        pltpu.SMEM((3, q_rows * blocks), jnp.int32),
++        pltpu.SMEM((1,), jnp.int32),
++        pltpu.VMEM((heads, 128), jnp.float32),
++        pltpu.VMEM((heads, 128), jnp.float32),
++        pltpu.VMEM((heads, LATENT), jnp.float32),
++    ]
+     name = f"hy4_flash_mla_decode-{'swa' if window else 'dsa'}-bkv{bkv}-h{heads}"
+     return pl.pallas_call(
+         kernel,
+@@ -806,27 +822,15 @@ def _decode_call(
+             grid=(1,),
+             in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem],
+             out_specs=hbm,
+-            scratch_shapes=[
+-                pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
+-                pltpu.VMEM((q_rows, heads, ROPE_LANES), jnp.bfloat16),
+-                pltpu.VMEM((q_rows, 1, width) if use_words else (1, 1, 128), jnp.int32),
+-                pltpu.VMEM((num_bufs, bkv, 128), jnp.uint32),
+-                pltpu.VMEM((num_bufs, bkv // GROUP, 128), jnp.uint32),
+-                pltpu.VMEM((2, 1, heads, LATENT), jnp.bfloat16),
+-                pltpu.SemaphoreType.DMA((2, num_bufs)),
+-                pltpu.SemaphoreType.DMA((5,)),
+-                pltpu.SMEM((3, q_rows * blocks), jnp.int32),
+-                pltpu.SMEM((1,), jnp.int32),
+-                pltpu.VMEM((heads, 128), jnp.float32),
+-                pltpu.VMEM((heads, 128), jnp.float32),
+-                pltpu.VMEM((heads, LATENT), jnp.float32),
+-            ],
++            scratch_shapes=scratch,
+         ),
+         out_shape=jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16),
+         cost_estimate=cost,
+         compiler_params=pltpu.CompilerParams(
+             dimension_semantics=("arbitrary",),
+-            vmem_limit_bytes=vmem_limit_bytes,
++            vmem_limit_bytes=scoped_vmem.fitted_limit(
++                scoped_vmem.scratch_bytes(scratch), vmem_limit_bytes
++            ),
+         ),
+         name=name,
+     )(
+@@ -905,6 +909,20 @@ def _call(
+         k_scale=k_scale,
+         use_words=use_words,
+     )
++    scratch = [
++        pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
++        pltpu.VMEM((2, bq, heads, ROPE_LANES), jnp.bfloat16),
++        pltpu.VMEM((2, bq, 1, width if use_words else 128), jnp.int32),
++        pltpu.VMEM((2, bkv, 128), jnp.uint32),
++        pltpu.VMEM((2, bkv // GROUP, 128), jnp.uint32),
++        pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
++        pltpu.SemaphoreType.DMA((6, 2)),
++        pltpu.SMEM((8,), jnp.int32),
++        pltpu.VMEM((rows, 128), jnp.float32),
++        pltpu.VMEM((rows, 128), jnp.float32),
++        pltpu.VMEM((rows, LATENT), jnp.float32),
++        pltpu.VMEM((rows, 128), jnp.float32),
++    ]
+     name = f"hy4_flash_mla-{'swa' if window else 'dsa'}-bq{bq}-bkv{bkv}-h{heads}"
+     return pl.pallas_call(
+         kernel,
+@@ -913,27 +931,16 @@ def _call(
+             grid=(1,),
+             in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem, hbm],
+             out_specs=hbm,
+-            scratch_shapes=[
+-                pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
+-                pltpu.VMEM((2, bq, heads, ROPE_LANES), jnp.bfloat16),
+-                pltpu.VMEM((2, bq, 1, width if use_words else 128), jnp.int32),
+-                pltpu.VMEM((2, bkv, 128), jnp.uint32),
+-                pltpu.VMEM((2, bkv // GROUP, 128), jnp.uint32),
+-                pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
+-                pltpu.SemaphoreType.DMA((6, 2)),
+-                pltpu.SMEM((8,), jnp.int32),
+-                pltpu.VMEM((rows, 128), jnp.float32),
+-                pltpu.VMEM((rows, 128), jnp.float32),
+-                pltpu.VMEM((rows, LATENT), jnp.float32),
+-                pltpu.VMEM((rows, 128), jnp.float32),
+-            ],
++            scratch_shapes=scratch,
+         ),
+         out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
+         input_output_aliases={11: 0},
+         cost_estimate=cost,
+         compiler_params=pltpu.CompilerParams(
+             dimension_semantics=("arbitrary",),
+-            vmem_limit_bytes=vmem_limit_bytes,
++            vmem_limit_bytes=scoped_vmem.fitted_limit(
++                scoped_vmem.scratch_bytes(scratch), vmem_limit_bytes
++            ),
+         ),
+         name=name,
+     )(
+diff --git a/src/vllm_torchtpu/kernels/moe_dense_expert_w8.py b/src/vllm_torchtpu/kernels/moe_dense_expert_w8.py
+index 92b60af5..f3bffff5 100644
+--- a/src/vllm_torchtpu/kernels/moe_dense_expert_w8.py
++++ b/src/vllm_torchtpu/kernels/moe_dense_expert_w8.py
+@@ -58,6 +58,7 @@ from jax import lax
+ from jax.experimental import pallas as pl
+ from jax.experimental.pallas import tpu as pltpu
+
++from vllm_torchtpu.kernels import scoped_vmem
+ from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
+
+ _LANES = 128
+@@ -380,13 +381,36 @@ def dense_expert_moe_w8(
+         limit=swiglu_limit,
+         tile=tile,
+     )
+-    vmem_limit = None
+-    if not interpret:
+-        vmem_limit = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+     small = [experts_start, x, topk_ids, topk_weights.astype(jnp.float32)]
+     small.append(live.reshape(tokens, 1))
+     weights = [w1, w2, s1.astype(jnp.float32), s2.astype(jnp.float32)]
+     out_shape = jax.ShapeDtypeStruct((tokens, hidden), x.dtype)
++    scratch = [
++        pltpu.VMEM((slots, hidden, 2 * inter), w1.dtype),
++        pltpu.VMEM((slots, inter, hidden), w2.dtype),
++        pltpu.VMEM((slots, 1, 2 * inter), jnp.float32),
++        pltpu.VMEM((slots, 1, hidden), jnp.float32),
++        pltpu.VMEM((tokens, padded_experts), jnp.float32),
++        pltpu.VMEM((_SUBLANES, padded_experts), jnp.int32),
++        pltpu.SMEM((1, padded_experts), jnp.int32),
++        pltpu.VMEM((tokens if tile else _SUBLANES, padded_experts), jnp.float32),
++        pltpu.VMEM((tokens if tile else _SUBLANES, hidden), jnp.bfloat16),
++        pltpu.VMEM((tile or tokens, inter), jnp.bfloat16),
++        pltpu.VMEM((tokens, hidden), jnp.float32),
++        pltpu.SMEM((experts,), jnp.int32),
++        pltpu.SemaphoreType.DMA((slots, _DMAS_PER_EXPERT)),
++        pltpu.SemaphoreType.DMA(()),
++    ]
++    vmem_limit = None
++    if not interpret:
++        vmem_limit = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
++        if tokens <= GATHER_ROWS:
++            # A decode-sized call needs its expert buffers and little else;
++            # the rest of VMEM is left to XLA (`kernels/scoped_vmem.py`).
++            vmem_limit = scoped_vmem.fitted_limit(
++                scoped_vmem.scratch_bytes(scratch) + nbytes(*small[1:], out_shape),
++                vmem_limit,
++            )
+     cost = _cost_estimate(
+         small,
+         weights,
+@@ -404,24 +428,7 @@ def dense_expert_moe_w8(
+             grid=(1,),
+             in_specs=[vmem] * 4 + [hbm] * 4,
+             out_specs=vmem,
+-            scratch_shapes=[
+-                pltpu.VMEM((slots, hidden, 2 * inter), w1.dtype),
+-                pltpu.VMEM((slots, inter, hidden), w2.dtype),
+-                pltpu.VMEM((slots, 1, 2 * inter), jnp.float32),
+-                pltpu.VMEM((slots, 1, hidden), jnp.float32),
+-                pltpu.VMEM((tokens, padded_experts), jnp.float32),
+-                pltpu.VMEM((_SUBLANES, padded_experts), jnp.int32),
+-                pltpu.SMEM((1, padded_experts), jnp.int32),
+-                pltpu.VMEM(
+-                    (tokens if tile else _SUBLANES, padded_experts), jnp.float32
+-                ),
+-                pltpu.VMEM((tokens if tile else _SUBLANES, hidden), jnp.bfloat16),
+-                pltpu.VMEM((tile or tokens, inter), jnp.bfloat16),
+-                pltpu.VMEM((tokens, hidden), jnp.float32),
+-                pltpu.SMEM((experts,), jnp.int32),
+-                pltpu.SemaphoreType.DMA((slots, _DMAS_PER_EXPERT)),
+-                pltpu.SemaphoreType.DMA(()),
+-            ],
++            scratch_shapes=scratch,
+         ),
+         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit),
+         interpret=pltpu.InterpretParams() if interpret else False,
+diff --git a/src/vllm_torchtpu/kernels/scoped_vmem.py b/src/vllm_torchtpu/kernels/scoped_vmem.py
+new file mode 100644
+index 00000000..db3a387a
+--- /dev/null
++++ b/src/vllm_torchtpu/kernels/scoped_vmem.py
+@@ -0,0 +1,51 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Scoped VMEM requests that leave XLA room to prefetch.
++
++XLA sets aside a kernel's requested scoped VMEM (`vmem_limit_bytes`) for as
++long as the kernel runs, whatever the kernel uses, and prefetches later ops'
++VMEM operands (weights) only into the rest. On a 128 MiB chip a kernel that
++asks for 96 MiB leaves 32 MiB, which may not hold the weights the next few
++kernels need. A kernel whose buffers are all scratch can ask for those
++buffers plus headroom for the compiler's own scratch instead.
++"""
++
++from __future__ import annotations
++
++import math
++from collections.abc import Iterable
++from typing import Any
++
++import jax.numpy as jnp
++from jax.experimental.pallas import tpu as pltpu
++
++HEADROOM_BYTES = 16 * 2**20
++
++
++def scratch_bytes(shapes: Iterable[Any]) -> int:
++    """VMEM bytes of a kernel's scratch shapes (SMEM and semaphores not
++    counted)."""
++    return sum(
++        math.prod(s.shape) * jnp.dtype(s.dtype).itemsize
++        for s in shapes
++        if getattr(s, "memory_space", None) == pltpu.VMEM
++    )
++
++
++def fitted_limit(need_bytes: int, cap: int | None) -> int | None:
++    """`need_bytes` plus `HEADROOM_BYTES`, at most `cap`; `cap` itself when
++    it is None (the compiler's default, as under the interpreter)."""
++    if cap is None:
++        return None
++    return min(cap, need_bytes + HEADROOM_BYTES)

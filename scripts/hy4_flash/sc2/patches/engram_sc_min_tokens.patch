@@ -1,0 +1,77 @@
+diff --git a/src/vllm_torchtpu/envs.py b/src/vllm_torchtpu/envs.py
+index 07521c29..6f27de1d 100644
+--- a/src/vllm_torchtpu/envs.py
++++ b/src/vllm_torchtpu/envs.py
+@@ -125,6 +125,7 @@ if TYPE_CHECKING:
+     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
+     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
+     TPU_HY4_INDEXPOOL_SC_SHARE: int = 10
++    TPU_HY4_ENGRAM_SC_MIN_TOKENS: int = 256
+     TPU_HY4_DSA_SC_COMPACT: str = "2"
+     TPU_HY4_DFLY_INT8_HEAD: bool = True
+     TPU_HY4_VOCAB_PARALLEL_VERIFY: bool = True
+@@ -970,6 +971,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # scheduler flag that lets them overlap (models/hy_v4_flash/entry.py);
+     # zero keeps the selection on the TensorCore.
+     "TPU_HY4_INDEXPOOL_SC_SHARE": env_nonnegative_int("TPU_HY4_INDEXPOOL_SC_SHARE", 10),
++    # The fewest tokens of a Hy4-Flash step whose Engram table rows the
++    # SparseCores read from host memory (kernels/hy_v4_flash/engram_gather.py);
++    # smaller steps read them on the TensorCore. Only with the scheduler flag
++    # that lets the reads overlap (models/hy_v4_flash/entry.py).
++    "TPU_HY4_ENGRAM_SC_MIN_TOKENS": env_nonnegative_int(
++        "TPU_HY4_ENGRAM_SC_MIN_TOKENS", 256
++    ),
+     # Runs (1 or 2) in which the SparseCores copy Hy4-Flash's DSA verify
+     # windows' selected KV groups into compact pages for the verify call
+     # (kernels/hy_v4_flash/dsa_compact_sc.py), on the steps where that saves
+diff --git a/src/vllm_torchtpu/models/hy_v4_flash/engram.py b/src/vllm_torchtpu/models/hy_v4_flash/engram.py
+index da6f8960..47a8e1d2 100644
+--- a/src/vllm_torchtpu/models/hy_v4_flash/engram.py
++++ b/src/vllm_torchtpu/models/hy_v4_flash/engram.py
+@@ -60,6 +60,7 @@ from vllm.distributed import (
+     tensor_model_parallel_all_reduce,
+ )
+
++from vllm_torchtpu import envs
+ from vllm_torchtpu.compilation import shape_variants
+ from vllm_torchtpu.kernels.hy_v4_flash import engram as engram_kernel
+ from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
+@@ -359,7 +360,7 @@ def _update_op(out_norm_eps: float):
+
+
+ @functools.cache
+-def _gather_op(head_dim: int, sparse_core: bool):
++def _gather_op(head_dim: int, sparse_core: bool, min_tokens: int):
+     """The host-table row gather op (`engram_gather.engram_gather`)."""
+
+     def run(
+@@ -372,10 +373,17 @@ def _gather_op(head_dim: int, sparse_core: bool):
+         # `probes` only mark `tables` as pinned host inputs (see `gather`).
+         del probes
+         return engram_gather.engram_gather(
+-            rows, live, tables, head_dim=head_dim, sparse_core=sparse_core, after=after
++            rows,
++            live,
++            tables,
++            head_dim=head_dim,
++            sparse_core=sparse_core,
++            sparse_core_min_tokens=min_tokens,
++            after=after,
+         )
+
+     key = f"pallas::hy4_flash_engram_gather_h{head_dim}_sc{int(sparse_core)}"
++    key += f"_m{min_tokens}"
+     op = pallas.jax_op(key, run)
+     op.register_fake(
+         lambda rows, *args: rows.new_empty(
+@@ -446,7 +454,9 @@ class FlashEngram(nn.Module):
+         self.query_norm_weight = param(hc, hidden)
+         self.hc_scale_weight = param(hc, hidden)
+         self.unified_pre_gamma = param(hidden)
+-        self._gather_op = _gather_op(head_dim, sparse_core_gather())
++        self._gather_op = _gather_op(
++            head_dim, sparse_core_gather(), envs.TPU_HY4_ENGRAM_SC_MIN_TOKENS
++        )
+         self._project_op = _project_op(head_dim)
+         self._local_project_op = _either_project_op(head_dim, gathered=False)
+         self._gathered_project_op = _either_project_op(head_dim, gathered=True)
