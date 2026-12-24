@@ -33,7 +33,10 @@ heads leave the MXU idle on any single item. The other call loops over its
 requests with a double-buffered pipeline of query and KV blocks. Under
 speculative decoding, a third call between them runs the full verify
 windows (`1 + K` queries each) in query blocks of a few rows, where the
-prefill blocks of 128 would multiply every window's MXU work.
+prefill blocks of 128 would multiply every window's MXU work. A window's
+block is too small to keep the MXU or the vector units busy alone, so that
+call (`_verify_kernel`) runs in two stages: one block's scores while the
+previous block's softmax update and `p v` run.
 
 The caches' (4, 128) u8 tiles load as u32 rows, and the FP8 bytes become bf16
 with integer ops (`_raw_rope`, `_raw_nope`): this rescales every value by a
@@ -66,6 +69,10 @@ TOKENS_PER_WORD = 32 * GROUP
 
 # Scalar state slots (SMEM scratch).
 _KV_SLOT, _Q_SLOT, _O_Q0, _O_NQ = 0, 1, 2, 4
+# `_verify_kernel`'s: the (request, KV block) the DMAs, the scores and the
+# updates reach next, the query blocks each of them has reached, and each
+# output slot's first row and row count.
+_V_P, _V_A, _V_B, _V_QP, _V_QA, _V_QB, _V_OQ0, _V_ONQ = 0, 2, 4, 6, 7, 8, 9, 11
 
 
 # `_raw_rope` reads an FP8 byte as bf16 `value * 2**-RAW_SHIFT`; queries and
@@ -432,6 +439,321 @@ def _kernel(
             return carry
 
         lax.fori_loop(0, _cdiv(num_tokens - pad_start, bq), zero, None)
+
+
+def _verify_kernel(
+    # Scalar prefetch.
+    seq_lens_ref,  # [S]
+    block_tables_ref,  # [S * pages_per_seq]
+    cu_q_ref,  # [S + 1]
+    segment_ref,  # [2]: first, end request of this call
+    # Inputs.
+    q_nope_hbm,  # [T, H, 512] bf16
+    q_pe_hbm,  # [T, H, 128] bf16
+    nope_hbm,  # [P, ps, 4, 128] u8
+    rope_hbm,  # [P, ps // 4, 4, 128] u8
+    words_hbm,  # [T, 1, W] i32 (DSA) or [1, 1, 128] (unused)
+    sinks_ref,  # SMEM [H, layers] f32
+    sink_col_ref,  # SMEM [1] i32: this layer's column of the sinks
+    out_in_hbm,  # [T, H, 512] bf16 with the decode rows, aliased to the output
+    # Output.
+    out_hbm,
+    # Scratch.
+    qn_buf,  # [D, bq, H, 512] bf16
+    qp_buf,  # [D, bq, H, 128] bf16
+    w_buf,  # [D, bq, 1, W] i32
+    kvn_buf,  # [D, bkv, 128] u32: one token per row
+    kvr_buf,  # [D, bkv // 4, 128] u32: four tokens per row
+    o_buf,  # [2, bq, H, 512] bf16
+    s_bufs,  # 2 x [bq * H, bkv] f32: an item's masked scores
+    v_bufs,  # 2 x [bkv, 512] bf16: an item's keys (the values)
+    sems,  # DMA [6, D]
+    state,  # SMEM i32[16]
+    m_ref,  # [bq * H, 128] f32
+    l_ref,  # [bq * H, 128] f32
+    acc_ref,  # [bq * H, 512] f32
+    sink_ref,  # [bq * H, 128] f32: row r holds sink r % H
+    *,
+    bq: int,
+    bkv: int,
+    window: int | None,
+    sm_scale: float,
+    k_scale: float,
+    use_words: bool,
+):
+    """`_kernel` for verify windows (each request one query block), as a
+    flat list of items, one per KV block of a request, in two stages: an
+    item's scores (key decode, `q k`, mask), then its softmax update and
+    `p v`. A step runs the scores of item `i + 1` and the update of item
+    `i`, which do not depend on each other, so the MXU work of one overlaps
+    the vector work of the other; each item runs the same operations as in
+    `_kernel`, in the same order. The KV blocks of the next `D - 1` items
+    and their queries are in flight."""
+    del out_in_hbm
+    num_pages, page_size = nope_hbm.shape[:2]
+    num_seqs = seq_lens_ref.shape[0]
+    pages_per_seq = block_tables_ref.shape[0] // num_seqs
+    heads = q_nope_hbm.shape[1]
+    rows = bq * heads
+    width = w_buf.shape[-1]
+    depth = kvn_buf.shape[0]
+    nope_flat = nope_hbm.reshape(num_pages * page_size * 4, 128).bitcast(jnp.uint32)
+    rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
+    first, end = segment_ref[0], segment_ref[1]
+
+    def info(s):
+        q0 = cu_q_ref[s]
+        nq = cu_q_ref[s + 1] - q0
+        kv_len = seq_lens_ref[s]
+        p0 = kv_len - nq
+        lo = 0 if window is None else jnp.maximum(p0 - window + 1, 0)
+        return q0, nq, p0, div(lo, bkv), div(kv_len - 1, bkv) + 1
+
+    def next_item(s, j):
+        more = j + 1 < info(s)[4]
+        ns = jnp.where(more, s, s + 1)
+        return ns, jnp.where(more, j + 1, info(jnp.minimum(ns, end - 1))[3])
+
+    def copy(src, dst, sem):
+        return pltpu.make_async_copy(src, dst, sem)
+
+    def kv_copies(s, j, slot):
+        start = j * bkv
+        page = block_tables_ref[s * pages_per_seq + div(start, page_size)]
+        row = page * page_size + mod(start, page_size)
+        return (
+            copy(nope_flat.at[pl.ds(row, bkv)], kvn_buf.at[slot], sems.at[0, slot]),
+            copy(
+                rope_flat.at[pl.ds(div(row, GROUP), bkv // GROUP)],
+                kvr_buf.at[slot],
+                sems.at[1, slot],
+            ),
+        )
+
+    def kv_waits(slot):
+        return (
+            copy(kvn_buf.at[slot], kvn_buf.at[slot], sems.at[0, slot]),
+            copy(kvr_buf.at[slot], kvr_buf.at[slot], sems.at[1, slot]),
+        )
+
+    def q_copies(q0, nq, slot):
+        pairs = [(q_nope_hbm, qn_buf, 2), (q_pe_hbm, qp_buf, 3)]
+        if use_words:
+            pairs.append((words_hbm, w_buf, 4))
+        return [
+            copy(src.at[pl.ds(q0, nq)], dst.at[slot, pl.ds(0, nq)], sems.at[k, slot])
+            for src, dst, k in pairs
+        ]
+
+    def issue(k):
+        """Start item `k`'s copies at the DMA cursor (its queries too if it
+        is its request's first) and move the cursor past it."""
+        s, j = state[_V_P], state[_V_P + 1]
+        q0, nq, _, j_lo, _ = info(s)
+
+        @pl.when(j == j_lo)
+        def _():
+            for cp in q_copies(q0, nq, mod(state[_V_QP], depth)):
+                cp.start()
+            state[_V_QP] = state[_V_QP] + 1
+
+        for cp in kv_copies(s, j, mod(k, depth)):
+            cp.start()
+        ns, nj = next_item(s, j)
+        state[_V_P] = ns
+        state[_V_P + 1] = nj
+
+    def out_copy(q0, nq, slot):
+        return copy(
+            o_buf.at[slot, pl.ds(0, nq)], out_hbm.at[pl.ds(q0, nq)], sems.at[5, slot]
+        )
+
+    def wait_out(slot):
+        nq = state[_V_ONQ + slot]
+
+        @pl.when(nq > 0)
+        def _():
+            out_copy(state[_V_OQ0 + slot], nq, slot).wait()
+            state[_V_ONQ + slot] = 0
+
+    def load_rows(buf, slot, lanes):
+        packed = buf.bitcast(jnp.uint32).at[slot].reshape(rows // 2, lanes)
+        return pltpu.bitcast(packed[...], jnp.bfloat16)
+
+    def scores(i, s, j, par):
+        """Stage one of item `i`, `(s, j)` (its blocks waited for): decode
+        its keys into `v_bufs[par]` and write its masked scores to
+        `s_bufs[par]` (`par`, static, is `i % 2`)."""
+        _, _, p0, _, _ = info(s)
+        q_slot = mod(state[_V_QA], depth)
+        slot = mod(i, depth)
+        pre = jnp.bfloat16(2.0**PRE_SHIFT)
+        q_nope = load_rows(qn_buf, q_slot, LATENT) * pre
+        q_pe = load_rows(qp_buf, q_slot, ROPE_LANES) * pre
+        # Keys in `raw_key_order`; masked scores drop them, and raw keys are
+        # finite, so stale rows need no zeroing.
+        nope = _raw_nope(kvn_buf.at[slot])
+        rope = _raw_rope(kvr_buf[slot])
+        v_bufs[par][...] = nope
+        s_ = jnp.einsum("nd,md->nm", q_nope, nope, preferred_element_type=jnp.float32)
+        s_ += jnp.einsum("nd,md->nm", q_pe, rope, preferred_element_type=jnp.float32)
+        s_ *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
+        token = lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
+        position = p0 + token
+        col = raw_key_order(lax.broadcasted_iota(jnp.int32, (bq, bkv), 1), bkv)
+        key_row = j * bkv + col
+        mask = key_row <= position
+        if window is not None:
+            mask &= key_row > position - window
+        if use_words:
+            words = w_buf[q_slot, :, 0, :]  # [bq, W]
+            word_lane = lax.broadcasted_iota(jnp.int32, (bq, width), 1)
+            local_word = div(col, TOKENS_PER_WORD)
+            value = jnp.zeros((bq, bkv), jnp.int32)
+            for c in range(bkv // TOKENS_PER_WORD):
+                index = j * (bkv // TOKENS_PER_WORD) + c
+                word = jnp.max(
+                    jnp.where(word_lane == index, words, jnp.iinfo(jnp.int32).min),
+                    axis=1,
+                    keepdims=True,
+                )
+                value = jnp.where(local_word == c, word, value)
+            mask &= ((value >> div(mod(col, TOKENS_PER_WORD), GROUP)) & 1) == 1
+        s_ = jnp.where(mask[:, None, :], s_.reshape(bq, heads, bkv), MASK_VALUE)
+        s_bufs[par][...] = s_.reshape(rows, bkv)
+
+    def wait_scores_inputs(i, s, j):
+        """Wait for item `i`'s KV blocks, and its queries if it is its
+        request's first item."""
+        q0, nq, _, j_lo, _ = info(s)
+
+        @pl.when(j == j_lo)
+        def _():
+            for cp in q_copies(q0, nq, mod(state[_V_QA], depth)):
+                cp.wait()
+
+        for cp in kv_waits(mod(i, depth)):
+            cp.wait()
+
+    def update(s, j, par):
+        """Stage two of the item `(s, j)` whose scores are in slot `par`: the
+        online softmax update and `p v` (a request's first item starts from
+        an empty softmax)."""
+        j_lo = info(s)[3]
+        fresh = j == j_lo
+        s_ = s_bufs[par][...]
+        m_prev = jnp.where(fresh, MASK_VALUE, m_ref[:, :1])
+        m_new = jnp.maximum(m_prev, jnp.max(s_, axis=1, keepdims=True))
+        p = jnp.where(s_ == MASK_VALUE, 0.0, jnp.exp(s_ - m_new))
+        alpha = jnp.exp(m_prev - m_new)
+        l_prev = jnp.where(fresh, 0.0, l_ref[:, :1])
+        l_ref[...] = jnp.broadcast_to(
+            alpha * l_prev + jnp.sum(p, axis=1, keepdims=True), l_ref.shape
+        )
+        m_ref[...] = jnp.broadcast_to(m_new, m_ref.shape)
+        pv = jnp.einsum(
+            "nm,md->nd",
+            (p * 2.0**PRE_SHIFT).astype(jnp.bfloat16),
+            v_bufs[par][...],
+            preferred_element_type=jnp.float32,
+        )
+        acc_ref[...] = alpha * jnp.where(fresh, 0.0, acc_ref[...]) + pv
+
+    def finish(s, j):
+        """After item `(s, j)`'s update: its request's output if it was the
+        request's last item."""
+        q0, nq, _, _, j_hi = info(s)
+
+        @pl.when(j + 1 == j_hi)
+        def _():
+            sink = sink_ref[:, :1]
+            m = m_ref[:, :1]
+            scale = k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
+            out = acc_ref[...] * scale / (l_ref[:, :1] + jnp.exp(sink - m))
+            o_slot = mod(state[_V_QB], 2)
+            wait_out(o_slot)
+            o_buf.bitcast(jnp.uint32).at[o_slot].reshape(rows // 2, LATENT)[...] = (
+                pltpu.bitcast(out.astype(jnp.bfloat16), jnp.uint32)
+            )
+            out_copy(q0, nq, o_slot).start()
+            state[_V_OQ0 + o_slot] = q0
+            state[_V_ONQ + o_slot] = nq
+            state[_V_QB] = state[_V_QB] + 1
+
+    def advance(at, s, j, counter=None):
+        """Move the cursor at `at` past `(s, j)`; with `counter`, count the
+        requests it enters."""
+        ns, nj = next_item(s, j)
+        state[at] = ns
+        state[at + 1] = nj
+        if counter is not None:
+            state[counter] = state[counter] + (ns != s).astype(jnp.int32)
+
+    def step(i, items, par):
+        """The update of item `i` and the scores of item `i + 1` (`par`,
+        static, is `i % 2`), with the copies of item `i + D` started; no
+        branch between the two stages' work, and static slots, so their
+        instructions can interleave."""
+
+        @pl.when(i + depth < items)
+        def _():
+            issue(i + depth)
+
+        bs, bj = state[_V_B], state[_V_B + 1]
+        as_, aj = state[_V_A], state[_V_A + 1]
+        wait_scores_inputs(i + 1, as_, aj)
+        update(bs, bj, par)
+        scores(i + 1, as_, aj, 1 - par)
+        finish(bs, bj)
+        advance(_V_B, bs, bj)
+        advance(_V_A, as_, aj, _V_QA)
+
+    def pair(t, items):
+        step(2 * t, items, 0)
+        step(2 * t + 1, items, 1)
+        return items
+
+    def count(s, n):
+        _, _, _, j_lo, j_hi = info(s)
+        return n + j_hi - j_lo
+
+    @pl.when(end > first)
+    def _():
+        items = lax.fori_loop(first, end, count, jnp.int32(0))
+        for at in (_V_P, _V_A, _V_B):
+            state[at] = first
+            state[at + 1] = info(first)[3]
+        for at in (_V_QP, _V_QA, _V_QB, _V_ONQ, _V_ONQ + 1):
+            state[at] = 0
+        sink_ref[...] = _sink_pattern(sinks_ref, sink_col_ref[0], heads, rows)
+        for k in range(depth):
+
+            @pl.when(k < items)
+            def _(*, k=k):
+                issue(k)
+
+        as_, aj = state[_V_A], state[_V_A + 1]
+        wait_scores_inputs(0, as_, aj)
+        scores(0, as_, aj, 0)
+        advance(_V_A, as_, aj, _V_QA)
+        # Steps 0 .. items - 2 in pairs, then the odd one out and the last
+        # item's update.
+        lax.fori_loop(0, div(items - 1, 2), pair, items)
+
+        @pl.when(mod(items - 1, 2) == 1)
+        def _():
+            step(items - 2, items, 0)
+
+        bs, bj = state[_V_B], state[_V_B + 1]
+        for par in (0, 1):
+
+            @pl.when(mod(items - 1, 2) == par)
+            def _(*, par=par):
+                update(bs, bj, par)
+
+        finish(bs, bj)
+        wait_out(0)
+        wait_out(1)
 
 
 def _decode_kernel(
@@ -875,7 +1197,11 @@ def _call(
     vmem_limit_bytes: int | None,
     zero_tail: bool = True,
     max_q_len: int | None = None,
+    verify_depth: int | None = None,
 ):
+    """One `pallas_call` over the requests of `segment`: `_kernel`, or with
+    `verify_depth` (verify windows of at most `bq` queries, no `zero_tail`)
+    `_verify_kernel` with that many KV blocks in VMEM."""
     _, heads, _ = q_nope.shape
     page_size = cache_nope.shape[1]
     if page_size % bkv or bkv % TOKENS_PER_WORD:
@@ -909,16 +1235,30 @@ def _call(
     )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-    kernel = functools.partial(
-        _kernel,
+    common = dict(
         bq=bq,
         bkv=bkv,
         window=window,
         sm_scale=sm_scale,
         k_scale=k_scale,
         use_words=use_words,
-        zero_tail=zero_tail,
     )
+    depth = 2 if verify_depth is None else verify_depth
+    staged = []
+    if verify_depth is None:
+        kernel = functools.partial(_kernel, zero_tail=zero_tail, **common)
+        state = 8
+    else:
+        if zero_tail or max_q_len is None or max_q_len > bq:
+            raise ValueError("verify_depth needs windows of at most bq queries")
+        if depth < 2 or depth & (depth - 1):
+            raise ValueError(f"verify_depth {depth} must be a power of two from 2")
+        kernel = functools.partial(_verify_kernel, **common)
+        staged = [
+            [pltpu.VMEM((rows, bkv), jnp.float32)] * 2,
+            [pltpu.VMEM((bkv, LATENT), jnp.bfloat16)] * 2,
+        ]
+        state = 16
     name = f"hy4_flash_mla-{'swa' if window else 'dsa'}-bq{bq}-bkv{bkv}-h{heads}"
     return pl.pallas_call(
         kernel,
@@ -928,14 +1268,15 @@ def _call(
             in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem, hbm],
             out_specs=hbm,
             scratch_shapes=[
+                pltpu.VMEM((depth, bq, heads, LATENT), jnp.bfloat16),
+                pltpu.VMEM((depth, bq, heads, ROPE_LANES), jnp.bfloat16),
+                pltpu.VMEM((depth, bq, 1, width if use_words else 128), jnp.int32),
+                pltpu.VMEM((depth, bkv, 128), jnp.uint32),
+                pltpu.VMEM((depth, bkv // GROUP, 128), jnp.uint32),
                 pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
-                pltpu.VMEM((2, bq, heads, ROPE_LANES), jnp.bfloat16),
-                pltpu.VMEM((2, bq, 1, width if use_words else 128), jnp.int32),
-                pltpu.VMEM((2, bkv, 128), jnp.uint32),
-                pltpu.VMEM((2, bkv // GROUP, 128), jnp.uint32),
-                pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
-                pltpu.SemaphoreType.DMA((6, 2)),
-                pltpu.SMEM((8,), jnp.int32),
+                *staged,
+                pltpu.SemaphoreType.DMA((6, depth)),
+                pltpu.SMEM((state,), jnp.int32),
                 pltpu.VMEM((rows, 128), jnp.float32),
                 pltpu.VMEM((rows, 128), jnp.float32),
                 pltpu.VMEM((rows, LATENT), jnp.float32),
@@ -990,6 +1331,7 @@ def hy4_flash_mla(
     verify_bq: int | None = None,
     compact_verify: Callable[[Callable[..., jax.Array], jax.Array], jax.Array]
     | None = None,
+    verify_depth: int | None = 4,
 ) -> jax.Array:
     """Latent MLA attention with sinks over the paged caches.
 
@@ -1026,6 +1368,9 @@ def hy4_flash_mla(
             `kv`, `(cache_nope, cache_rope, mask_words, seq_lens,
             block_tables)` over pages holding just their selected groups, or
             over the caches without it (`dsa_compact_sc.attend_compacted`).
+        verify_depth: KV blocks of the verify call in VMEM (a power of two:
+            `verify_depth - 1` in flight) for its two-stage pipeline
+            (`_verify_kernel`), or None to run the windows as `_kernel`.
 
     Returns:
         `[T, H, 512]` bf16; rows past the scheduled tokens are zero.
@@ -1070,6 +1415,7 @@ def hy4_flash_mla(
             bkv=prefill_bkv,
             zero_tail=False,
             max_q_len=verify_bq,
+            verify_depth=verify_depth,
             **common,
         )
         windows = jnp.stack([decode_end, prefill_start]).astype(jnp.int32)

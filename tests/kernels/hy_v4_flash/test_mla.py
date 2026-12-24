@@ -165,9 +165,55 @@ def test_mla_matches_reference(dsa, config):
     _check_reference(_Batch(1), dsa, config)
 
 
+# The verify call as `_kernel` (None), and as `_verify_kernel` with one, three
+# and seven KV blocks in flight (more than the windows have).
+@pytest.mark.parametrize("depth", [None, 2, 4, 8])
 @pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
-def test_mla_runs_verify_windows_in_small_query_blocks(dsa):
-    _check_reference(_Batch(3, VERIFY_REQUESTS, verify_end=4), dsa, {"verify_bq": 8})
+def test_mla_runs_verify_windows_in_small_query_blocks(dsa, depth):
+    _check_reference(
+        _Batch(3, VERIFY_REQUESTS, verify_end=4),
+        dsa,
+        {"verify_bq": 8, "verify_depth": depth},
+    )
+
+
+@pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
+def test_mla_verify_pipeline_matches_the_one_stage_kernel_bit_for_bit(dsa):
+    """The two-stage verify kernel runs each block's operations in the same
+    order as `_kernel`, so its output is the same to the bit."""
+    batch = _Batch(4, VERIFY_REQUESTS, verify_end=4)
+    nope, rope = _write(batch)
+    heads = 4 if dsa else 8
+    rng = batch.rng
+    q_nope = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 512)) * 0.05, jnp.bfloat16
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
+    )
+    words = None
+    if dsa:
+        bits = rng.integers(0, 2**32, (NUM_TOKENS, 1, 128), dtype=np.uint64)
+        words = jnp.asarray(bits.astype(np.uint32).view(np.int32))
+    sinks = _sink_stack(rng.standard_normal(heads).astype(np.float32), rng)
+
+    def run(depth):
+        return jax.jit(
+            lambda *a: mla.hy4_flash_mla(
+                *a,
+                window=None if dsa else 512,
+                sm_scale=SCALE,
+                decode_bkv=PAGE,
+                prefill_bkv=PAGE,
+                verify_bq=8,
+                verify_depth=depth,
+            )
+        )(q_nope, q_pe, nope, rope, *batch.meta, *sinks, words)
+
+    one_stage, two_stage = run(None), run(4)
+    np.testing.assert_array_equal(
+        np.asarray(one_stage.view(jnp.uint16)), np.asarray(two_stage.view(jnp.uint16))
+    )
 
 
 def _check_reference(batch, dsa, config):
