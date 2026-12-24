@@ -46,6 +46,13 @@ each: it stays in HBM, the first hop of a pass sends from there, and the
 pieces a device adds are loaded into VMEM in the order the steps use them,
 so the loads overlap the hops.
 
+`reduce_scatter_ring_shard` and `all_gather_ring_shard` run the ring's two
+phases as separate kernels over blocks of whole rows (`ring_rows_layout`):
+after the reduce-scatter each device holds the summed rows of its two
+blocks (`ring_row_blocks`), and the all-gather puts every device's rows back
+into a whole tensor on all of them. Between the two, a model can work on
+its own rows alone (sequence parallelism).
+
 `produce_all_reduce_shard` runs the two-shot in the kernel that computes
 its input, for example `matmul_all_reduce_shard`'s `x @ w.T + addend` (a
 latent MoE's up projection plus its shared expert). The barrier is about a
@@ -446,6 +453,33 @@ def ring_layout(rows: int, cols: int, n: int) -> tuple[int, ...] | None:
     return row_splits, col_splits, height, width, 1
 
 
+def ring_rows_layout(rows: int, cols: int, n: int) -> tuple[int, ...] | None:
+    """`ring_layout` with the `2n` ring blocks cut along rows only, so each
+    device's reduced blocks are whole rows; None if the rows do not split
+    into `2n` tile-aligned blocks."""
+    if rows % (2 * n * _ROW_TILE) or cols % _LANES:
+        return None
+    height = rows // (2 * n)
+    pieces = _MAX_RING_PIECES
+    while pieces > 1:
+        if height % (pieces * _ROW_TILE) == 0:
+            return 2 * n, 1, height // pieces, cols, pieces
+        if cols % (pieces * _LANES) == 0:
+            return 2 * n, 1, height, cols // pieces, pieces
+        pieces //= 2
+    return 2 * n, 1, height, cols, 1
+
+
+def ring_row_blocks(device: jax.Array, ring: tuple[int, ...]) -> tuple[Any, Any]:
+    """The two of the `2n` row blocks (`ring_rows_layout`) that the device
+    with mesh index `device` reduces, in the order its rows hold them: the
+    first half's block of the ring position after it and the second half's
+    block of the one before it. `device` may be traced (`lax.axis_index`)."""
+    n = len(ring)
+    pos = _lookup(device, tuple(ring.index(d) for d in range(n)))
+    return lax.rem(pos + 1, n), n + lax.rem(pos + n - 1, n)
+
+
 def ring_chunks(
     rows: int, cols: int, n: int, itemsize: int, budget: int = RING_VMEM_BUDGET
 ) -> int | None:
@@ -463,19 +497,30 @@ def ring_chunks(
     return None
 
 
-def _ring_kernel(x_in, o_hbm, *scratch, axis_name, n, ring, layout, chunks):
+def _ring_kernel(
+    x_in, o_hbm, *scratch, axis_name, n, ring, layout, chunks, phase="all"
+):
     # One pass reads the whole input from VMEM. In row chunks the input
     # stays in HBM and each pass stages the pieces it adds in `x_ref`.
+    # `phase` "scatter" stops after the reduce-scatter, writing the device's
+    # two blocks into its output; "gather" starts at the all-gather from
+    # the device's two blocks in `x_in`.
     staged = chunks > 1
-    if staged:
+    if phase == "gather":
+        recv_sems, send_sems, local_sems = scratch
+        # The gather reads no summing buffers: it sends from `x_in`.
+        x_ref = recv = acc = x_in
+        load_sems = None
+    elif staged:
         x_ref, recv, acc, recv_sems, send_sems, local_sems, load_sems = scratch
     else:
         recv, acc, recv_sems, send_sems, local_sems = scratch
         x_ref, load_sems = x_in, None
     row_splits, col_splits, piece_h, piece_w, pieces = layout
-    chunk_rows = x_ref.shape[0]
+    whole = o_hbm if phase == "gather" else x_ref
+    chunk_rows = whole.shape[0]
     block_h = chunk_rows // row_splits
-    block_w = x_ref.shape[1] // col_splits
+    block_w = whole.shape[1] // col_splits
     me = lax.axis_index(axis_name)
     position = {device: k for k, device in enumerate(ring)}
     pos = _lookup(me, tuple(position[device] for device in range(n)))
@@ -542,6 +587,50 @@ def _ring_kernel(x_in, o_hbm, *scratch, axis_name, n, ring, layout, chunks):
             acc.at[d, n - 2, k], output(d, ag(d, 0), k, first_row), local_sems.at[d]
         )
 
+    def own_piece(ref, d, k):
+        """Piece `k` of direction `d`'s block in a device's own rows: the
+        reduce-scatter's output, the all-gather's input."""
+        row, col = d * block_h, 0
+        if piece_h != block_h:
+            row += k * piece_h
+        else:
+            col = k * piece_w
+        return ref.at[pl.ds(row, piece_h), pl.ds(col, piece_w)]
+
+    def kept(d, k):
+        """The reduce-scatter's sum of the device's piece into its output."""
+        return pltpu.make_async_copy(
+            acc.at[d, n - 2, k], own_piece(o_hbm, d, k), local_sems.at[d]
+        )
+
+    if phase == "gather":
+        assert chunks == 1
+        util.local_barrier(left, right, double_barrier=True)
+        for d in (0, 1):
+            for k in range(pieces):
+                out = output(d, ag(d, 0), k, 0)
+                remote(own_piece(x_in, d, k), out, d, 1, 0, k).start()
+                pltpu.make_async_copy(
+                    own_piece(x_in, d, k), out, local_sems.at[d]
+                ).start()
+        for s in range(n - 1):
+            for k in range(pieces):
+                for d in (0, 1):
+                    out = output(d, ag(d, s + 1), k, 0)
+                    remote(out, out, d, 1, s, k).wait_recv()
+                    if s < n - 2:
+                        ag_send(d, s + 1, k, 0)
+        for d in (0, 1):
+            for k in range(pieces):
+                out = output(d, ag(d, 0), k, 0)
+                pltpu.make_async_copy(
+                    own_piece(x_in, d, k), out, local_sems.at[d]
+                ).wait()
+                for s in range(n - 1):
+                    out = output(d, ag(d, s), k, 0)
+                    remote(out, out, d, 1, s, k).wait_send()
+        return
+
     for chunk in range(chunks):
         first_row = chunk * chunk_rows
         # Staged, the pieces to add load in the order the steps use them
@@ -574,9 +663,19 @@ def _ring_kernel(x_in, o_hbm, *scratch, axis_name, n, ring, layout, chunks):
                         remote(
                             acc.at[d, s, k], recv.at[d, s + 1, k], d, 0, s + 1, k
                         ).start()
+                    elif phase == "scatter":
+                        kept(d, k).start()
                     else:
                         reduced(d, k, first_row).start()
                         ag_send(d, 0, k, first_row)
+        if phase == "scatter":
+            for d in (0, 1):
+                for k in range(pieces):
+                    kept(d, k).wait()
+                    for s in range(n - 1):
+                        recv_d = recv.at[d, s, k]
+                        remote(recv_d, recv_d, d, 0, s, k).wait_send()
+            continue
         for s in range(n - 1):
             for k in range(pieces):
                 for d in (0, 1):
@@ -653,4 +752,170 @@ def all_reduce_ring_shard(
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="all_reduce_ring",
+    )(x)
+
+
+def _ring_rows_call(
+    x: jax.Array,
+    rows: int,
+    phase: str,
+    *,
+    axis_name: str,
+    n: int,
+    ring: tuple[int, ...],
+    collective_id: int,
+    interpret: bool,
+) -> jax.Array:
+    """One phase of the ring over `rows` whole rows (`ring_rows_layout`)."""
+    assert sorted(ring) == list(range(n)), ring
+    cols = x.shape[1]
+    layout = ring_rows_layout(rows, cols, n)
+    if layout is None:
+        raise ValueError(f"ring cannot split {rows} rows {2 * n} ways")
+    _, _, piece_h, piece_w, pieces = layout
+    if phase == "scatter":
+        out_rows = rows // n
+        scratch = [
+            pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
+            pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), x.dtype),
+        ]
+        sends = (n - 1) / n
+    else:
+        out_rows = rows
+        scratch = []
+        sends = (n - 1) / n
+    whole = jax.ShapeDtypeStruct((rows, cols), x.dtype)
+    return pl.pallas_call(
+        functools.partial(
+            _ring_kernel,
+            axis_name=axis_name,
+            n=n,
+            ring=tuple(ring),
+            layout=layout,
+            chunks=1,
+            phase=phase,
+        ),
+        out_shape=jax.ShapeDtypeStruct((out_rows, cols), x.dtype),
+        cost_estimate=estimate(
+            flops=(n - 1) * whole.size / n if phase == "scatter" else 0,
+            bytes_accessed=nbytes(x) + out_rows * cols * x.dtype.itemsize,
+            remote_bytes=sends * nbytes(whole),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            out_specs=_HBM,
+            scratch_shapes=[
+                *scratch,
+                pltpu.SemaphoreType.DMA((2, 2, n - 1, pieces)),
+                pltpu.SemaphoreType.DMA((2, 2)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=_vmem_limit(interpret),
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name=f"ring_{phase}",
+    )(x)
+
+
+def reduce_scatter_ring_shard(
+    x: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    ring: tuple[int, ...],
+    collective_id: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: the reduce-scatter of `all_reduce_ring_shard`
+    over blocks of whole rows. Returns `[T / n, D]`: this device's two
+    blocks of the sum (`ring_row_blocks`), each `T / (2n)` rows. Needs
+    `ring_rows_layout(T, D, n)`."""
+    return _ring_rows_call(
+        x,
+        x.shape[0],
+        "scatter",
+        axis_name=axis_name,
+        n=num_devices,
+        ring=ring,
+        collective_id=collective_id,
+        interpret=interpret,
+    )
+
+
+def all_gather_ring_shard(
+    x: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    ring: tuple[int, ...],
+    collective_id: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: the inverse of `reduce_scatter_ring_shard`'s
+    split. `x` `[T / n, D]` holds this device's two row blocks; returns the
+    `[T, D]` tensor of every device's blocks in place."""
+    return _ring_rows_call(
+        x,
+        x.shape[0] * num_devices,
+        "gather",
+        axis_name=axis_name,
+        n=num_devices,
+        ring=ring,
+        collective_id=collective_id,
+        interpret=interpret,
+    )
+
+
+def _take_rows_kernel(x_hbm, o_hbm, sems, *, axis_name, ring, height):
+    blocks = ring_row_blocks(lax.axis_index(axis_name), ring)
+    copies = [
+        pltpu.make_async_copy(
+            x_hbm.at[pl.ds(b * height, height)],
+            o_hbm.at[pl.ds(i * height, height)],
+            sems.at[i],
+        )
+        for i, b in enumerate(blocks)
+    ]
+    for copy in copies:
+        copy.start()
+    for copy in copies:
+        copy.wait()
+
+
+def take_ring_rows(
+    x: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    ring: tuple[int, ...],
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: this device's two row blocks of `x` `[T, ...]`
+    (`ring_row_blocks`), as `reduce_scatter_ring_shard` would leave them.
+    A kernel: the device's mesh index is a kernel value (XLA's partition id
+    is not defined under SPMD partitioning)."""
+    assert len(ring) == num_devices
+    rows = x.shape[0]
+    assert rows % (2 * num_devices) == 0, rows
+    height = rows // (2 * num_devices)
+    return pl.pallas_call(
+        functools.partial(
+            _take_rows_kernel, axis_name=axis_name, ring=tuple(ring), height=height
+        ),
+        out_shape=jax.ShapeDtypeStruct((2 * height, *x.shape[1:]), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=[_HBM],
+            out_specs=_HBM,
+            scratch_shapes=[pltpu.SemaphoreType.DMA((2,))],
+        ),
+        cost_estimate=estimate(bytes_accessed=2 * nbytes(x) // num_devices),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="take_ring_rows",
     )(x)

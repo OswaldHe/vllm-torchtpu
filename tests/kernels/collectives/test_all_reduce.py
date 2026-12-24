@@ -172,6 +172,90 @@ for rows, cols, vmem_budget in ring_cases:
 """
 
 
+_CHECK_ROWS = """
+import functools
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
+
+from vllm_torchtpu.kernels.collectives import all_reduce
+
+n = 8
+mesh = Mesh(np.array(jax.devices()[:n]), ("x",))
+ring = (0, 2, 4, 6, 7, 5, 3, 1)
+# Row blocks of 16 rows unsplit, of 32 rows in 8 column pieces and of 64
+# rows in 4 row pieces.
+cases = ((256, 384), (512, 1024), (1024, 256))
+assert [all_reduce.ring_rows_layout(r, c, n) for r, c in cases] == [
+    (16, 1, 16, 384, 1),
+    (16, 1, 32, 128, 8),
+    (16, 1, 16, 256, 4),
+]
+assert all_reduce.ring_rows_layout(128, 384, n) is None
+
+
+def shard(kernel, **kw):
+    fn = functools.partial(kernel, axis_name="x", num_devices=n, ring=ring, **kw)
+    return jax.jit(
+        jax.shard_map(fn, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False)
+    )
+
+
+scatter = shard(all_reduce.reduce_scatter_ring_shard, collective_id=0, interpret=True)
+gather = shard(all_reduce.all_gather_ring_shard, collective_id=1, interpret=True)
+take = shard(all_reduce.take_ring_rows, interpret=True)
+for rows, cols in cases:
+    x = jax.random.normal(jax.random.key(rows), (n * rows, cols), jnp.float32)
+    x = x.astype(jnp.bfloat16)
+    want = np.asarray(x.astype(jnp.float32).reshape(n, rows, cols).sum(0))
+    height = rows // (2 * n)
+    parts = np.asarray(scatter(x).astype(jnp.float32)).reshape(n, 2 * height, cols)
+    whole = gather(scatter(x))
+    gathered = np.asarray(whole.astype(jnp.float32)).reshape(n, rows, cols)
+    taken = np.asarray(take(whole).astype(jnp.float32)).reshape(n, 2 * height, cols)
+    for device in range(n):
+        pos = ring.index(device)
+        blocks = ((pos + 1) % n, n + (pos - 1) % n)
+        mine = np.concatenate([want[b * height : (b + 1) * height] for b in blocks])
+        # Rounded to bf16 at each of the 7 hops.
+        np.testing.assert_allclose(
+            parts[device], mine, rtol=0, atol=0.02 * np.abs(want).max()
+        )
+        np.testing.assert_array_equal(gathered[device], gathered[0])
+        for i, b in enumerate(blocks):
+            np.testing.assert_array_equal(
+                gathered[device][b * height : (b + 1) * height],
+                parts[device][i * height : (i + 1) * height],
+            )
+        np.testing.assert_array_equal(taken[device], parts[device])
+"""
+
+
+def _run_on_cpu_devices(script: str) -> None:
+    env = {
+        **os.environ,
+        "JAX_PLATFORMS": "cpu",
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=8",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
+@pytest.mark.timeout(900)
+def test_ring_reduce_scatter_and_all_gather_split_whole_rows():
+    """Each device's reduce-scatter rows are its two blocks of the sum; the
+    all-gather puts every device's rows back in place on all of them, and
+    `take_ring_rows` takes the same rows."""
+    _run_on_cpu_devices(_CHECK_ROWS)
+
+
 @pytest.mark.timeout(900)
 def test_all_reduce_matches_sum():
     env = {
