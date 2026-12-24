@@ -50,6 +50,7 @@ folders that `.gitignore` lists.
 | Retrained hidden correction | `dfx/make_train.py`, `dfx/tdump_drive.sh`, `dfx/tdump2_drive.sh`, `dfx/tdump3_drive.sh` (slot-state dumps), `dfx/train_corr.py` (`scripts/hy4_flash_train_dfly_correction.py` is its cleaned-up copy), `dfx/corr_drive.sh`, `dfx/after_corr.sh` |
 | Second path at concurrency 1 | `dfx/tree_drive.sh`, `dfx/tfix_drive.sh`, `dfx/tfix2_drive.sh`, `dfx/tmerge_drive.sh`, `dfx/tone_drive.sh`, `dfx/tgate_drive.sh`, `dfx/tcost_drive.sh`, `dfx/tcut_drive.sh`, `dfx/tpad_drive.sh`, `dfx/tprof_drive.sh`, `dfx/tprof2_drive.sh`, `dfx/hot_drive.sh`, `dfx/qf_drive.sh`, `dfx/qr_drive.sh`, `dfx/qx_drive.sh`, `dfx/qy_drive.sh`, `dfx/qz_drive.sh`, `dfx/pc8_drive.sh`, `dfx/sim_tree.py`, `dfx/sim_tree2.py`, `dfx/route_sim.py` |
 | Methods measured and not used | `dfx/train_ttt.py`, `dfx/sim_ttt.py`, `dfx/sim_knn.py`, `dfx/sim_corpus*.py`, `dfx/plugins.sh`, `dfx/k3_drive.sh`, `dfx/tdump13_drive.sh`, `dfx/after13.sh`, `dfx/t13_drive.sh`, `dfx/tb_drive.sh`, `dfx/qt_drive.sh` |
+| `serving_cost_2026-12-24.md` (throughput up to 256 requests and the cost of serving) | `dfx/conc_drive.sh`, `dfx/conc_cmds.sh`, `cost_model.py` |
 
 `dfx/client.py` is the streaming client of the standard-task runs. It
 computes TTFT and TPOT the way `vllm bench serve` does, keeps each
