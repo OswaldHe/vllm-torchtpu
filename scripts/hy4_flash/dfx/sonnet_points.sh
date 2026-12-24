@@ -20,6 +20,7 @@
 # profiles 8 steps (the phased profiler's) at concurrency N into $RUN/prof/cN. CHECK=1
 # first saves 16 greedy outputs of 256 tokens at concurrency 1 ($RUN/check_c1.json), for
 # dfx/same_outputs.py: batched outputs change with the batch, so compare them alone.
+# AFTER runs one more command while the server is up (from $HY4_KIT, with $RUN set).
 # Usage: sonnet_points.sh TAG   (results: bench_hy4/sweep_TAG; SRC=DIR serves another tree)
 # The 2,048-token step test: SERVE_EXTRA="--max-num-batched-tokens 2048
 # --gpu-memory-utilization 0.85" CONCS="64 128 256" sonnet_points.sh BS_2k.
@@ -43,6 +44,9 @@ fi
 cat >> $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh <<CMDS
 L1="${CONCS:-32 64 96 128}" L8="" L16="" L32="" LS="${SPEC_CONCS:-}" LT="" bash bench_sweep.sh \$TAG > \$RUN/sweep.log 2>&1
 CMDS
+if [ -n "$AFTER" ]; then
+  echo "$AFTER" >> $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh
+fi
 if [ -n "$PROFILE_CONC" ]; then
   cat >> $HY4_KIT/dfx/runs/sonnet_points_$TAG.sh <<CMDS
 curl -sS -X POST localhost:8000/start_profile -H "Content-Type: application/json" -d '{"profile_prefix": "c$PROFILE_CONC"}' >> \$RUN/sweep.log
