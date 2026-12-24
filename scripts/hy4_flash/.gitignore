@@ -17,3 +17,4 @@ trace_cache/
 *.nohup
 *.npz
 __pycache__/
+.plotvenv/

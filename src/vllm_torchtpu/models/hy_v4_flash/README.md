@@ -746,50 +746,80 @@ drafts and the checkpoint's correction, served with
 | 16k / 1k | 463 | 702 | 1.61 | 1,092 | 1,412 | 4.94 | 4.77 |
 | 32k / 1k | 344 | 1,558 | 1.32 | 572 | 4,076 | 8.34 | 5.41 |
 
-A concurrency sweep of the same configuration was measured on 2026-12-23 at
-commit `deb28ac7`, one server start, with `--max-model-len 34816`. The
-sonnet rows are `vllm bench serve` on slices of vLLM's `sonnet.txt` (from
-`create_txt_slices_dataset`, raw text without the chat template), greedy,
-1,024 output tokens with `--ignore-eos`, and 4 requests per concurrency
-slot (at least 16). Spec-Bench is 80 of its prompts at concurrency 1 and all
-480 at 32 (13 categories), with `no_think` and up to 512 tokens. The reasoning rows are Spec-Bench's math reasoning with
-`reasoning_effort=high`, up to 4,096 tokens. Per chip divides by 8 chips.
-Per user is 1,000 / median TPOT.
+A concurrency sweep of the final configuration was measured on 2026-12-24 at
+commit `1f47c6cc`, one server start (`scripts/hy4_flash/dfx/pareto_drive.sh`):
+seven drafts with adaptive skipping, the retrained correction and the second
+path up to 4,096-token contexts (`TPU_HY4_DFLY_TREE=1
+TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096`), with `--max-model-len 34816` and
+`--max-num-seqs 128`. The sonnet rows are `vllm bench serve` on slices of
+vLLM's `sonnet.txt` (from `create_txt_slices_dataset`, raw text without the
+chat template), greedy, 1,024 output tokens with `--ignore-eos`, and 4
+requests per concurrency slot (at least 16). Each slice file holds 320
+prompts, so the 512 requests at concurrency 128 repeat 192 of them. Prefix
+caching was off, so a repeat costs the same as a new prompt. Spec-Bench is 80
+of its prompts at concurrency 1 and all 480 at 32 (13 categories), with
+`no_think` and up to 512 tokens. The reasoning rows are Spec-Bench's math
+reasoning with `reasoning_effort=high`, up to 4,096 tokens. TTFT and TPOT are
+per-request medians. Per user is 1,000 / median TPOT. Total tok/s counts the
+input and output tokens of all requests over the run, and output tok/s
+counts the output tokens only, both for the whole v6e-8.
 
-| Prompts | Concurrency | Output tok/s | Per chip | Per user | TTFT ms | TPOT ms | Tokens a step |
+| Prompts | Concurrency | TTFT ms | TPOT ms | Per user tok/s | Total tok/s | Output tok/s | Tokens a step |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| sonnet 1k / 1k | 1 | 638 | 80 | 735 | 48 | 1.36 | 4.82 |
-| sonnet 1k / 1k | 2 | 990 | 124 | 600 | 59 | 1.67 | 4.66 |
-| sonnet 1k / 1k | 4 | 1,451 | 181 | 469 | 68 | 2.13 | 4.64 |
-| sonnet 1k / 1k | 8 | 2,453 | 307 | 373 | 79 | 2.68 | 4.80 |
-| sonnet 1k / 1k | 16 | 3,494 | 437 | 271 | 111 | 3.69 | 4.60 |
-| sonnet 1k / 1k | 32 | 4,764 | 595 | 183 | 131 | 5.46 | 4.40 |
-| sonnet 1k / 1k | 64 | 6,514 | 814 | 130 | 222 | 7.66 | 4.45 |
-| sonnet 8k / 1k | 1 | 550 | 69 | 669 | 325 | 1.49 | 4.94 |
-| sonnet 8k / 1k | 2 | 713 | 89 | 480 | 353 | 2.09 | 4.11 |
-| sonnet 8k / 1k | 4 | 1,044 | 131 | 341 | 376 | 2.94 | 4.60 |
-| sonnet 8k / 1k | 8 | 1,386 | 173 | 233 | 502 | 4.30 | 4.51 |
-| sonnet 8k / 1k | 16 | 1,731 | 216 | 139 | 715 | 7.21 | 4.11 |
-| sonnet 8k / 1k | 32 | 2,057 | 257 | 102 | 3,577 | 9.81 | 4.25 |
-| sonnet 16k / 1k | 1 | 434 | 54 | 667 | 686 | 1.50 | 4.70 |
-| sonnet 16k / 1k | 2 | 612 | 76 | 449 | 732 | 2.23 | 4.69 |
-| sonnet 16k / 1k | 4 | 709 | 89 | 266 | 774 | 3.77 | 3.93 |
-| sonnet 16k / 1k | 8 | 997 | 125 | 180 | 855 | 5.55 | 4.59 |
-| sonnet 16k / 1k | 16 | 1,107 | 138 | 105 | 2,537 | 9.54 | 4.09 |
-| sonnet 32k / 1k | 1 | 332 | 41 | 759 | 1,533 | 1.32 | 5.57 |
-| sonnet 32k / 1k | 2 | 437 | 55 | 362 | 1,625 | 2.76 | 6.06 |
-| sonnet 32k / 1k | 4 | 523 | 65 | 196 | 1,809 | 5.09 | 5.93 |
-| sonnet 32k / 1k | 8 | 594 | 74 | 134 | 4,553 | 7.45 | 5.83 |
-| Spec-Bench | 1 | 420 | 52 | 449 | 26 | 2.23 | 2.95 |
-| Spec-Bench | 32 | 3,630 | 454 | 126 | 80 | 7.93 | 2.84 |
-| math reasoning, thinking on | 1 | 494 | 62 | 536 | 26 | 1.87 | 3.54 |
-| math reasoning, thinking on | 8 | 1,898 | 237 | 286 | 42 | 3.49 | 3.62 |
+| sonnet 1k / 1k | 1 | 48 | 1.35 | 739 | 1,232 | 616 | 4.90 |
+| sonnet 1k / 1k | 2 | 60 | 1.83 | 546 | 1,839 | 919 | 4.27 |
+| sonnet 1k / 1k | 4 | 68 | 2.02 | 496 | 2,798 | 1,399 | 4.67 |
+| sonnet 1k / 1k | 8 | 80 | 2.85 | 351 | 4,914 | 2,457 | 4.89 |
+| sonnet 1k / 1k | 16 | 95 | 4.01 | 249 | 6,979 | 3,490 | 4.70 |
+| sonnet 1k / 1k | 32 | 126 | 5.49 | 182 | 9,540 | 4,770 | 4.37 |
+| sonnet 1k / 1k | 64 | 220 | 7.85 | 127 | 13,274 | 6,637 | 4.50 |
+| sonnet 1k / 1k | 128 | 6,170 | 10.03 | 100 | 14,240 | 7,120 | 4.45 |
+| sonnet 8k / 1k | 1 | 327 | 1.61 | 622 | 4,491 | 499 | 4.39 |
+| sonnet 8k / 1k | 2 | 354 | 2.33 | 428 | 6,345 | 705 | 3.99 |
+| sonnet 8k / 1k | 4 | 375 | 3.00 | 333 | 8,954 | 995 | 4.18 |
+| sonnet 8k / 1k | 8 | 463 | 4.74 | 211 | 12,681 | 1,409 | 4.63 |
+| sonnet 8k / 1k | 16 | 619 | 7.00 | 143 | 15,903 | 1,767 | 4.41 |
+| sonnet 8k / 1k | 32 | 3,481 | 10.06 | 99 | 18,227 | 2,025 | 4.14 |
+| sonnet 8k / 1k | 64 | 18,391 | 10.39 | 96 | 19,043 | 2,116 | 4.20 |
+| sonnet 8k / 1k | 128 | 48,330 | 10.34 | 97 | 19,253 | 2,139 | 4.17 |
+| sonnet 16k / 1k | 1 | 688 | 1.39 | 721 | 7,394 | 435 | 4.68 |
+| sonnet 16k / 1k | 2 | 734 | 2.89 | 346 | 9,029 | 531 | 3.93 |
+| sonnet 16k / 1k | 4 | 776 | 3.90 | 256 | 12,400 | 729 | 4.07 |
+| sonnet 16k / 1k | 8 | 1,441 | 5.53 | 181 | 16,628 | 978 | 4.52 |
+| sonnet 16k / 1k | 16 | 2,686 | 8.85 | 113 | 19,382 | 1,140 | 4.24 |
+| sonnet 16k / 1k | 32 | 15,803 | 9.56 | 105 | 19,720 | 1,160 | 4.14 |
+| sonnet 16k / 1k | 64 | 42,942 | 9.44 | 106 | 20,062 | 1,180 | 4.23 |
+| sonnet 16k / 1k | 128 | 97,749 | 9.89 | 101 | 20,091 | 1,182 | 4.15 |
+| sonnet 32k / 1k | 1 | 1,540 | 1.27 | 788 | 11,162 | 338 | 5.77 |
+| sonnet 32k / 1k | 2 | 1,631 | 2.80 | 357 | 13,990 | 424 | 5.63 |
+| sonnet 32k / 1k | 4 | 1,953 | 4.98 | 201 | 16,822 | 510 | 5.50 |
+| sonnet 32k / 1k | 8 | 4,262 | 7.58 | 132 | 19,612 | 594 | 5.57 |
+| sonnet 32k / 1k | 16 | 17,742 | 7.45 | 134 | 19,898 | 603 | 5.64 |
+| sonnet 32k / 1k | 32 | 44,396 | 7.59 | 132 | 19,903 | 603 | 5.62 |
+| sonnet 32k / 1k | 64 | 98,200 | 7.48 | 134 | 20,008 | 606 | 5.76 |
+| sonnet 32k / 1k | 128 | 205,051 | 7.51 | 133 | 20,093 | 609 | 5.59 |
+| Spec-Bench | 1 | 27 | 2.20 | 454 | 713 | 426 | 3.29 |
+| Spec-Bench | 32 | 79 | 7.76 | 129 | 6,306 | 3,639 | 2.83 |
+| math reasoning, thinking on | 1 | 26 | 1.83 | 545 | 666 | 511 | 4.06 |
+| math reasoning, thinking on | 8 | 42 | 3.63 | 275 | 2,564 | 1,880 | 3.60 |
 
-At 8k / 1k c32, 16k / 1k c16 and 32k / 1k c8, prefill chunks share steps
-with decoding: the median ITL rises to 46 to 48 ms, and TTFT includes the
-wait behind the other requests' prefills.
+![Total tok/s against tok/s per user, sonnet 1k to 32k input](../../../../docs/assets/hy4_flash/sonnet_pareto_total.png)
 
-With the second path on (same commit and start settings), concurrency 1:
+![Output tok/s against tok/s per user, sonnet 1k to 32k input](../../../../docs/assets/hy4_flash/sonnet_pareto_output.png)
+
+`scripts/hy4_flash/sweep_tables.py P128` makes the table and the plot
+points, and `scripts/hy4_flash/plot_pareto.py` draws the plots. A filled
+marker is on the Pareto front of its input length: no other concurrency of
+that length is faster on both axes.
+
+The KV cache holds 304,128 tokens, enough for about 33 requests of
+8k / 1k, 17 of 16k / 1k or 9 of 32k / 1k. Past those counts, the other
+requests wait: output tok/s stays at 2,139, 1,182 and 609, and TTFT includes
+the wait. At 1k / 1k c128, the 128 requests of 8 tokens fill each
+1,024-token step, and TTFT rises to 6.2 s.
+
+With the second path on (measured on 2026-12-23 at commit `deb28ac7` with
+`--max-model-len 34816`), concurrency 1:
 
 | Prompts | Output tok/s | TTFT ms | TPOT ms | Tokens a step |
 | :--- | ---: | ---: | ---: | ---: |

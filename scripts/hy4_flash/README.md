@@ -26,6 +26,10 @@ serve, two levels up) and `VLLM_VENV` (its `.venv`). Set any of them to
 override it. Data, prompt sets and results go under `HY4_KIT`, in the
 folders that `.gitignore` lists.
 
+`plot_pareto.py` needs matplotlib, which the repo's environment doesn't
+have. The plots in the model README came from a separate one:
+`python3 -m venv .plotvenv && .plotvenv/bin/pip install matplotlib==3.10.9`.
+
 ## Serving
 
 - `serve_hy4.sh LOG [vllm args]` starts `vllm serve` with TP8 + EP, an FP8
@@ -46,7 +50,7 @@ folders that `.gitignore` lists.
 | DFly performance and the SparseCore co-design | `dfly/bench_specbench.sh`, `dfly/accept.sh`, `sc2/bench.sh`, `sc2/bench_t.sh`, `sc2/suite.sh`, `sc2/ablate.sh`, `sc2/chain.sh`, `sc2/steptime.py`, `runs/kDF*/` |
 | Longer windows and draft skipping | `dfx/run_k7.sh`, `dfx/run_he.sh`, `dfx/run_fresh.sh`, `dfx/run_sb.sh`, `dfx/run_tb.sh`, `dfx/rebase_drive.sh`, `dfx/jac_drive.sh`, `dfx/phj_drive.sh` |
 | Before and after on standard tasks | `dfx/qk_drive.sh` (the start), `dfx/qb_drive.sh` (second path off), `dfx/qf2_drive.sh` (final configuration), each running `dfx/qb_cmds.sh`; `dfx/pairscore.py`, `dfx/degen_ids.py`, `dfx/sweep_table.py` |
-| Speeds of the recommended configuration | `bench_sweep.sh`, `dfx/sweep_drive.sh`, `sweep_tables.py`, `plot_pareto.py` |
+| Speeds of the recommended configuration | `bench_sweep.sh`, `dfx/sweep_drive.sh`; the concurrency sweep to 128: `dfx/pareto_drive.sh`, `dfx/pareto_cmds.sh`, `sweep_tables.py`, `plot_pareto.py` |
 | Retrained hidden correction | `dfx/make_train.py`, `dfx/tdump_drive.sh`, `dfx/tdump2_drive.sh`, `dfx/tdump3_drive.sh` (slot-state dumps), `dfx/train_corr.py` (`scripts/hy4_flash_train_dfly_correction.py` is its cleaned-up copy), `dfx/corr_drive.sh`, `dfx/after_corr.sh` |
 | Second path at concurrency 1 | `dfx/tree_drive.sh`, `dfx/tfix_drive.sh`, `dfx/tfix2_drive.sh`, `dfx/tmerge_drive.sh`, `dfx/tone_drive.sh`, `dfx/tgate_drive.sh`, `dfx/tcost_drive.sh`, `dfx/tcut_drive.sh`, `dfx/tpad_drive.sh`, `dfx/tprof_drive.sh`, `dfx/tprof2_drive.sh`, `dfx/hot_drive.sh`, `dfx/qf_drive.sh`, `dfx/qr_drive.sh`, `dfx/qx_drive.sh`, `dfx/qy_drive.sh`, `dfx/qz_drive.sh`, `dfx/pc8_drive.sh`, `dfx/sim_tree.py`, `dfx/sim_tree2.py`, `dfx/route_sim.py` |
 | Methods measured and not used | `dfx/train_ttt.py`, `dfx/sim_ttt.py`, `dfx/sim_knn.py`, `dfx/sim_corpus*.py`, `dfx/plugins.sh`, `dfx/k3_drive.sh`, `dfx/tdump13_drive.sh`, `dfx/after13.sh`, `dfx/t13_drive.sh`, `dfx/tb_drive.sh`, `dfx/qt_drive.sh` |
