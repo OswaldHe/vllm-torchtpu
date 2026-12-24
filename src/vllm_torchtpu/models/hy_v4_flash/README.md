@@ -330,6 +330,182 @@ micro / 82.7 macro, against 96.8, 76.2 (80.7) and 83.1 micro without
 speculation at commit `fb3a7a39`. Across those evals the drafts averaged
 3.7 tokens a step.
 
+### Changes to the speculation algorithm
+
+The checkpoint's DFly drafts five tokens for every request in every step,
+and acceptance falls with the draft's position: on the code prompts of the
+table below, 0.85, 0.69, 0.56, 0.46 and 0.37 at positions 1 to 5; on XSum
+summaries, 0.67, 0.42, 0.28, 0.18 and 0.11. Each change below is an
+environment setting, off by default. The recommended configuration uses
+changes 1 to 4 and 7, and change 8 for a single stream.
+
+1. **Longer windows** (`num_speculative_tokens` up to 13; `5005a268`,
+   `301ba9f7`). The drafter appends `K - 5` mask slots to its block and
+   reads drafts from them. The IndexPool key ring of each page grew from 8
+   to 16 rows, because a window of `K` drafts restarts up to `K` tokens
+   back.
+2. **Online acceptance estimate** (`TPU_HY4_DFLY_SKIP_DRAFTS=1`;
+   `22778839`). The drafter learns during serving, without training, how
+   often each of its drafts is right. A table shared by all requests keeps
+   the counts (accepted, trials) for each draft position and each of 16
+   buckets of the draft's probability `p` (bucket `floor(16 p)`). After
+   each verify, the drafter's program adds every request's outcomes: each
+   draft up to the first rejected one is a trial, and each draft before it
+   is accepted. A cell that gains trials first decays toward its prior,
+   `counts = 0.995 * counts + 0.005 * prior`; an unseen cell starts at its
+   bucket's midpoint with the weight of 4 trials. A draft's rate `r` is its
+   cell's accepted / trials, and its survival `s_k = r_1 * ... * r_k`
+   estimates the chance that the first `k` drafts are all accepted
+   (`dfly_memory.calibrate`).
+3. **Draft skipping** (`0a6421d3`, `ce68dda3`). A draft whose survival is
+   below a threshold becomes a skipped token. Each request then verifies
+   its own number of drafts in a window of fixed length, so no program
+   recompiles when the draft length changes. The MoE routes a skipped token
+   to no expert, and the FP8 MoE kernel streams only the experts that live
+   tokens route to, so a skipped draft saves most of its verify cost: about
+   50 µs at one request and at eight. The rejection sampler counts a
+   skipped token as rejected.
+4. **Adaptive threshold** (`TPU_HY4_DFLY_SKIP_BELOW=0`; `ae23fd9d`). A draft
+   stays when its survival is more than the tokens its verify time would
+   give at the step's own rate:
+   `s_k >= 50 µs * T / (5,800 µs + 800 µs * B)`, where `B` is the step's
+   number of requests and `T` its expected tokens, the sum over its
+   requests of `1 + s_1 + ... + s_K`. The three constants come from
+   profiles of the v6e-8 server (`STEP_US`, `STEP_REQUEST_US` and
+   `VERIFY_TOKEN_US` in `dfly_memory.py`). The threshold is about 0.015 for
+   one request writing prose and about 0.25 for eight requests writing
+   code.
+5. **Token memory on the SparseCores** (`TPU_HY4_DFLY_MEMORY=1`;
+   `91d32d04`, `aaf5c430`, `c69f10a4`, `03ffce28`, `50ce106b`, `1b9c6e7a`,
+   `173af15b`, `2c719e40`). Each request keeps its prompt and output in a
+   device history. A SparseCore kernel
+   (`kernels/hy_v4_flash/token_memory_sc.py`) finds the latest earlier
+   occurrence of the longest suffix (2 to 8 tokens) of the request's text
+   and returns the tokens that followed it. The same call searches the text
+   extended by the drafter's first 3, 5 and 7 drafts, so the memory can also
+   continue the drafter's drafts. The memory's rate per match length is
+   learned as in change 2: shared counts with a prior of 0.5 over 4 trials,
+   and each request's own counts, which outweigh the shared ones after 8
+   trials. Where both propose the same token, the two rates combine as
+   independent experts, `r_d r_m / (r_d r_m + (1 - r_d)(1 - r_m))`. Each
+   request takes the proposal with the longest expected accepted length.
+   The search takes 4 to 8 µs on one SparseCore vector subcore while the
+   TensorCore runs the drafter's layers, and the TensorCore waits 0.1 µs
+   for its result.
+6. **A window length per token bucket** (`e2a6a446`, `f5221fe4`). With
+   vLLM's `num_speculative_tokens_per_batch_size`, each token bucket
+   compiles one verify window length, so thirteen drafts with the memory
+   run only while one request runs.
+7. **Retrained hidden correction** (`TPU_HY4_DFLY_WEIGHTS`; `b6d85a69`,
+   `e3f6f516`). The drafter was trained for five drafts. Only its
+   47M-parameter hidden correction is retrained, on the drafter's own slot
+   states at seven drafts
+   ([Retrained hidden correction](#retrained-hidden-correction)).
+8. **Second path** (`TPU_HY4_DFLY_TREE=1`; `02dea284`, `9b28ad02`,
+   `cf2cd4f6`, `8bdafa4c`, `86b3d884`, `475fcab5`, `2c9d643a`, `17b6189a`,
+   `8738d399`). A one-request step of greedy requests verifies a second
+   draft path next to the chain. The path branches at the depth `j` with
+   the highest `p_1 * ... * p_(j-1) * q_j`, where `p_i` is the drafter's
+   probability of its draft at depth `i` and `q_j` that of its runner-up at
+   depth `j`: the chance that the chain is right up to `j` and the
+   runner-up takes over there. The path is that runner-up and the drafter's
+   greedy continuation of it, drafted as one extra row in the drafter's
+   passes; its drafts with survival below 0.05 are skipped. One request's
+   8-token window fills half of the smallest token bucket (16), so the
+   target verifies the path as a second request in rows 8 to 15 of the
+   same program. The path's newest KV page maps to the null block, which a
+   Pallas kernel (`kernels/page_copy.py`) fills with a copy of the
+   request's page inside the forward. When the path accepts more tokens,
+   its rows replace the chain's and the next forward copies the page back.
+   Both paths are scored against the target's greedy tokens, so the output
+   doesn't change. `TPU_HY4_DFLY_TREE_MAX_CONTEXT` and
+   `TPU_HY4_DFLY_TREE_COST*` turn the path off where it costs more than it
+   gains (`17101168`, `7c4bca4f`).
+
+| Goal | Changes | Measured on the prompts of the table below |
+| :--- | :--- | :--- |
+| Acceptance that improves as the speculator learns the token distribution | 2 and 5 learn online; 7 trains offline | Tokens a step at concurrency 1 rose 15 to 31 % over the start, by the same factor in each quarter of a run (code, paired per request: 1.30, 1.34, 1.33 and 1.30). The retrained correction alone adds 3.0 to 6.5 % on held-out prompts. The online estimate learns which drafts to verify, not better drafts, and the test-time-training memories in the next table didn't raise acceptance. |
+| Draft length that follows the drafter's alignment, with SparseCores for the dynamic parts | 3, 4, 5 and 6 | Skipping changes no output. At concurrency 8 without the second path, TPOT fell 1.5 to 12.4 % against the start. The memory's SparseCore search hides behind the drafter's layers and cuts HumanEval TPOT by 25 % at concurrency 1 against five drafts (seven drafts alone: 13 %), but costs 1 to 2 % on prompts that don't repeat, so the recommended configuration leaves it off. In every configuration the SparseCores also select the IndexPool's KV groups and compact the DSA verify windows of programs with 32 tokens or more. |
+| Tree search for a flatter per-position acceptance | 8 | Against the same configuration without it, at concurrency 1: tokens a step +9.2 to +12.4 % and TPOT -4.8 to -5.8 %. Acceptance on code rose at every position, from 0.86, 0.72, 0.60, 0.50, 0.41, 0.33 and 0.27 to 0.91, 0.79, 0.67, 0.57, 0.48, 0.39 and 0.33. At concurrency 8, TPOT rose 1.2 to 2.4 %. |
+
+These methods were measured and aren't used:
+
+| Method | Result |
+| :--- | :--- |
+| A per-request delta-rule memory (8 heads of 64 x 64, written after each verify, read before the LM head), trained by unrolling 13,625 requests | validation cross-entropy 2.2005, against 2.1693 without it |
+| A nearest-neighbor memory of the request's corrected slot states | accepted drafts within 0.02 of the drafter's at every step range; with a bank of 2M training states routed by task, +0.22 on code and -0.4 on math at steps 2 to 4 |
+| The hidden correction fine-tuned per task | -0.3 to +1.6 % accepted drafts |
+| A memory of other requests' texts (an n-gram table over all requests) | 0.97 to 1.04 times the tokens a step of the request's own memory, except on repeated prompts |
+| A window length set each step from recent acceptance | an oracle gains at most 2 % over change 4 |
+| Thirteen drafts with a correction retrained for them | 3.5 % slower (geomean paired TPOT against change 7 at seven drafts) |
+| Changes 5 and 6 with the retrained correction | 1.4 to 1.5 % slower on fresh prompts and Spec-Bench, 1.3 % faster on held-out prompts (HumanEval -13 %) |
+| SparseCore DSA compaction in the second path's 16-token programs | wrong outputs at 16k tokens; refused at load (`e3af5ecc`) |
+
+### Before and after on standard tasks
+
+Measured on 2026-12-24 at commit `e3af5ecc`, one server start for each
+configuration, greedy, `no_think`, up to 1,024 output tokens. The start is
+the checkpoint's DFly (five drafts, no skipping, the checkpoint's
+correction). The final configuration is seven drafts, adaptive skipping
+and the retrained correction (changes 1 to 4 and 7), with the second path
+and `TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096` (change 8):
+
+```bash
+TPU_HY4_DFLY_SKIP_DRAFTS=1 TPU_HY4_DFLY_SKIP_BELOW=0 \
+TPU_HY4_DFLY_WEIGHTS=correction.safetensors \
+TPU_HY4_DFLY_TREE=1 TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096 vllm serve tencent/Hy4-flash-FP8 ... \
+  --speculative-config '{"num_speculative_tokens": 7, "method": "dfly"}'
+```
+
+Each set has 40 prompts at concurrency 1 and 100 at concurrency 8. No
+tuning or training used the first four: python_code_instructions_18k_alpaca
+rows 6600-6699, XSum test rows 2300-2399 (summarize in a few sentences),
+WMT16 German to English test rows 2300-2399 and MMLU-Pro test questions
+(answer with reasons). The JSON and writing sets scored earlier decisions:
+NousResearch json-mode-eval, and the no_robots test prompts of the Extract
+category (asked for JSON) and of the Generation category. Tokens a step
+and the acceptance by position come from the server's counters; TPOT
+changes are paired per request.
+
+| Prompts | Tokens a step, c1 | Median TPOT c1, ms | TPOT change, c1 | TPOT change, c8, second path off / on |
+| :--- | ---: | ---: | ---: | ---: |
+| Python code instructions | 3.92 -> 5.14 | 1.77 -> 1.43 | -16.3 % | -12.4 % / -10.8 % |
+| XSum summaries | 2.66 -> 3.07 | 2.50 -> 2.38 | -3.7 % | -1.5 % / +0.5 % |
+| WMT16 German to English | 2.66 -> 3.11 | 2.46 -> 2.29 | -7.1 % | -4.4 % / -3.6 % |
+| MMLU-Pro with reasons | 3.49 -> 4.32 | 1.81 -> 1.56 | -10.5 % | -9.2 % / -7.5 % |
+| json-mode-eval | 4.56 -> 5.93 | 1.27 -> 1.06 | -15.2 % | not run / -21.5 % |
+| no_robots Extract as JSON | 4.69 -> 5.92 | 1.43 -> 1.28 | -11.5 % | not run / -9.0 % |
+| no_robots Generation | 1.94 -> 2.32 | 3.52 -> 3.13 | -10.6 % | not run / -10.1 % |
+
+| Prompts | Acceptance by draft position, c1, start | Final |
+| :--- | :--- | :--- |
+| Python code instructions | 0.85 0.69 0.56 0.46 0.37 | 0.91 0.79 0.67 0.57 0.48 0.39 0.33 |
+| XSum summaries | 0.67 0.42 0.28 0.18 0.11 | 0.76 0.51 0.33 0.21 0.13 0.08 0.05 |
+| MMLU-Pro with reasons | 0.79 0.61 0.46 0.35 0.27 | 0.85 0.69 0.54 0.43 0.33 0.27 0.21 |
+| json-mode-eval | 0.86 0.79 0.71 0.63 0.57 | 0.89 0.81 0.74 0.68 0.63 0.59 0.58 |
+| no_robots Generation | 0.52 0.24 0.11 0.05 0.03 | 0.65 0.34 0.16 0.08 0.04 0.02 0.01 |
+
+The same two servers at concurrency 1 on the sweep of
+[Speeds of the recommended configuration](#speeds-of-the-recommended-configuration)
+(sonnet rows: 16 requests, 1,024 output tokens with `--ignore-eos`; from
+8k on, the context limit turns the second path off):
+
+| Prompts | Output tok/s | TTFT ms | TPOT ms | Tokens a step |
+| :--- | ---: | ---: | ---: | ---: |
+| sonnet 1k / 1k | 621 -> 661 | 48 -> 48 | 1.38 -> 1.32 | 4.31 -> 5.09 |
+| sonnet 8k / 1k | 525 -> 555 | 327 -> 327 | 1.60 -> 1.47 | 4.43 -> 4.91 |
+| sonnet 16k / 1k | 417 -> 437 | 687 -> 689 | 1.61 -> 1.48 | 4.22 -> 4.68 |
+| sonnet 32k / 1k | 317 -> 334 | 1,534 -> 1,538 | 1.48 -> 1.32 | 4.79 -> 5.57 |
+| Spec-Bench, 80 prompts | 425 -> 440 | 26 -> 26 | 2.22 -> 2.14 | 2.88 -> 3.29 |
+| math reasoning, thinking on | 493 -> 515 | 25 -> 26 | 1.89 -> 1.77 | 3.39 -> 3.97 |
+
+Greedy outputs at concurrency 1 were the start's on all 280 prompts, and
+the final configuration's were the same configuration's without the second
+path on all 160 of the first four sets. All three servers passed the smoke
+test (13 of 13). ARC-Challenge (the harness of the accuracy table above)
+scored 96.9 at the start, 96.8 in the final configuration and 97.0 without
+the second path.
+
 ### Longer windows and draft skipping
 
 `num_speculative_tokens` above 5 extends the drafter's block past its
@@ -447,9 +623,9 @@ prompt.
 
 ### Second path at concurrency 1
 
-With `TPU_HY4_DFLY_TREE=1`, a step that verifies one request also verifies
-a second draft path. The path follows the chain up to the depth where the
-drafter's runner-up token is likeliest to take over, by the drafter's own
+With `TPU_HY4_DFLY_TREE=1`, a step that verifies one greedy request also
+verifies a second draft path. The path follows the chain up to the depth
+where the drafter's runner-up token is likeliest to take over, by its own
 estimate `prod_{i < j} p_i * q_j`, then takes the runner-up and the
 drafter's greedy continuation of it. Its drafts whose survival estimate is
 below `TPU_HY4_DFLY_TREE_CUT` (0.05) become skipped tokens, and a step with
@@ -520,6 +696,17 @@ limit, the second path raised the median TPOT by 3.2 % at 8k and 7.1 % at
 `7c4bca4f`, 100 rows a set) cut those to 0.0 % and 3.1 %, and changed
 TPOT on the four prompt sets by -0.2 to +0.3 % against the path without
 costs.
+
+`kernels/page_copy.py` declares its pools in HBM (`8738d399`), so that XLA
+doesn't move the caches that fit into VMEM through it around each copy.
+On fresh prompts at concurrency 8, that moved the second-path mode's
+paired TPOT by 0.992 to 1.003 times, and the second path still costs 1.2
+to 2.4 % TPOT there
+([Before and after on standard tasks](#before-and-after-on-standard-tasks)).
+The second path refuses SparseCore DSA compaction in its 16-token programs
+(`TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS` at 16 or below; `e3af5ecc`): with
+both, the outputs on 16k sonnet slices degenerated from their first
+tokens.
 
 ### Speeds of the recommended configuration
 
