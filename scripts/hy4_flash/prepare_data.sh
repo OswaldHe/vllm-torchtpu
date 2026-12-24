@@ -14,8 +14,9 @@
 # limitations under the License.
 
 # Downloads every dataset the kit reads, at the revisions the measurements
-# used, cuts the sonnet benchmark slices, builds the prompt sets and fetches
-# the retrained drafter correction. Everything goes under $HY4_KIT.
+# used, cuts the sonnet benchmark slices, builds the prompt sets and the
+# agentic replay's token pool, and fetches the retrained drafter correction.
+# Everything goes under $HY4_KIT.
 # Usage: prepare_data.sh
 # The correction lives in the private Hugging Face repo
 # OswaldHe123/hy4-flash-drafter: export HF_TOKEN with read access to it, or
@@ -89,6 +90,25 @@ for n in 2 3 4 5; do "$PY" -I dfx/make_fresh2.py "$n"; done
 "$PY" -I dfx/make_specbench.py
 "$PY" -I dfx/make_train.py
 "$PY" -I dfx/make_val.py
+
+# SemiAnalysis's Claude Code traces for the agentic replay (dfx/agentic_replay.py),
+# and its token pool: the installed vLLM's Python source, tokenized.
+mkdir -p data/agentx
+"$PY" -I -c '
+import sys
+from huggingface_hub import hf_hub_download
+print(hf_hub_download("semianalysisai/cc-traces-weka-062126", "traces.jsonl", repo_type="dataset",
+                      revision="23f152f6f0f9399a85901b89a6458def0ef16729", local_dir=sys.argv[1]))
+' data/agentx
+echo "29b6a19e751ff5230771519aab755f80a0f43a4ba9cf96b72d3a6a437ec99276  data/agentx/traces.jsonl" | sha256sum -c -
+VLLM_PKG=$("$PY" -I -c 'import importlib.util; print(importlib.util.find_spec("vllm").submodule_search_locations[0])')
+TOKENIZER=$("$PY" -I -c '
+from huggingface_hub import hf_hub_download
+print(hf_hub_download("tencent/Hy4-flash-FP8", "tokenizer.json",
+                      revision="8ae0de2741c06143d5f6132f980c52cc46abf287"))
+')
+"$PY" -I dfx/agentic_pool.py "$VLLM_PKG" "$TOKENIZER" data/agentx/vllm034_py.u32
+echo "aa4692d1aed2cd14449a557a3d5656bff8e1716a65943e77b51c5d6acc09aee9  data/agentx/vllm034_py.u32" | sha256sum -c -
 
 # The retrained hidden correction that TPU_HY4_DFLY_WEIGHTS loads.
 mkdir -p dfx/corr

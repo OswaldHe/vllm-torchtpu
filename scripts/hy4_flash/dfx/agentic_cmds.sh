@@ -1,0 +1,27 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Against this session's server: the output-comparison replay, then the concurrency sweep
+# (CONCS, 600 s a point). RESET=--reset-cache empties the prefix cache before each run.
+. "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
+cd $HY4_KIT
+R=bench_hy4/agentic_$TAG; mkdir -p $R
+P=(python3 -I dfx/agentic_replay.py --traces data/agentx/traces.jsonl --pool data/agentx/vllm034_py.u32 --max-context 131072)
+"${P[@]}" $RESET --check-sessions 3 --check-turns 8 --out $R/check.json > $R/check.log 2>&1
+echo "$(date +%H:%M) $TAG check: $(tail -n 3 $R/check.log | tr '\n' ' ')" >> $RUN/agentic.log
+for c in $CONCS; do
+  "${P[@]}" $RESET --concurrency $c --duration 600 --out $R/c$c.json > $R/c$c.log 2>&1
+  echo "$(date +%H:%M) $TAG c$c: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in ('completed','failed','median_ttft_ms','median_tpot_ms','output_throughput','total_token_throughput','prefix_cache_hit_rate')})" $R/c$c.json 2>&1)" >> $RUN/agentic.log
+done

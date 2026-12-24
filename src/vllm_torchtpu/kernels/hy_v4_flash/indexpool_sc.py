@@ -54,6 +54,18 @@ _BUCKETS = 256
 # vector of the smallest SparseCore: the first and the end token holding
 # rows, then unused.
 META_HEAD = 8
+# Words of a v6e SparseCore's shared SPMEM, which holds every subcore's
+# scratch: the rows of a 131,072-token context asked for 1,056,768 words and
+# failed to compile (E3000).
+SPMEM_WORDS = 1 << 20
+
+
+def fits(gk: int, width: int, tokens: int, sc_info) -> bool:
+    """Whether `select_words`'s scratch for rows of `gk` keys, `width` words
+    and `tokens` tokens fits in the SparseCore's shared SPMEM, once per
+    subcore."""
+    words = 2 * gk + 2 * _BUCKETS + width + META_HEAD + tokens
+    return sc_info.num_subcores * words < SPMEM_WORDS
 
 
 def _select_kernel(

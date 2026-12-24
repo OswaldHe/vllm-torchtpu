@@ -72,8 +72,10 @@ def sparse_core_compact_runs() -> int:
 class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
     """Rejects or adjusts the engine options the TPU Hy4-Flash port needs.
 
-    - The compressed indexer and Engram keep no per-block state that prefix
-      caching could share, so prefix caching is turned off.
+    - Prefix caching is allowed: the IndexPool keeps its pooled keys and
+      its tail rings per KV page, and a cache hit ends on a page boundary,
+      which is also a group boundary, so a request never reads a shared
+      page's ring. Engram reads its n-gram history from the token ids.
     - Only tensor parallelism (with or without expert parallelism) on one
       host is supported.
     - The only speculative decoding is the checkpoint's DFly drafter.
@@ -82,10 +84,6 @@ class TPUHYV4FlashConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        cache = vllm_config.cache_config
-        if cache.enable_prefix_caching:
-            logger.warning("Hy4-Flash: turning prefix caching off.")
-            cache.enable_prefix_caching = False
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1:
             raise ValueError("Hy4-Flash on TPU does not support pipeline parallelism")

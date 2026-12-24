@@ -1365,6 +1365,14 @@ def select_groups(
         if sparse_core_share and tokens >= sparse_core_min_tokens and not interpret
         else None
     )
+    if sc_info is not None:
+        lane_keys = 32 * sc_info.num_lanes
+        if not indexpool_sc.fits(
+            -(-columns // lane_keys) * lane_keys, width, tokens, sc_info
+        ):
+            # Past about 125k tokens of context the subcores' key rows don't
+            # fit: the TensorCore selects every block.
+            sc_info = None
     sc_table = None
     verify_segment = jnp.stack([decode_end, distribution[1]])
     prefill_segment = jnp.stack([prefill_start, distribution[2]])
