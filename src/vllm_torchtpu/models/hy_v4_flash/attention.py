@@ -581,6 +581,9 @@ class HyFlashIndexer(nn.Module):
             torch.empty(self.ratio, dim, dtype=torch.float32), requires_grad=False
         )
         self._indexpool_op = self._op()
+        # Sequence-parallel steps: each rank selects its own rows' prefill
+        # tokens, and the ranks gather them (`forward`).
+        self._update_op, self._split_select_op = self._split_ops()
         # One kernel for the three input projections and the key norm when the
         # linears keep bf16 weights.
         projections = (
@@ -614,21 +617,28 @@ class HyFlashIndexer(nn.Module):
             device=device,
         )
 
-    def _op(self):
-        # The full verify windows share selection blocks, and the SparseCores
-        # select some prefill blocks (`select_groups`).
+    def _op_key(self, kind: str) -> str:
         verify_q_len = static_verify_q_len(get_current_vllm_config())
         plan = verify_window_plan(get_current_vllm_config())
         sc_share = sparse_core_select_share()
-        key = (
+        return (
             (
-                f"pallas::hy_v4_flash_indexpool_t{self.theta:.6g}_e{self.eps:.3g}"
+                f"pallas::hy_v4_flash_indexpool{kind}_t{self.theta:.6g}_e{self.eps:.3g}"
                 f"_g{self.group_topk}_v{verify_q_len}_sc{sc_share}_p{plan_key(plan)}"
             )
             .replace(".", "p")
             .replace("+", "")
             .replace("-", "m")
         )
+
+    def _op(self):
+        # The full verify windows share selection blocks, and the SparseCores
+        # select some prefill blocks (`select_groups`).
+        verify_q_len = static_verify_q_len(get_current_vllm_config())
+        plan = verify_window_plan(get_current_vllm_config())
+        self._verify_q_len, self._plan = verify_q_len, plan
+        sc_share = sparse_core_select_share()
+        key = self._op_key("")
         op = _OPS.get(key)
         if op is not None:
             return op
@@ -704,6 +714,92 @@ class HyFlashIndexer(nn.Module):
         _OPS[key] = op
         return op
 
+    def _split_ops(self):
+        """Sequence-parallel steps: the pool update (every rank) and the
+        selection of this rank's rows (`seqpar.row_ranges`), as two ops; the
+        selection reads the updated pool and donates nothing."""
+        verify_q_len = static_verify_q_len(get_current_vllm_config())
+        plan = verify_window_plan(get_current_vllm_config())
+        sc_share = sparse_core_select_share()
+        update_key, select_key = self._op_key("_update"), self._op_key("_select")
+        update_op, select_op = _OPS.get(update_key), _OPS.get(select_key)
+        if update_op is not None and select_op is not None:
+            return update_op, select_op
+        theta, eps, group_topk = self.theta, self.eps, self.group_topk
+
+        def update(
+            token_keys: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            tail_cache: jax.Array,
+            pool_cache: jax.Array,
+            key_value: jax.Array,
+            key_gate: jax.Array,
+            ape: jax.Array,
+            key_norm: jax.Array,
+            indices: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return indexpool.update_pool(
+                tail_cache,
+                pool_cache,
+                token_keys,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                key_value,
+                key_gate,
+                ape,
+                key_norm,
+                indices,
+                theta=theta,
+                eps=eps,
+            )
+
+        def select(
+            query: jax.Array,
+            head_weights: jax.Array,
+            pool_cache: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            row_ranges: jax.Array,
+        ) -> jax.Array:
+            return indexpool.select_groups(
+                query,
+                head_weights,
+                pool_cache,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                theta=theta,
+                group_topk=group_topk,
+                verify_q_len=program_verify_q_len(verify_q_len, plan, query.shape[0]),
+                sparse_core_share=sc_share,
+                row_ranges=row_ranges,
+            )
+
+        update_op = pallas.jax_op(update_key, update, donate_argnums=(5, 6))
+        update_op.register_fake(
+            lambda *args: (torch.empty_like(args[5]), torch.empty_like(args[6]))
+        )
+        select_op = pallas.jax_op(select_key, select)
+
+        def select_fake(query, head_weights, pool_cache, seq_lens, block_tables, *args):
+            pages_per_seq = block_tables.shape[0] // seq_lens.shape[0]
+            words = indexpool.mask_words(pages_per_seq * pool_cache.shape[1])
+            return torch.empty(
+                (query.shape[0], 1, words), dtype=torch.int32, device=query.device
+            )
+
+        select_op.register_fake(select_fake)
+        _OPS[update_key], _OPS[select_key] = update_op, select_op
+        return update_op, select_op
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -738,21 +834,63 @@ class HyFlashIndexer(nn.Module):
             (self, "intra_group_ape"),
             (self.key_norm, "weight"),
         )
-        words, tail, pool = self._indexpool_op(
-            query,
-            head_weights,
-            keys.to(torch.bfloat16),
+        meta = (
             attn_metadata.seq_lens,
             attn_metadata.block_tables,
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
-            self.tail_cache,
-            self.pool_cache,
-            *stacks,
-            indices,
         )
-        self.tail_cache.copy_(tail)
-        self.pool_cache.copy_(pool)
+        if seqpar.active():
+            tail, pool = self._update_op(
+                keys.to(torch.bfloat16),
+                *meta,
+                self.tail_cache,
+                self.pool_cache,
+                *stacks,
+                indices,
+            )
+            self.tail_cache.copy_(tail)
+            self.pool_cache.copy_(pool)
+            # Each rank selects its own rows where a prefill request scores
+            # its groups (past `group_topk` groups), and the ranks gather
+            # them; else every rank selects every row, which costs little.
+            # Prefill requests follow the verify windows where this program
+            # has them (as `select_groups` takes them), else the decodes.
+            q_len = program_verify_q_len(self._verify_q_len, self._plan, num_tokens)
+            distribution = attn_metadata.request_distribution
+            seq_lens = attn_metadata.seq_lens
+            slot = torch.arange(seq_lens.shape[0], device=seq_lens.device)
+            prefill = (slot >= distribution[0 if q_len is None else 1]) & (
+                slot < distribution[2]
+            )
+            scored = prefill & (seq_lens > indexpool.GROUP * self.group_topk)
+            split = scored.any().to(torch.int32).reshape(1)
+            # `0, T, 0, 0` (no tensor literal: the compiled graph lifts those
+            # to inputs that it never passes).
+            lane = torch.arange(4, dtype=torch.int32, device=seq_lens.device)
+            every_row = (lane == 1).to(torch.int32) * num_tokens
+            own = seqpar.row_ranges(num_tokens, query.device)
+            words = self._split_select_op(
+                query,
+                head_weights,
+                self.pool_cache,
+                *meta,
+                own * split + every_row * (1 - split),
+            )
+            words = seqpar.gather_selected_rows(words, split)
+        else:
+            words, tail, pool = self._indexpool_op(
+                query,
+                head_weights,
+                keys.to(torch.bfloat16),
+                *meta,
+                self.tail_cache,
+                self.pool_cache,
+                *stacks,
+                indices,
+            )
+            self.tail_cache.copy_(tail)
+            self.pool_cache.copy_(pool)
         return words
 
 

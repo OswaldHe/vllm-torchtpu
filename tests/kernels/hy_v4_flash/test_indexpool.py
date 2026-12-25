@@ -269,6 +269,21 @@ def test_indexpool_sparse_cores_select_leading_verify_blocks(verify_rows, share)
     )
 
 
+@pytest.mark.parametrize(
+    ("plans", "verify_q_len"),
+    [
+        ([[(a, b, b) for a, b in plan] for plan in PLANS], None),
+        (SPEC_PLANS, 6),
+        (LONG_SPEC_PLANS, 14),
+    ],
+)
+def test_indexpool_splits_prefill_rows_between_chips(plans, verify_q_len):
+    # Two calls take alternate quarters of the rows, cutting prefill blocks
+    # and requests; each row from the call that owns it matches the
+    # reference.
+    _check_steps(plans, 6, verify_q_len=verify_q_len, split=True)
+
+
 def _check_steps(
     plans,
     group_topk,
@@ -276,13 +291,15 @@ def _check_steps(
     verify_rows=64,
     sparse_core_share=0,
     tied=False,
+    split=False,
 ):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
     step sees: the final keys before the next start, others after it. With
     `verify_q_len`, the requests with windows of that length come right
     after the decodes, as the verify segment. With `tied`, every third
-    token has zero head weights."""
+    token has zero head weights. With `split`, two selections with
+    `row_ranges` take alternate quarters of the rows."""
     # Compiled on a TPU, emulated elsewhere.
     interpret = jax.default_backend() != "tpu"
     rng = np.random.default_rng(0)
@@ -360,7 +377,8 @@ def _check_steps(
             eps=EPS,
             interpret=interpret,
         )
-        words = indexpool.select_groups(
+        select = functools.partial(
+            indexpool.select_groups,
             jnp.asarray(q, jnp.bfloat16),
             jnp.asarray(hw),
             pool,
@@ -374,7 +392,17 @@ def _check_steps(
             sparse_core_min_tokens=0,
             interpret=interpret,
         )
-        words = np.asarray(words)
+        if split:
+            h = -(-num_tokens // 4)
+            first = np.asarray(select(row_ranges=jnp.asarray([0, h, 2 * h, 3 * h])))
+            second = np.asarray(
+                select(row_ranges=jnp.asarray([h, 2 * h, 3 * h, 4 * h]))
+            )
+            t = np.arange(num_tokens)
+            mine = (t < h) | ((t >= 2 * h) & (t < 3 * h))
+            words = np.where(mine[:, None, None], first, second)
+        else:
+            words = np.asarray(select())
         pooled = np.asarray(pool.astype(jnp.float32))
         for j, i in enumerate(order):
             a, b, _ = chunks[i]

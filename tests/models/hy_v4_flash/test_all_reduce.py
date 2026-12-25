@@ -15,6 +15,9 @@
 the ring order it derives from the chips' coordinates."""
 
 import itertools
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -227,3 +230,65 @@ def test_fused_all_reduces_need_the_pallas_all_reduce_installed(monkeypatch):
         )
         assert all_reduce.matmul_all_reduce(*matmul_args) is None
         assert all_reduce.gated_output_all_reduce(*output_args) is None
+
+
+_CHECK_OWN_ROWS = """
+import functools
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
+
+from vllm_torchtpu.models.hy_v4_flash import all_reduce
+
+n, rows, cols = 8, 256, 256
+mesh = Mesh(np.array(jax.devices()[:n]), ("x",))
+ring = (0, 2, 4, 6, 7, 5, 3, 1)
+fn = functools.partial(
+    all_reduce.gather_own_rows_shard,
+    axis_name="x",
+    num_devices=n,
+    ring=ring,
+    collective_id=0,
+    interpret=True,
+)
+run = jax.jit(
+    jax.shard_map(
+        fn, mesh=mesh, in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False
+    )
+)
+# Every bit pattern, as the IndexPool's int32 words.
+bits = np.random.default_rng(0).integers(0, 2**32, (n * rows, cols), dtype=np.uint32)
+x = jnp.asarray(bits.view(np.int32))
+height = rows // (2 * n)
+want = np.empty((rows, cols), np.uint32)
+for d in range(n):
+    pos = ring.index(d)
+    for block in ((pos + 1) % n, n + (pos - 1) % n):
+        rows_of = slice(block * height, (block + 1) * height)
+        want[rows_of] = bits[d * rows : (d + 1) * rows][rows_of]
+for flag, expected in ((1, np.tile(want, (n, 1))), (0, bits)):
+    out = run(x, jnp.full((n,), flag, jnp.int32))
+    got = np.asarray(out).view(np.uint32)
+    assert (got == expected).all(), flag
+"""
+
+
+@pytest.mark.timeout(900)
+def test_own_rows_gather_runs_the_ring_only_under_its_flag():
+    """On 8 CPU devices: with the flag, every device gets each device's own
+    rows (`take_ring_rows`) in place, bit for bit; without it, its own
+    tensor."""
+    env = {
+        **os.environ,
+        "JAX_PLATFORMS": "cpu",
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=8",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", _CHECK_OWN_ROWS],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]

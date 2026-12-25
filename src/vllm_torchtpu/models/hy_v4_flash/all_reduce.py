@@ -82,6 +82,7 @@ _COLLECTIVE_IDS = {
     "ring-gather": 6,
     "ring-gather-rider": 7,
     "gated-output-ring-scatter": 8,
+    "ring-gather-own-rows": 9,
 }
 
 
@@ -201,6 +202,12 @@ class PallasAllReduce:
         steps."""
         return self._ops["ring-gather-rider"](x, rider)
 
+    def gather_own_rows_if(self, x: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
+        """`[T, C]` `x` of any 32- or 16-bit dtype (the ring copies its bits)
+        where `flag` (`[1]` int32) is above 0: every rank's own rows of its
+        `x` (`take_rows`) all-gathered; else the rank's `x`."""
+        return self._ops["ring-gather-own-rows"](x, flag)
+
     def take_rows(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows of `x` `[T, ...]`, as `reduce_scatter` keeps
         them."""
@@ -319,6 +326,8 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
         return _build_rows_collective_op(mesh, kind, ring, common)
     elif kind == "ring-gather-rider":
         return _build_gather_rider_op(mesh, ring, common)
+    elif kind == "ring-gather-own-rows":
+        return _build_own_rows_op(mesh, ring, common)
     else:
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_shard, oneshot=kind == "one-shot", **common
@@ -407,6 +416,60 @@ def _build_gather_rider_op(mesh, ring: tuple[int, ...], common: dict[str, Any]) 
             rider.new_empty(rider.shape[0] * n, rider.shape[1]),
         )
     )
+    return op
+
+
+def gather_own_rows_shard(
+    x: jax.Array,
+    flag: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    ring: tuple[int, ...],
+    collective_id: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: where `flag[0] > 0`, every device's own rows of its
+    `[T, C]` `x` (`take_ring_rows`) all-gathered; else `x`. Every device must
+    hold the same flag, so all of them run the ring or none."""
+
+    def gathered() -> jax.Array:
+        own = all_reduce_kernel.take_ring_rows(
+            x, axis_name, num_devices, ring=ring, interpret=interpret
+        )
+        return all_reduce_kernel.all_gather_ring_shard(
+            own,
+            axis_name,
+            num_devices,
+            ring=ring,
+            collective_id=collective_id,
+            interpret=interpret,
+        )
+
+    return jax.lax.cond(flag[0] > 0, gathered, lambda: x)
+
+
+def _build_own_rows_op(mesh, ring: tuple[int, ...], common: dict[str, Any]) -> Any:
+    """`PallasAllReduce.gather_own_rows_if`."""
+    spec = P(mesh.axis_names[0])
+    n = mesh.size
+    shard = functools.partial(gather_own_rows_shard, ring=ring, **common)
+
+    def run(x: jax.Array, flag: jax.Array) -> jax.Array:
+        x = jax.device_put(x, NamedSharding(mesh, spec))
+        flag = jax.device_put(flag, NamedSharding(mesh, spec))
+        return jax.shard_map(
+            shard, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )(x, flag)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_ring_gather_own_rows_{n}",
+        run,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x, flag: torch.empty_like(x))
     return op
 
 
