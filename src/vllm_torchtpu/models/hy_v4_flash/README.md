@@ -13,6 +13,11 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   `--speculative-config '{"num_speculative_tokens": 5, "method": "dfly"}'`
   ([Speculative decoding](#speculative-decoding-dfly)).
 
+[`docs/reports/hy4_flash_tpu_v6e.md`](../../../../docs/reports/hy4_flash_tpu_v6e.md)
+is a report on the whole port: the Pareto fronts, the speed after each
+step, the SparseCore work, the changes to the speculation algorithm, a
+device trace and the cost of serving.
+
 ## Directory Layout
 
 - `config.py`: `HYV4FlashConfig`, the checkpoint's top-level config (vLLM

@@ -1,0 +1,348 @@
+{
+ "note": "Numbers copied by hand from the model README (src/vllm_torchtpu/models/hy_v4_flash/README.md) and from the two SparseCore experiment reports of 2026-12-20 and 2026-12-21, which are kept with the benchmark kit and aren't in this repo. Each block names its source table.",
+ "acceptance_by_position": {
+  "source": "Model README, 'Before and after on standard tasks', concurrency 1, commit e3af5ecc",
+  "tasks": {
+   "Python code": {
+    "start": [
+     0.85,
+     0.69,
+     0.56,
+     0.46,
+     0.37
+    ],
+    "final": [
+     0.91,
+     0.79,
+     0.67,
+     0.57,
+     0.48,
+     0.39,
+     0.33
+    ]
+   },
+   "MMLU-Pro with reasons": {
+    "start": [
+     0.79,
+     0.61,
+     0.46,
+     0.35,
+     0.27
+    ],
+    "final": [
+     0.85,
+     0.69,
+     0.54,
+     0.43,
+     0.33,
+     0.27,
+     0.21
+    ]
+   },
+   "XSum summaries": {
+    "start": [
+     0.67,
+     0.42,
+     0.28,
+     0.18,
+     0.11
+    ],
+    "final": [
+     0.76,
+     0.51,
+     0.33,
+     0.21,
+     0.13,
+     0.08,
+     0.05
+    ]
+   },
+   "JSON (json-mode-eval)": {
+    "start": [
+     0.86,
+     0.79,
+     0.71,
+     0.63,
+     0.57
+    ],
+    "final": [
+     0.89,
+     0.81,
+     0.74,
+     0.68,
+     0.63,
+     0.59,
+     0.58
+    ]
+   },
+   "Creative writing": {
+    "start": [
+     0.52,
+     0.24,
+     0.11,
+     0.05,
+     0.03
+    ],
+    "final": [
+     0.65,
+     0.34,
+     0.16,
+     0.08,
+     0.04,
+     0.02,
+     0.01
+    ]
+   }
+  }
+ },
+ "tasks_c1": {
+  "source": "Model README, 'Before and after on standard tasks', concurrency 1: tokens a step and median TPOT (ms), start -> final, then the TPOT change paired per request (%)",
+  "rows": [
+   [
+    "Python code instructions",
+    3.92,
+    5.14,
+    1.77,
+    1.43,
+    -16.3
+   ],
+   [
+    "json-mode-eval",
+    4.56,
+    5.93,
+    1.27,
+    1.06,
+    -15.2
+   ],
+   [
+    "no_robots Extract as JSON",
+    4.69,
+    5.92,
+    1.43,
+    1.28,
+    -11.5
+   ],
+   [
+    "MMLU-Pro with reasons",
+    3.49,
+    4.32,
+    1.81,
+    1.56,
+    -10.5
+   ],
+   [
+    "WMT16 German to English",
+    2.66,
+    3.11,
+    2.46,
+    2.29,
+    -7.1
+   ],
+   [
+    "XSum summaries",
+    2.66,
+    3.07,
+    2.5,
+    2.38,
+    -3.7
+   ],
+   [
+    "no_robots Generation",
+    1.94,
+    2.32,
+    3.52,
+    3.13,
+    -10.6
+   ]
+  ]
+ },
+ "sparsecore_ablation": {
+  "source": "SparseCore co-design report of 2026-12-21, ablation table: change of the greedy median inter-token latency (%) when one switch is turned on, 5 drafts, random prompts",
+  "columns": [
+   "1k c1",
+   "8k c1",
+   "16k c1",
+   "32k c1",
+   "1k c8",
+   "8k c8",
+   "16k c8",
+   "32k c8",
+   "1k c32"
+  ],
+  "rows": {
+   "KV compaction on the SparseCores": [
+    3.2,
+    1.4,
+    1.1,
+    -0.4,
+    2.0,
+    -0.9,
+    -11.7,
+    -6.7,
+    1.7
+   ],
+   "Second compaction run (TensorCore attends while SparseCores copy)": [
+    1.8,
+    -0.2,
+    0.1,
+    0.5,
+    1.4,
+    -1.3,
+    -4.2,
+    1.6,
+    -1.0
+   ],
+   "SparseCore share of the IndexPool selection": [
+    1.4,
+    0.5,
+    0.5,
+    0.0,
+    0.8,
+    -2.0,
+    -1.5,
+    -3.3,
+    0.9
+   ]
+  }
+ },
+ "engram_ablation": {
+  "source": "SparseCore report of 2026-12-20: one 1,024-token prefill chunk at concurrency 64, median of 6 profiled steps (forward and Engram wait, microseconds)",
+  "rows": [
+   [
+    "TensorCore DMA kernel per layer",
+    33087,
+    1186
+   ],
+   [
+    "One SparseCore call for all 4 layers at step start",
+    32907,
+    989
+   ],
+   [
+    "4 calls at step start",
+    32940,
+    902
+   ],
+   [
+    "4 calls, without the cost estimate",
+    32604,
+    600
+   ],
+   [
+    "4 calls, each started 2 layers ahead",
+    32096,
+    0.7
+   ]
+  ]
+ },
+ "selection_split": {
+  "source": "SparseCore co-design report of 2026-12-21: program span per DSA layer for one 1,024-token chunk (microseconds), TensorCore only against 10/16 of the row blocks on the SparseCores",
+  "rows": [
+   [
+    "8k",
+    341,
+    278
+   ],
+   [
+    "16k",
+    526,
+    374
+   ],
+   [
+    "32k",
+    897,
+    566
+   ]
+  ]
+ },
+ "compaction": {
+  "source": "SparseCore co-design report of 2026-12-21: DSA verify attention per layer (microseconds), over the caches against the gated compaction",
+  "rows": [
+   [
+    "1 window, 32k",
+    56.6,
+    61.8
+   ],
+   [
+    "4 windows, 32k",
+    211.3,
+    106.2
+   ],
+   [
+    "8 windows, 16k",
+    213.1,
+    142.8
+   ],
+   [
+    "8 windows, 32k",
+    417.9,
+    134.0
+   ],
+   [
+    "32 windows, 8k",
+    423.9,
+    343.6
+   ]
+  ]
+ },
+ "sc2_end_to_end": {
+  "source": "SparseCore co-design report of 2026-12-21: greedy median inter-token latency (ms), 3e8e9c6a -> 04ac55fd, 5 drafts, random prompts",
+  "rows": [
+   [
+    "1k, c1",
+    6.63,
+    6.45
+   ],
+   [
+    "1k, c8",
+    12.93,
+    12.49
+   ],
+   [
+    "1k, c32",
+    23.44,
+    23.12
+   ],
+   [
+    "8k, c1",
+    7.14,
+    6.76
+   ],
+   [
+    "8k, c8",
+    17.77,
+    15.04
+   ],
+   [
+    "16k, c1",
+    7.71,
+    7.09
+   ],
+   [
+    "16k, c2",
+    10.05,
+    8.72
+   ],
+   [
+    "16k, c8",
+    21.62,
+    15.13
+   ],
+   [
+    "32k, c1",
+    8.63,
+    7.62
+   ],
+   [
+    "32k, c2",
+    11.9,
+    9.61
+   ],
+   [
+    "32k, c8",
+    54.74,
+    46.62
+   ]
+  ]
+ }
+}

@@ -60,6 +60,7 @@ have. The plots in the model README came from a separate one:
 | `serving_cost_2026-12-24.md` (throughput up to 256 requests and the cost of serving) | `dfx/pareto_drive.sh`, `dfx/sonnet_points.sh`, `dfx/conc_drive.sh`, `dfx/conc_cmds.sh`, `cost_model.py` |
 | Prefix caching on Claude Code sessions | `dfx/agentic_drive.sh`, `dfx/agentic_cmds.sh`, `dfx/agentic_replay.py` (the replay client and the output comparison), `dfx/agentic_pool.py` (its token pool), `dfx/offload_drive.sh` (host offload), `agentic_tables.py`, `plot_pareto.py` |
 | Long-context decode at low concurrency | `dfx/probe_drive.sh`, `dfx/probe_cmds.sh`, `dfx/probe_table.py`, `dfx/batchvar_drive.sh` |
+| `docs/reports/hy4_flash_tpu_v6e.md` (the report on the whole port) | `report/collect.py` (sweeps and profiles into `report/measured.json`), `report/curated.json` (numbers copied from the model README and the SparseCore experiment reports), `report/figures.py` and `report/animations.py` (the charts and GIFs, with the plot environment above) |
 
 `dfx/client.py` is the streaming client of the standard-task runs. It
 computes TTFT and TPOT the way `vllm bench serve` does, keeps each
