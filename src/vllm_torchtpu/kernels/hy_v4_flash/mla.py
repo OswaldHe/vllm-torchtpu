@@ -419,11 +419,10 @@ def _kernel(
                 m_new = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
                 p = jnp.where(s == MASK_VALUE, 0.0, jnp.exp(s - m_new))
                 alpha = jnp.exp(m_prev - m_new)
-                l_ref[...] = jnp.broadcast_to(
-                    alpha * l_ref[:, :1] + jnp.sum(p, axis=1, keepdims=True),
-                    l_ref.shape,
-                )
-                m_ref[...] = jnp.broadcast_to(m_new, m_ref.shape)
+                # Lane 0 only: the readers take `[:, :1]`, and a broadcast
+                # store of every lane cost a fifth of the block.
+                l_ref[:, :1] = alpha * l_ref[:, :1] + jnp.sum(p, axis=1, keepdims=True)
+                m_ref[:, :1] = m_new
                 pv = jnp.einsum(
                     "nm,md->nd",
                     (p * 2.0**PRE_SHIFT).astype(jnp.bfloat16),
@@ -701,10 +700,9 @@ def _verify_kernel(
         p = jnp.where(s_ == MASK_VALUE, 0.0, jnp.exp(s_ - m_new))
         alpha = jnp.exp(m_prev - m_new)
         l_prev = jnp.where(fresh, 0.0, l_ref[:, :1])
-        l_ref[...] = jnp.broadcast_to(
-            alpha * l_prev + jnp.sum(p, axis=1, keepdims=True), l_ref.shape
-        )
-        m_ref[...] = jnp.broadcast_to(m_new, m_ref.shape)
+        # Lane 0 only, as `_kernel`.
+        l_ref[:, :1] = alpha * l_prev + jnp.sum(p, axis=1, keepdims=True)
+        m_ref[:, :1] = m_new
         pv = jnp.einsum(
             "nm,md->nd",
             (p * 2.0**PRE_SHIFT).astype(jnp.bfloat16),
@@ -1007,8 +1005,8 @@ def _decode_kernel(
 
             @pl.when(first_block)
             def _():
-                m_ref[...] = jnp.broadcast_to(m, m_ref.shape)
-                l_ref[...] = jnp.broadcast_to(total, l_ref.shape)
+                m_ref[:, :1] = m
+                l_ref[:, :1] = total
                 acc_ref[...] = acc
 
             @pl.when(jnp.logical_not(first_block))
@@ -1017,10 +1015,8 @@ def _decode_kernel(
                 m_new = jnp.maximum(m_prev, m)
                 a_prev = jnp.exp(m_prev - m_new)
                 a_new = jnp.exp(m - m_new)
-                l_ref[...] = jnp.broadcast_to(
-                    a_prev * l_ref[:, :1] + a_new * total, l_ref.shape
-                )
-                m_ref[...] = jnp.broadcast_to(m_new, m_ref.shape)
+                l_ref[:, :1] = a_prev * l_ref[:, :1] + a_new * total
+                m_ref[:, :1] = m_new
                 acc_ref[...] = a_prev * acc_ref[...] + a_new * acc
 
             @pl.when(last_block)
