@@ -117,6 +117,10 @@ logger = init_logger(__name__)
 
 _SKIPPED_PREFIXES = ("vit.", "model.dfly_layers.", "model.mtp_layers.")
 _LAYER = re.compile(r"model\.layers\.(\d+)\.")
+# A MoE layer's shared-expert weight, after `load_weights` renames it.
+_SHARED_WEIGHT = re.compile(
+    r"model\.layers\.(\d+)\.mlp\.moe\.shared_experts\.(gate|up|down)_proj\.weight"
+)
 
 
 def _text_config(vllm_config: VllmConfig) -> HYV4FlashTextConfig:
@@ -481,6 +485,30 @@ def _swiglu_mlp_op():
     return op
 
 
+@functools.cache
+def _shared_expert_op(full: bool):
+    """A latent MoE layer's shared expert (`kernels/swiglu_mlp.py`) from both
+    of its weight sets, this rank's TP slices and the full weights, running
+    on the `full` ones or the slices. Every trace passes both sets in one
+    order, so the token-count branches read the same inputs
+    (`shape_variants`)."""
+
+    def run(
+        x: jax.Array,
+        gate_up: jax.Array,
+        down: jax.Array,
+        gate_up_full: jax.Array,
+        down_full: jax.Array,
+    ) -> jax.Array:
+        if full:
+            return swiglu_mlp_kernel.swiglu_mlp(x, gate_up_full, down_full)
+        return swiglu_mlp_kernel.swiglu_mlp(x, gate_up, down)
+
+    op = pallas.jax_op(f"pallas::swiglu_mlp_shared_{'full' if full else 'tp'}", run)
+    op.register_fake(lambda x, *weights: torch.empty_like(x))
+    return op
+
+
 class FlashGatedMLP(GatedMLP):
     """A SwiGLU `GatedMLP` that runs as one Pallas kernel when its linears keep
     bf16 weights (chips without an FP8 MXU). The kernel reads the gate and up
@@ -627,6 +655,9 @@ def use_dense_matmul(linear: nn.Module | None, out_dtype: torch.dtype) -> bool:
 # Lanes of the routing that `FlashMoE.forward_rows` all-gathers with its rows:
 # the top-k ids, then the weights' bits, then zeros.
 _ROUTING_WIDTH = 128
+# The fewest tokens of a split-stream step whose MoE layers gather latent rows
+# (`FlashMoE.latent_rows`).
+_LATENT_MIN_TOKENS = 1024
 
 
 @functools.cache
@@ -846,16 +877,21 @@ def use_fp8_moe_kernel(experts: nn.Module, swiglu_limit: float | None) -> bool:
 
 
 def combine_latent_moe(
-    moe: LatentMoE, x: torch.Tensor, latent: torch.Tensor
+    moe: LatentMoE,
+    x: torch.Tensor,
+    latent: torch.Tensor,
+    shared: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """What vLLM's MoE runner does after the routed experts of a latent MoE
     built with `caller_combines`: the up projection of their unreduced latent
     output, plus the shared expert's output, all-reduced once. With the dense
     matmul kernel the up projection adds the shared output itself, and in
-    steps the two-shot reduces, the all-reduce runs in the same kernel."""
+    steps the two-shot reduces, the all-reduce runs in the same kernel.
+    `shared` is the shared expert's partial output if the caller ran it."""
     up_proj = moe.routed_expert_up_proj
     assert moe.shared_experts is not None and up_proj is not None
-    shared = moe.shared_experts(x)
+    if shared is None:
+        shared = moe.shared_experts(x)
     method = up_proj.quant_method
     if isinstance(method, DenseMatmulLinearMethod) and method.out_dtype == shared.dtype:
         if not seqpar.active():
@@ -924,6 +960,33 @@ class FlashMoE(nn.Module):
             self.moe.experts.routed_experts,
             float(swiglu_limit) if swiglu_limit else None,
         )
+        # In split-stream steps of `_LATENT_MIN_TOKENS` or more, the layer
+        # projects its own rows to the latent before the all-gather and
+        # reduce-scatters the experts' latent sums, so both rings carry 1,536
+        # lanes instead of 3,072: 124 -> 84 us of a 1,024-token step's MoE
+        # collectives and projections on a v6e-8. The shared expert then runs
+        # on the rank's rows, on its full weights, which every rank keeps
+        # (28 MiB a layer, loaded by `load_weights`).
+        self.latent_rows = (
+            self.routes_rows
+            and envs.TPU_HY4_SEQUENCE_PARALLEL
+            and envs.TPU_HY4_SP_LATENT_MOE
+            and isinstance(shared, FlashGatedMLP)
+            and shared.fused
+        )
+        if self.latent_rows:
+            assert shared is not None
+            dtype = shared.gate_up_proj.weight.dtype
+            inter = config.moe_intermediate_size * config.n_shared_experts
+            hidden = config.hidden_size
+            self.shared_gate_up_full = nn.Parameter(
+                torch.empty(2 * inter, hidden, dtype=dtype), requires_grad=False
+            )
+            self.shared_down_full = nn.Parameter(
+                torch.empty(inter, hidden, dtype=dtype), requires_grad=False
+            )
+            self._shared_slices_op = _shared_expert_op(full=False)
+            self._shared_full_op = _shared_expert_op(full=True)
         self.combine_output_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     @property
@@ -963,23 +1026,85 @@ class FlashMoE(nn.Module):
             topk=experts.top_k,
             renormalize=experts.renormalize,
         )
+        # With `latent_rows`, the rows the split streams gather in steps of
+        # `_LATENT_MIN_TOKENS` or more are the experts' latent inputs
+        # (`__init__`). The rings save less with fewer rows, while reading
+        # the shared expert's full weights costs the same: in 1,024-token
+        # decode steps at c96 the rings saved 0.24 ms of a forward and the
+        # shared expert took 0.37 ms more.
+        latent = (
+            gather
+            and self.latent_rows
+            and x.shape[0] * seqpar.ranks() >= _LATENT_MIN_TOKENS
+        )
+        rows = x
+        if latent:
+            assert moe.routed_expert_down_proj is not None
+            projected = moe.routed_expert_down_proj(x)
+            rows = projected[0] if isinstance(projected, tuple) else projected
         if gather:
             k = ids.shape[1]
             pad = ids.new_zeros(ids.shape[0], _ROUTING_WIDTH - 2 * k, dtype=torch.int32)
             bits = weights.to(torch.float32).view(torch.int32)
             routing = torch.cat([ids.to(torch.int32), bits, pad], dim=1)
-            x, routing = seqpar.gather_with(x, routing)
+            rows, routing = seqpar.gather_with(rows, routing)
             ids = routing[:, :k].contiguous()
             weights = routing[:, k : 2 * k].contiguous().view(torch.float32)
         _gathered_routing = (weights, ids)
         try:
             # The experts route with `_route_with_kernel`, which returns this
             # routing without reading the logits.
-            unread = logits.new_empty(x.shape[0], logits.shape[1])
-            out = moe.experts(hidden_states=x, router_logits=unread)
+            unread = logits.new_empty(rows.shape[0], logits.shape[1])
+            if latent:
+                # A `shared_experts_input` tells the runner its input is
+                # projected already; it has no shared experts to give it to.
+                out = moe.experts(
+                    hidden_states=rows, router_logits=unread, shared_experts_input=rows
+                )
+            else:
+                out = moe.experts(hidden_states=rows, router_logits=unread)
         finally:
             _gathered_routing = None
-        return combine_latent_moe(moe, x, out.view(x.shape[0], -1))
+        out = out.view(rows.shape[0], -1)
+        if not self.latent_rows:
+            return combine_latent_moe(moe, rows, out)
+        if not latent:
+            # The shared expert on the TP slices, from both weight sets.
+            return combine_latent_moe(
+                moe, rows, out, self._shared(self._shared_slices_op, rows)
+            )
+        return self._combine_own_rows(x, out)
+
+    def _shared(self, op: Any, x: torch.Tensor) -> torch.Tensor:
+        """The shared expert by `op`, which reads both weight sets."""
+        mlp = self.moe.shared_experts
+        assert isinstance(mlp, FlashGatedMLP)
+        return op(
+            x,
+            mlp.gate_up_proj.weight,
+            mlp.down_proj.weight,
+            self.shared_gate_up_full,
+            self.shared_down_full,
+        )
+
+    def _combine_own_rows(self, x: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
+        """This rank's rows of the layer output in a split-stream step: the
+        experts' latent partial sums reduce-scattered, then the up projection
+        of the rank's rows `x` plus the shared expert on them, run on its full
+        weights. The up projection is linear and bias-free, so projecting the
+        sum equals summing the projections that `combine_latent_moe`
+        reduces, up to rounding. Reads the parameters in its order."""
+        up_proj = self.moe.routed_expert_up_proj
+        assert up_proj is not None
+        own = seqpar.reduce(latent)
+        shared = self._shared(self._shared_full_op, x)
+        method = up_proj.quant_method
+        if (
+            isinstance(method, DenseMatmulLinearMethod)
+            and method.out_dtype == shared.dtype
+        ):
+            return method.apply_with_addend(up_proj, own, shared)
+        return up_proj(own)[0] + shared
 
 
 class FlashDecoderLayer(nn.Module):
@@ -1501,6 +1626,9 @@ class HYV4FlashForCausalLM(nn.Module):
         )
         loaded: set[str] = set()
         layers = self.model.layers
+        # Shared-expert weights of layers that keep them whole
+        # (`FlashMoE.latent_rows`), until a layer has all three.
+        shared_parts: dict[int, dict[str, torch.Tensor]] = {}
         # FP8 dense weights whose parameter is bf16 wait for their block
         # scales (either may come first).
         pending: dict[str, dict[str, torch.Tensor]] = {}
@@ -1542,6 +1670,7 @@ class HYV4FlashForCausalLM(nn.Module):
             name = name.replace(".mlp.shared_experts.", ".mlp.moe.shared_experts.")
             name = name.replace(".mlp.gate.", ".mlp.moe.gate.")
             name = name.replace(".mlp.routed_expert_", ".mlp.moe.routed_expert_")
+            self._load_full_shared(name, value, shared_parts, loaded)
             for param_name, weight_name, shard in stacked:
                 dense = weight_name in (".mlp.gate_proj.", ".mlp.up_proj.")
                 if weight_name in name and (not dense or ".layers.0." in name):
@@ -1562,6 +1691,10 @@ class HYV4FlashForCausalLM(nn.Module):
                 loaded.add(name)
         if pending:
             raise ValueError(f"FP8 weights without scales: {sorted(pending)}")
+        if shared_parts:
+            raise ValueError(
+                f"Incomplete shared experts in layers {sorted(shared_parts)}"
+            )
         missing = [
             layer.engram_layer.prefix
             for layer in layers
@@ -1576,6 +1709,41 @@ class HYV4FlashForCausalLM(nn.Module):
                 for pname, _ in layer.engram_layer.named_parameters():
                     loaded.add(f"{layer.engram_layer.prefix}.{pname}")
         return loaded
+
+    def _load_full_shared(
+        self,
+        name: str,
+        value: torch.Tensor,
+        parts: dict[int, dict[str, torch.Tensor]],
+        loaded: set[str],
+    ) -> None:
+        """Also keep a shared-expert weight whole for a layer with
+        `latent_rows`: the gate and up rows (`[out, in]`, as the checkpoint
+        stores them) stacked in `shared_gate_up_full`, and the down
+        projection transposed to `[in, out]` in `shared_down_full`, the
+        layouts of the TP slices that the SwiGLU kernel reads."""
+        match = _SHARED_WEIGHT.fullmatch(name)
+        if match is None:
+            return
+        index = int(match.group(1))
+        mlp = self.model.layers[index].mlp
+        if not getattr(mlp, "latent_rows", False):
+            return
+        layer_parts = parts.setdefault(index, {})
+        layer_parts[match.group(2)] = value
+        if len(layer_parts) < 3:
+            return
+        del parts[index]
+        gate_up = torch.cat([layer_parts["gate"], layer_parts["up"]], dim=0)
+        down = layer_parts["down"].t().contiguous()
+        for param, full in (
+            (mlp.shared_gate_up_full, gate_up),
+            (mlp.shared_down_full, down),
+        ):
+            assert param.shape == full.shape, (param.shape, full.shape)
+            param.data.copy_(full.to(param.dtype))
+        loaded.add(f"model.layers.{index}.mlp.shared_gate_up_full")
+        loaded.add(f"model.layers.{index}.mlp.shared_down_full")
 
     @staticmethod
     def _dequantized(

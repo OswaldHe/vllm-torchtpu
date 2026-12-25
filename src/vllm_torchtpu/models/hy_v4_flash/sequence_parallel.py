@@ -97,6 +97,11 @@ def _impl() -> PallasAllReduce:
     return impl
 
 
+def ranks() -> int:
+    """The ranks that the split streams span."""
+    return _impl().size
+
+
 def reduce(out: torch.Tensor) -> torch.Tensor:
     """A block's partial output `[T, d]` summed over the TP group: this
     rank's rows of the sum when the streams are split."""

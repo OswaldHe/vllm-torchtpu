@@ -171,6 +171,22 @@ stayed the same. The setting is off by default, and the configuration of
 [Speeds of the recommended configuration](#speeds-of-the-recommended-configuration)
 turns it on.
 
+In split steps of 1,024 tokens or more, each MoE layer also projects its
+own rows to the routed experts' 1,536-lane latent before the all-gather,
+and it reduce-scatters the experts' latent sums instead of 3,072-lane
+outputs. The up projection and the shared expert then run on the rank's
+rows (`FlashMoE.latent_rows`). For that, every rank keeps the shared
+experts' full weights (1.1 GiB), so the KV cache holds 260,096 tokens
+instead of 302,080. At concurrency 96, mixed 1,024-token forwards took
+30.5 to 30.9 ms instead of 31.4 to 31.9 ms, and decode-only ones took
+about 0.8 ms longer. A 32k prefill chunk took 1.4 ms less, and time to
+first token for one 32k prompt fell from 1,191 to 1,146 ms. On sonnet
+1k / 1k at concurrency 64, 96 and 128, output tok/s went from 8,264,
+9,182 and 9,535 to 8,319, 9,366 and 9,509. ARC-Challenge and MMLU-Pro
+stayed within their paired 95 % intervals. At 8k context and concurrency
+32, the KV cache reached 99 % instead of 73 %. `TPU_HY4_SP_LATENT_MOE=0`
+keeps the memory for the KV cache.
+
 ### Performance (v6e-8, TP8 + EP, `vllm bench serve`, random data)
 
 Both builds below were measured on 2026-12-19, one server start each, with
