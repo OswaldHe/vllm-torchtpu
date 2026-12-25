@@ -127,6 +127,38 @@ def _raw_nope(ref):
     return jnp.concatenate(blocks, axis=1)
 
 
+def _block_words(tile, first, bkv):
+    """The 128-lane tile `[bq, 128]` i32 of group words holding word `first`
+    -> the word of each key of the `bkv`-key block from key
+    `TOKENS_PER_WORD * first`, in `raw_key_order` `[bq, bkv]`: the tile
+    rotated so words `first..` sit in lanes `0..`, then each key's lane
+    takes its word."""
+    bq = tile.shape[0]
+    count = bkv // TOKENS_PER_WORD
+    offset = mod(first, 128)
+    tile = pltpu.roll(tile, jnp.where(offset == 0, 0, 128 - offset), 1)
+    word = [tile[:, c : c + 1] for c in range(count)]
+    lane = lax.broadcasted_iota(jnp.int32, (bq, 128), 1)
+    columns = {}
+    parts = []
+    for k in range(bkv // 128):
+        index = [raw_key_order(128 * k + i, bkv) // TOKENS_PER_WORD for i in range(128)]
+        runs = []  # (end lane, word) of each run of one word
+        for i, c in enumerate(index):
+            if runs and runs[-1][1] == c:
+                runs[-1] = (i + 1, c)
+            else:
+                runs.append((i + 1, c))
+        key = tuple(runs)
+        if key not in columns:
+            value = jnp.broadcast_to(word[runs[-1][1]], (bq, 128))
+            for end, c in reversed(runs[:-1]):
+                value = jnp.where(lane < end, word[c], value)
+            columns[key] = value
+        parts.append(columns[key])
+    return jnp.concatenate(parts, axis=1)
+
+
 def raw_key_order(r, n):
     """Token of row `r` of `_raw_rope` and `_raw_nope` on `n` tokens."""
     half = n // 2
@@ -236,7 +268,8 @@ def _kernel(
     pages_per_seq = block_tables_ref.shape[0] // num_seqs
     heads = q_nope_hbm.shape[1]
     rows = bq * heads
-    width = w_buf.shape[-1]
+    if use_words and (w_buf.shape[-1] % 128 or 128 % (bkv // TOKENS_PER_WORD)):
+        raise ValueError(f"words {w_buf.shape[-1]} must be 128-lane tiles of blocks")
     # The caches' (4, 128) u8 tiles as u32 rows (bytes 0..3 = tile rows 0..3).
     nope_flat = nope_hbm.reshape(num_pages * page_size * 4, 128).bitcast(jnp.uint32)
     rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
@@ -355,10 +388,12 @@ def _kernel(
             pre = jnp.bfloat16(2.0**PRE_SHIFT)
             q_nope = load_rows(qn_buf, q_slot, LATENT) * pre
             q_pe = load_rows(qp_buf, q_slot, ROPE_LANES) * pre
+            # Key `j * stride + col` is at or before query `p0 + t` when
+            # `col - t <= p0 - j * stride`: one compare per block.
+            col = raw_key_order(lax.broadcasted_iota(jnp.int32, (bq, bkv), 1), bkv)
+            delta = col - lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
             if use_words:
-                words = w_buf[q_slot, :, 0, :]  # [bq, W]
-            token = lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
-            position = p0 + token
+                group_shift = 31 - div(mod(col, TOKENS_PER_WORD), GROUP)
 
             def kv_block(j, carry):
                 slot = state[_KV_SLOT]
@@ -392,26 +427,16 @@ def _kernel(
                 )
                 s *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
 
-                col = raw_key_order(lax.broadcasted_iota(jnp.int32, (bq, bkv), 1), bkv)
-                key_row = j * stride + col
-                mask = key_row <= position
+                limit = p0 - j * stride
+                mask = delta <= limit
                 if window is not None:
-                    mask &= key_row > position - window
+                    mask &= delta > limit - window
                 if use_words:
-                    word_lane = lax.broadcasted_iota(jnp.int32, (bq, width), 1)
-                    local_word = div(col, TOKENS_PER_WORD)
-                    value = jnp.zeros((bq, bkv), jnp.int32)
-                    for c in range(bkv // TOKENS_PER_WORD):
-                        index = j * (bkv // TOKENS_PER_WORD) + c
-                        word = jnp.max(
-                            jnp.where(
-                                word_lane == index, words, jnp.iinfo(jnp.int32).min
-                            ),
-                            axis=1,
-                            keepdims=True,
-                        )
-                        value = jnp.where(local_word == c, word, value)
-                    mask &= ((value >> div(mod(col, TOKENS_PER_WORD), GROUP)) & 1) == 1
+                    first = j * (bkv // TOKENS_PER_WORD)
+                    lanes = pl.ds(pl.multiple_of(div(first, 128) * 128, 128), 128)
+                    words = _block_words(w_buf[q_slot, :, 0, lanes], first, bkv)
+                    # The key's group bit moved to the sign bit.
+                    mask &= (words << group_shift) < 0
                 s = jnp.where(mask[:, None, :], s.reshape(bq, heads, bkv), MASK_VALUE)
                 s = s.reshape(rows, bkv)
 
