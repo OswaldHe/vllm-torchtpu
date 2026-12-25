@@ -57,6 +57,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.cost_estimate import estimate
 from vllm_torchtpu.kernels.hy_v4_flash import scoped_vmem_limit
+from vllm_torchtpu.kernels.mla import tensorcore_kv_write
 from vllm_torchtpu.kernels.pow2_div import floor_div as div
 from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
 
@@ -1445,20 +1446,46 @@ def _call(
 
 
 def _fused_kernel(
-    seq_lens_ref, block_tables_ref, cu_q_ref, dist_ref, *refs, phases, inputs
+    seq_lens_ref, block_tables_ref, cu_q_ref, dist_ref, *refs, phases, write
 ):
     """The phases' kernels one after another in one call: each `(kernel,
     scratch count, first, end, takes out_in)` attends the requests from
     `dist_ref[first]` (0 for None) to `dist_ref[end]`, writing its rows of
-    the one output."""
-    ins, out_hbm = refs[:inputs], refs[inputs]
-    segments = refs[inputs + 1 : inputs + 1 + len(phases)]
-    scratch = refs[inputs + 1 + len(phases) :]
+    the one output. With `write`, `(kernel, scratch count)` of
+    `tensorcore_kv_write`, the step's latents go into the caches first (its
+    copies end before it returns), and the phases read the written caches.
+    """
+    q_nope, q_pe, nope_in, rope_in, words, sinks, sink_col = refs[:7]
+    refs = refs[7:]
+    caches = (nope_in, rope_in)
+    written = None
+    if write is not None:
+        kv_c, k_pe, out_hbm, nope_out, rope_out, *refs = refs
+        written = (kv_c, k_pe, nope_in, rope_in, nope_out, rope_out)
+    else:
+        out_hbm, *refs = refs
+    segments, scratch = refs[: len(phases)], refs[len(phases) :]
+    if write is not None:
+        assert written is not None
+        write_kernel, count = write
+        num_seqs, *scratch = scratch
+        num_seqs[0] = dist_ref[2]
+        write_kernel(
+            seq_lens_ref,
+            block_tables_ref,
+            cu_q_ref,
+            num_seqs,
+            *written,
+            *scratch[:count],
+        )
+        scratch = scratch[count:]
+        caches = written[4:]
     at = 0
     for (kernel, count, first, end, out_in), segment in zip(phases, segments):
         segment[0] = jnp.int32(0) if first is None else dist_ref[first]
         segment[1] = dist_ref[end]
-        args = (seq_lens_ref, block_tables_ref, cu_q_ref, segment, *ins)
+        args = (seq_lens_ref, block_tables_ref, cu_q_ref, segment, q_nope, q_pe)
+        args += (*caches, words, sinks, sink_col)
         if out_in:
             args += (None,)
         kernel(*args, out_hbm, *scratch[at : at + count])
@@ -1478,11 +1505,14 @@ def _fused_call(
     sm_scale: float,
     k_scale: float,
     vmem_limit_bytes: int | None,
+    write: tuple[jax.Array, jax.Array] | None = None,
 ):
     """The decode call, the verify call if `verify_kw` and the prefill call
-    as one `pallas_call` (`_fused_kernel`): each call costs a launch and a
-    copy of the page table into SMEM, 2 to 3 us on a v6e even with no
-    requests, and a one-request step runs about 80 such calls."""
+    as one `pallas_call` (`_fused_kernel`), after the cache write of the
+    step's latents `write` (`kv_c`, `k_pe`) if given: each call costs a
+    launch and a copy of the page table into SMEM, 2 to 3 us on a v6e even
+    with no requests, and a one-request step runs about 80 such calls.
+    Returns the output, and with `write` the written caches."""
     q_nope, q_pe, cache_nope, cache_rope, words, sinks, sink_col = args
     seq_lens, block_tables, cu_q = meta
     statics = dict(window=window, sm_scale=sm_scale, k_scale=k_scale)
@@ -1497,6 +1527,15 @@ def _fused_call(
         parts.append((_call_parts(*kv, **verify_kw, **statics), 0, 1, True))
     parts.append((_call_parts(*kv, **prefill_kw, **statics), prefill_first, 2, True))
     phases, scratch, costs = [], [], []
+    write_phase = None
+    if write is not None:
+        latents = (cache_nope, cache_rope, *write, seq_lens, block_tables, cu_q)
+        write_kernel, write_scratch, write_cost = tensorcore_kv_write.write_kv_parts(
+            *latents, k_scale=k_scale
+        )
+        write_phase = (write_kernel, len(write_scratch))
+        scratch += [pltpu.SMEM((1,), jnp.int32), *write_scratch]
+        costs.append(write_cost)
     for (kernel, phase_scratch, cost, _), first, end, out_in in parts:
         phases.append((kernel, len(phase_scratch), first, end, out_in))
         scratch.extend(phase_scratch)
@@ -1512,16 +1551,33 @@ def _fused_call(
         name += f"-v{verify_kw['bq']}"
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    in_specs = [hbm, hbm, hbm, hbm, hbm, smem, smem]
+    out_shape = jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16)
+    extra, aliases, out_specs = (), {}, hbm
+    if write is not None:
+        name += "-kv"
+        extra = write
+        in_specs += [vmem, vmem]
+        # The caches (call arguments 6 and 7) come back written.
+        aliases = {6: 1, 7: 2}
+        out_specs = [hbm, hbm, hbm]
+        out_shape = (
+            out_shape,
+            jax.ShapeDtypeStruct(cache_nope.shape, cache_nope.dtype),
+            jax.ShapeDtypeStruct(cache_rope.shape, cache_rope.dtype),
+        )
     return pl.pallas_call(
-        functools.partial(_fused_kernel, phases=tuple(phases), inputs=len(args)),
+        functools.partial(_fused_kernel, phases=tuple(phases), write=write_phase),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(1,),
-            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem],
-            out_specs=hbm,
+            in_specs=in_specs,
+            out_specs=out_specs,
             scratch_shapes=[pltpu.SMEM((2,), jnp.int32) for _ in phases] + scratch,
         ),
-        out_shape=jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16),
+        out_shape=out_shape,
+        input_output_aliases=aliases,
         cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -1540,6 +1596,7 @@ def _fused_call(
         words,
         sinks.astype(jnp.float32),
         sink_col,
+        *extra,
     )
 
 
@@ -1571,7 +1628,8 @@ def hy4_flash_mla(
     verify_chunk: int | None = 64,
     prefill_chunk: int | None = 64,
     fused: bool = True,
-) -> jax.Array:
+    write: tuple[jax.Array, jax.Array] | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """Latent MLA attention with sinks over the paged caches.
 
     Args:
@@ -1616,9 +1674,15 @@ def hy4_flash_mla(
             (2 of 512 for a window of 8 queries, 2 or 3 for 128).
         fused: run the calls as one (`_fused_call`); a compacted verify call
             stays its own, after it.
+        write: `(kv_c [T, 512], k_pe [T, 64])` bf16, this step's latents for
+            the caches (`tensorcore_kv_write.write_kv`), written by the fused
+            call before it attends; then `cache_nope` and `cache_rope` hold
+            the caches before the write. Needs `fused` and no
+            `compact_verify`.
 
     Returns:
-        `[T, H, 512]` bf16; rows past the scheduled tokens are zero.
+        `[T, H, 512]` bf16; rows past the scheduled tokens are zero. With
+        `write`, then the written caches.
     """
     if (window is None) == (mask_words is None):
         raise ValueError("give exactly one of window and mask_words")
@@ -1642,6 +1706,8 @@ def hy4_flash_mla(
         window_chunk=min(window_chunk, cache_nope.shape[1]),
         num_bufs=decode_bufs,
     )
+    if write is not None and not (fused and compact_verify is None):
+        raise ValueError("write needs the fused call without compact_verify")
     if fused:
         verify_kw = None
         if verify_bq is not None and compact_verify is None:
@@ -1661,6 +1727,7 @@ def hy4_flash_mla(
             verify_kw,
             dict(bq=prefill_bq, bkv=prefill_bkv, window_chunk=prefill_chunk),
             prefill_first=0 if verify_bq is None else 1,
+            write=write,
             **common,
         )
         if verify_bq is None or compact_verify is None:

@@ -275,6 +275,56 @@ def test_mla_fused_call_matches_the_separate_calls_bit_for_bit(dsa, verify):
     )
 
 
+@pytest.mark.parametrize("verify", [False, True], ids=["plain", "verify"])
+@pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
+def test_mla_fused_call_writes_the_caches_as_write_kv(dsa, verify):
+    """The fused call's cache write is `write_kv`'s kernel, before the
+    attention, so the caches and the output are the same to the bit."""
+    batch = _Batch(6, VERIFY_REQUESTS, verify_end=4) if verify else _Batch(6, REQUESTS)
+    heads = 4 if dsa else 8
+    rng = batch.rng
+    q_nope = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 512)) * 0.05, jnp.bfloat16
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
+    )
+    words = None
+    if dsa:
+        bits = rng.integers(0, 2**32, (NUM_TOKENS, 1, 128), dtype=np.uint64)
+        words = jnp.asarray(bits.astype(np.uint32).view(np.int32))
+    sinks = _sink_stack(rng.standard_normal(heads).astype(np.float32), rng)
+    kv_c = jnp.asarray(batch.kv_c, jnp.bfloat16)
+    k_pe = jnp.asarray(batch.k_pe, jnp.bfloat16)
+    options = dict(
+        window=None if dsa else 512,
+        sm_scale=SCALE,
+        decode_bkv=PAGE,
+        prefill_bkv=PAGE,
+        verify_bq=8 if verify else None,
+    )
+
+    def separate(*caches):
+        written = tensorcore_kv_write.write_kv(*caches, kv_c, k_pe, *batch.meta)
+        out = mla.hy4_flash_mla(
+            q_nope, q_pe, *written, *batch.meta, *sinks, words, **options
+        )
+        return out, *written
+
+    def fused(*caches):
+        latents = (kv_c, k_pe)
+        return mla.hy4_flash_mla(
+            q_nope, q_pe, *caches, *batch.meta, *sinks, words, write=latents, **options
+        )
+
+    want = jax.jit(separate)(*batch.caches())
+    got = jax.jit(fused)(*batch.caches())
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(g.view(jnp.uint8)), np.asarray(w.view(jnp.uint8))
+        )
+
+
 def _check_reference(batch, dsa, config):
     nope, rope = _write(batch)
     heads = 4 if dsa else 8

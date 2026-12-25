@@ -94,6 +94,11 @@ _OPS: dict[str, Any] = {}
 # KV tokens per block of the MLA's prefill and verify calls (its default),
 # to which the compact verify pages are filled.
 _COMPACT_BKV = 512
+# The most tokens whose latents the attention call writes into the caches
+# itself: a one-request step saves the write's call. At 96 requests (1,024
+# tokens) the merged call left XLA's weight prefetches 0.3 ms more to wait
+# for in a forward.
+FUSED_WRITE_TOKENS = 256
 
 
 def rope_interleaved(
@@ -295,12 +300,19 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
 
     def run(nope, rope, ql_nope, q_pe, kv_c, k_pe, *meta_sinks_words):
         seq_lens, tables, qsl, dist, sinks, sink_col, *words = meta_sinks_words
-        nope, rope = tensorcore_kv_write.write_kv(
-            nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
-        )
         q_len = program_verify_q_len(verify_q_len, plan, ql_nope.shape[0])
         compact_verify = None
+        # Steps of up to FUSED_WRITE_TOKENS tokens write the latents in the
+        # attention call (`write`); larger steps, and those whose SparseCore
+        # compaction reads the written caches, write them first.
         stages = program_compact_runs(runs, ql_nope.shape[0])
+        write = None
+        if ql_nope.shape[0] <= FUSED_WRITE_TOKENS and not (stages and words):
+            write = (kv_c, k_pe)
+        else:
+            nope, rope = tensorcore_kv_write.write_kv(
+                nope, rope, kv_c, k_pe, seq_lens, tables, qsl, dist, k_scale=k_scale
+            )
         if stages and words:
             assert q_len is not None and sc_info is not None
             compact_verify = functools.partial(
@@ -336,7 +348,10 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
             prefill_bkv=_COMPACT_BKV,
             verify_bq=None if q_len is None else -(-q_len // 8) * 8,
             compact_verify=compact_verify,
+            write=write,
         )
+        if write is not None:
+            out, nope, rope = out
         return nope, rope, out
 
     def sharded(*args):

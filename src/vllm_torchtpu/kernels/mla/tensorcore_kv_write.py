@@ -208,6 +208,48 @@ def _kernel(
     each(lambda i: rope_copy(i).wait())
 
 
+def write_kv_parts(
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    kv_c: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    k_scale: float = 1.0,
+):
+    """`write_kv`'s kernel with its static arguments, its scratch and its
+    cost estimate, for a call that runs it with other kernels
+    (`kernels/hy_v4_flash/mla.py`)."""
+    tokens = kv_c.shape[0]
+    page_size = cache_nope.shape[1]
+    num_slots = seq_lens.shape[0]
+    max_segments = 2 * num_slots + tokens // page_size + 2
+    max_tiles = tokens // GROUP + max_segments * (CHUNK_TILES + 1)
+    nope_row = cache_nope.shape[2] * cache_nope.shape[3]
+    rope_tile = cache_rope.shape[2] * cache_rope.shape[3]
+    # A scale and a clamp per latent value; each token's nope row and its
+    # share of a rope tile written, and a run's first rope tile read back,
+    # about one run per request.
+    cost = estimate(
+        flops=2 * tokens * (kv_c.shape[1] + k_pe.shape[1]),
+        bytes_accessed=nbytes(seq_lens, block_tables, query_start_loc, kv_c, k_pe)
+        + 4
+        + tokens * (nope_row + rope_tile // GROUP)
+        + min(num_slots, tokens) * rope_tile,
+    )
+    scratch = [
+        pltpu.VMEM((tokens, 4, 128), jnp.uint8),
+        pltpu.VMEM((tokens + _FRONT + 5 * CHUNK_TILES, 128), jnp.uint32),
+        pltpu.VMEM((max_segments, GROUP, 128), jnp.uint8),
+        pltpu.VMEM((max_tiles, GROUP, 128), jnp.uint8),
+        pltpu.SMEM((5, max_segments), jnp.int32),
+        pltpu.SemaphoreType.DMA((3,)),
+    ]
+    return functools.partial(_kernel, k_scale=k_scale), scratch, cost
+
+
 def write_kv(
     cache_nope: jax.Array,
     cache_rope: jax.Array,
@@ -233,40 +275,26 @@ def write_kv(
         distribution: `[3]`; entry 2 is the request count.
         k_scale: FP8 cache scale.
     """
-    tokens = kv_c.shape[0]
-    page_size = cache_nope.shape[1]
-    num_slots = seq_lens.shape[0]
-    max_segments = 2 * num_slots + tokens // page_size + 2
-    max_tiles = tokens // GROUP + max_segments * (CHUNK_TILES + 1)
+    kernel, scratch, cost = write_kv_parts(
+        cache_nope,
+        cache_rope,
+        kv_c,
+        k_pe,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        k_scale=k_scale,
+    )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    meta = (seq_lens, block_tables, query_start_loc, distribution[2:3])
-    nope_row = cache_nope.shape[2] * cache_nope.shape[3]
-    rope_tile = cache_rope.shape[2] * cache_rope.shape[3]
-    # A scale and a clamp per latent value; each token's nope row and its
-    # share of a rope tile written, and a run's first rope tile read back,
-    # about one run per request.
-    cost = estimate(
-        flops=2 * tokens * (kv_c.shape[1] + k_pe.shape[1]),
-        bytes_accessed=nbytes(*meta, kv_c, k_pe)
-        + tokens * (nope_row + rope_tile // GROUP)
-        + min(num_slots, tokens) * rope_tile,
-    )
     return pl.pallas_call(
-        functools.partial(_kernel, k_scale=k_scale),
+        kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(1,),
             in_specs=[vmem, vmem, hbm, hbm],
             out_specs=[hbm, hbm],
-            scratch_shapes=[
-                pltpu.VMEM((tokens, 4, 128), jnp.uint8),
-                pltpu.VMEM((tokens + _FRONT + 5 * CHUNK_TILES, 128), jnp.uint32),
-                pltpu.VMEM((max_segments, GROUP, 128), jnp.uint8),
-                pltpu.VMEM((max_tiles, GROUP, 128), jnp.uint8),
-                pltpu.SMEM((5, max_segments), jnp.int32),
-                pltpu.SemaphoreType.DMA((3,)),
-            ],
+            scratch_shapes=scratch,
         ),
         out_shape=[
             jax.ShapeDtypeStruct(cache_nope.shape, cache_nope.dtype),
@@ -280,7 +308,10 @@ def write_kv(
         ),
         name="mla_tensorcore_kv_write",
     )(
-        *meta,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        distribution[2:3],
         kv_c,
         k_pe,
         cache_nope,
