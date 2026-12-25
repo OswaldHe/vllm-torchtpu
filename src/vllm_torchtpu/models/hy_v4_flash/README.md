@@ -38,6 +38,10 @@ from upstream vLLM's CUDA-only `vllm/models/hy_v4_flash`.
   layer hands its MLP output and post gates to the next layer's iHC mix.
 - `all_reduce.py`: the model's TP all-reduce: every bf16 all-reduce runs a
   Pallas kernel picked by size (two-shot, one-shot or ring).
+- `sequence_parallel.py`: with `TPU_HY4_SEQUENCE_PARALLEL`, the iHC streams
+  split across the TP ranks in steps of 512 tokens or more: block outputs
+  are reduce-scattered and each mix's output is all-gathered (the ring's two
+  phases as separate kernels).
 - `hooks.py`: runner hooks (`ModelHooks`): Engram host inputs (and, under
   async scheduling with drafts, the ids before each chunk that only the
   device knows), IndexPool cache allocation, and the parameter banks.
@@ -87,7 +91,8 @@ keys into the FP8 KV cache, and `kernels/collectives/all_reduce.py` holds the
 all-reduces (reduce-scatter and all-gather by remote DMA) that
 `all_reduce.py` runs: the two-shot up to 768 KiB, the one-shot for the
 MoE's decode-sized latent output, and above 768 KiB a bidirectional ring
-along the chips' links.
+along the chips' links. Split streams use the ring's reduce-scatter and
+all-gather alone, over blocks of whole rows.
 
 The MoE layers use shared Pallas kernels: `kernels/dense_matmul.py` for the
 router's f32 logits and the bf16 latent down and up projections,
@@ -140,6 +145,21 @@ On v6e, which has no FP8 MXU path, the dense FP8 linears (`q_b_proj`,
 matmuls there at under 100 GB/s (5.7 of 15.7 ms per decode step in an early
 build). The routed experts stay FP8: `kernels/moe_dense_expert_w8.py` feeds
 their FP8 weights to bf16 matmuls.
+
+`TPU_HY4_SEQUENCE_PARALLEL=1` splits the four iHC residual streams across
+the TP ranks in steps of 512 tokens or more (`sequence_parallel.py`). Each
+rank mixes the streams of its own eighth of the tokens. The attention and
+MLP outputs are reduce-scattered instead of all-reduced, and each mix's
+output is all-gathered. Without the split, every rank mixed the streams of
+every token: 34.5 µs per mix at 1,024 tokens, 2.8 ms of a 40 ms step. With
+DFly on sonnet 1k / 1k at concurrency 64, 96 and 128, output tok/s rose
+from 7,297, 7,939 and 8,001 to 7,547, 8,278 and 8,454 (commit `95f6eae3`,
+one server start each). The sums round in another order, so greedy outputs
+differ in the last bits. Paired per question, ARC-Challenge stayed at
+96.93, and the first 2,000 MMLU-Pro questions changed by +0.95 points (95 %
+CI ±1.23). The setting is off by default, and the configuration of
+[Speeds of the recommended configuration](#speeds-of-the-recommended-configuration)
+turns it on.
 
 ### Performance (v6e-8, TP8 + EP, `vllm bench serve`, random data)
 
@@ -319,10 +339,14 @@ does (1.8). DFly's TTFT is also higher at high concurrency: each running
 request takes six of a step's 1,024 batched tokens instead of one, which
 leaves less room for prefill chunks.
 
-With DFly on, `TPU_GREEDY_TOP_TOKENS=1` (greedy verify steps take the
-vocabulary-parallel argmax instead of gathering logits) changed Spec-Bench
-throughput by -7 % to +4 % across these concurrencies, so the serving
-command leaves it unset.
+With DFly on, `TPU_GREEDY_TOP_TOKENS=1` makes greedy verify steps take the
+vocabulary-parallel argmax instead of all-gathering the logits. With five
+drafts at commit `939699f0`, it changed Spec-Bench throughput by -7 % to
++4 % across these concurrencies. With seven drafts at commit `6900b2ea`, it
+raised sonnet 1k / 1k output tok/s at concurrency 96 from 6,936 to 7,563,
+and the greedy outputs at concurrency 1 stayed the same (16 of 16). At
+concurrency 1 to 32 it changed output tok/s by -1.3 % to +1.6 % (commit
+`ed3e2054`). The recommended configuration sets it.
 
 Accuracy with DFly at commit `939699f0` (the harness of the accuracy table
 above): ARC-Challenge 96.8, U-MATH 75.2 (80.3 rejudged), MMLU-Pro 83.1
@@ -374,7 +398,13 @@ changes 1 to 4 and 7, and change 8 for a single stream.
    profiles of the v6e-8 server (`STEP_US`, `STEP_REQUEST_US` and
    `VERIFY_TOKEN_US` in `dfly_memory.py`). The threshold is about 0.015 for
    one request writing prose and about 0.25 for eight requests writing
-   code.
+   code. In a step of more than 64 verify rows
+   (`moe_dense_expert_w8.GATHER_ROWS`), the FP8 MoE kernel gathers each
+   expert's tokens into tiles of 128 rows instead of running every token
+   through every expert, so a draft adds almost no MoE work. Such a step
+   keeps every draft (`32d15cb5`): on sonnet 1k / 1k, output tok/s rose by
+   2.7 to 4 % at concurrency 16 to 96, and Spec-Bench at concurrency 32
+   stayed at 3,813 tok/s.
 5. **Token memory on the SparseCores** (`TPU_HY4_DFLY_MEMORY=1`;
    `91d32d04`, `aaf5c430`, `c69f10a4`, `03ffce28`, `50ce106b`, `1b9c6e7a`,
    `173af15b`, `2c719e40`). Each request keeps its prompt and output in a
@@ -747,10 +777,12 @@ drafts and the checkpoint's correction, served with
 | 32k / 1k | 344 | 1,558 | 1.32 | 572 | 4,076 | 8.34 | 5.41 |
 
 A concurrency sweep of the final configuration was measured on 2026-12-24 at
-commit `1f47c6cc`, one server start (`scripts/hy4_flash/dfx/pareto_drive.sh`):
+commit `4b1e5712`, one server start (`scripts/hy4_flash/dfx/pareto_drive.sh`):
 seven drafts with adaptive skipping, the retrained correction and the second
 path up to 4,096-token contexts (`TPU_HY4_DFLY_TREE=1
-TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096`), with `--max-model-len 34816` and
+TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096`), greedy tokens from the vocabulary
+shards (`TPU_GREEDY_TOP_TOKENS=1`) and split iHC streams
+(`TPU_HY4_SEQUENCE_PARALLEL=1`), with `--max-model-len 34816` and
 `--max-num-seqs 128`. The sonnet rows are `vllm bench serve` on slices of
 vLLM's `sonnet.txt` (from `create_txt_slices_dataset`, raw text without the
 chat template), greedy, 1,024 output tokens with `--ignore-eos`, and 4
@@ -766,57 +798,71 @@ counts the output tokens only, both for the whole v6e-8.
 
 | Prompts | Concurrency | TTFT ms | TPOT ms | Per user tok/s | Total tok/s | Output tok/s | Tokens a step |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| sonnet 1k / 1k | 1 | 48 | 1.35 | 739 | 1,232 | 616 | 4.90 |
-| sonnet 1k / 1k | 2 | 60 | 1.83 | 546 | 1,839 | 919 | 4.27 |
-| sonnet 1k / 1k | 4 | 68 | 2.02 | 496 | 2,798 | 1,399 | 4.67 |
-| sonnet 1k / 1k | 8 | 80 | 2.85 | 351 | 4,914 | 2,457 | 4.89 |
-| sonnet 1k / 1k | 16 | 95 | 4.01 | 249 | 6,979 | 3,490 | 4.70 |
-| sonnet 1k / 1k | 32 | 126 | 5.49 | 182 | 9,540 | 4,770 | 4.37 |
-| sonnet 1k / 1k | 64 | 220 | 7.85 | 127 | 13,274 | 6,637 | 4.50 |
-| sonnet 1k / 1k | 128 | 6,170 | 10.03 | 100 | 14,240 | 7,120 | 4.45 |
-| sonnet 8k / 1k | 1 | 327 | 1.61 | 622 | 4,491 | 499 | 4.39 |
-| sonnet 8k / 1k | 2 | 354 | 2.33 | 428 | 6,345 | 705 | 3.99 |
-| sonnet 8k / 1k | 4 | 375 | 3.00 | 333 | 8,954 | 995 | 4.18 |
-| sonnet 8k / 1k | 8 | 463 | 4.74 | 211 | 12,681 | 1,409 | 4.63 |
-| sonnet 8k / 1k | 16 | 619 | 7.00 | 143 | 15,903 | 1,767 | 4.41 |
-| sonnet 8k / 1k | 32 | 3,481 | 10.06 | 99 | 18,227 | 2,025 | 4.14 |
-| sonnet 8k / 1k | 64 | 18,391 | 10.39 | 96 | 19,043 | 2,116 | 4.20 |
-| sonnet 8k / 1k | 128 | 48,330 | 10.34 | 97 | 19,253 | 2,139 | 4.17 |
-| sonnet 16k / 1k | 1 | 688 | 1.39 | 721 | 7,394 | 435 | 4.68 |
-| sonnet 16k / 1k | 2 | 734 | 2.89 | 346 | 9,029 | 531 | 3.93 |
-| sonnet 16k / 1k | 4 | 776 | 3.90 | 256 | 12,400 | 729 | 4.07 |
-| sonnet 16k / 1k | 8 | 1,441 | 5.53 | 181 | 16,628 | 978 | 4.52 |
-| sonnet 16k / 1k | 16 | 2,686 | 8.85 | 113 | 19,382 | 1,140 | 4.24 |
-| sonnet 16k / 1k | 32 | 15,803 | 9.56 | 105 | 19,720 | 1,160 | 4.14 |
-| sonnet 16k / 1k | 64 | 42,942 | 9.44 | 106 | 20,062 | 1,180 | 4.23 |
-| sonnet 16k / 1k | 128 | 97,749 | 9.89 | 101 | 20,091 | 1,182 | 4.15 |
-| sonnet 32k / 1k | 1 | 1,540 | 1.27 | 788 | 11,162 | 338 | 5.77 |
-| sonnet 32k / 1k | 2 | 1,631 | 2.80 | 357 | 13,990 | 424 | 5.63 |
-| sonnet 32k / 1k | 4 | 1,953 | 4.98 | 201 | 16,822 | 510 | 5.50 |
-| sonnet 32k / 1k | 8 | 4,262 | 7.58 | 132 | 19,612 | 594 | 5.57 |
-| sonnet 32k / 1k | 16 | 17,742 | 7.45 | 134 | 19,898 | 603 | 5.64 |
-| sonnet 32k / 1k | 32 | 44,396 | 7.59 | 132 | 19,903 | 603 | 5.62 |
-| sonnet 32k / 1k | 64 | 98,200 | 7.48 | 134 | 20,008 | 606 | 5.76 |
-| sonnet 32k / 1k | 128 | 205,051 | 7.51 | 133 | 20,093 | 609 | 5.59 |
-| Spec-Bench | 1 | 27 | 2.20 | 454 | 713 | 426 | 3.29 |
-| Spec-Bench | 32 | 79 | 7.76 | 129 | 6,306 | 3,639 | 2.83 |
-| math reasoning, thinking on | 1 | 26 | 1.83 | 545 | 666 | 511 | 4.06 |
-| math reasoning, thinking on | 8 | 42 | 3.63 | 275 | 2,564 | 1,880 | 3.60 |
+| sonnet 1k / 1k | 1 | 45 | 1.63 | 612 | 1,162 | 581 | 4.57 |
+| sonnet 1k / 1k | 2 | 56 | 1.49 | 669 | 2,264 | 1,132 | 5.30 |
+| sonnet 1k / 1k | 4 | 65 | 2.10 | 477 | 3,094 | 1,547 | 4.79 |
+| sonnet 1k / 1k | 8 | 76 | 2.63 | 380 | 5,019 | 2,509 | 4.87 |
+| sonnet 1k / 1k | 16 | 91 | 3.62 | 276 | 7,149 | 3,575 | 4.70 |
+| sonnet 1k / 1k | 32 | 125 | 4.75 | 211 | 10,571 | 5,286 | 4.70 |
+| sonnet 1k / 1k | 64 | 195 | 6.70 | 149 | 15,414 | 7,707 | 4.66 |
+| sonnet 1k / 1k | 96 | 1,696 | 8.13 | 123 | 16,732 | 8,366 | 4.63 |
+| sonnet 1k / 1k | 128 | 5,234 | 8.19 | 122 | 16,960 | 8,480 | 4.67 |
+| sonnet 8k / 1k | 1 | 303 | 1.61 | 621 | 4,676 | 520 | 4.43 |
+| sonnet 8k / 1k | 2 | 328 | 1.97 | 508 | 7,105 | 789 | 4.49 |
+| sonnet 8k / 1k | 4 | 348 | 2.86 | 350 | 9,635 | 1,071 | 4.33 |
+| sonnet 8k / 1k | 8 | 372 | 4.69 | 213 | 12,508 | 1,390 | 4.16 |
+| sonnet 8k / 1k | 16 | 795 | 6.10 | 164 | 17,334 | 1,926 | 4.52 |
+| sonnet 8k / 1k | 32 | 3,595 | 8.70 | 115 | 20,535 | 2,282 | 4.36 |
+| sonnet 8k / 1k | 64 | 16,974 | 9.02 | 111 | 20,900 | 2,322 | 4.35 |
+| sonnet 8k / 1k | 96 | 30,488 | 9.10 | 110 | 21,151 | 2,350 | 4.32 |
+| sonnet 8k / 1k | 128 | 43,985 | 8.84 | 113 | 21,482 | 2,387 | 4.43 |
+| sonnet 16k / 1k | 1 | 641 | 1.43 | 698 | 7,341 | 432 | 4.44 |
+| sonnet 16k / 1k | 2 | 680 | 2.40 | 416 | 10,105 | 594 | 4.24 |
+| sonnet 16k / 1k | 4 | 719 | 3.43 | 292 | 13,811 | 812 | 4.60 |
+| sonnet 16k / 1k | 8 | 862 | 5.93 | 169 | 16,343 | 961 | 3.97 |
+| sonnet 16k / 1k | 16 | 3,101 | 7.47 | 134 | 21,252 | 1,250 | 4.62 |
+| sonnet 16k / 1k | 32 | 15,161 | 8.23 | 121 | 21,756 | 1,280 | 4.62 |
+| sonnet 16k / 1k | 64 | 39,621 | 8.73 | 115 | 21,706 | 1,277 | 4.29 |
+| sonnet 16k / 1k | 96 | 65,056 | 8.71 | 115 | 21,883 | 1,287 | 4.27 |
+| sonnet 16k / 1k | 128 | 90,127 | 8.92 | 112 | 21,910 | 1,289 | 4.26 |
+| sonnet 32k / 1k | 1 | 1,445 | 1.29 | 776 | 11,446 | 347 | 5.48 |
+| sonnet 32k / 1k | 2 | 1,526 | 2.58 | 388 | 14,536 | 440 | 5.38 |
+| sonnet 32k / 1k | 4 | 1,614 | 4.82 | 207 | 18,168 | 551 | 5.65 |
+| sonnet 32k / 1k | 8 | 5,140 | 6.79 | 147 | 21,051 | 638 | 5.98 |
+| sonnet 32k / 1k | 16 | 16,665 | 7.05 | 142 | 21,377 | 648 | 5.74 |
+| sonnet 32k / 1k | 32 | 41,367 | 7.00 | 143 | 21,457 | 650 | 5.64 |
+| sonnet 32k / 1k | 64 | 91,399 | 7.02 | 142 | 21,474 | 651 | 5.58 |
+| sonnet 32k / 1k | 96 | 141,632 | 6.99 | 143 | 21,460 | 650 | 5.49 |
+| sonnet 32k / 1k | 128 | 191,731 | 6.96 | 144 | 21,566 | 654 | 5.71 |
+| Spec-Bench | 1 | 26 | 2.18 | 458 | 735 | 438 | 3.27 |
+| Spec-Bench | 32 | 74 | 7.25 | 138 | 6,759 | 3,909 | 2.96 |
+| math reasoning, thinking on | 1 | 26 | 1.80 | 555 | 682 | 524 | 4.06 |
+| math reasoning, thinking on | 8 | 41 | 3.56 | 281 | 2,584 | 1,922 | 3.58 |
 
 ![Total tok/s against tok/s per user, sonnet 1k to 32k input](../../../../docs/assets/hy4_flash/sonnet_pareto_total.png)
 
 ![Output tok/s against tok/s per user, sonnet 1k to 32k input](../../../../docs/assets/hy4_flash/sonnet_pareto_output.png)
 
-`scripts/hy4_flash/sweep_tables.py P128` makes the table and the plot
+`scripts/hy4_flash/sweep_tables.py P128S` makes the table and the plot
 points, and `scripts/hy4_flash/plot_pareto.py` draws the plots. A filled
 marker is on the Pareto front of its input length: no other concurrency of
 that length is faster on both axes.
 
-The KV cache holds 304,128 tokens, enough for about 33 requests of
+The KV cache holds 303,104 tokens, enough for about 33 requests of
 8k / 1k, 17 of 16k / 1k or 9 of 32k / 1k. Past those counts, the other
-requests wait: output tok/s stays at 2,139, 1,182 and 609, and TTFT includes
-the wait. At 1k / 1k c128, the 128 requests of 8 tokens fill each
-1,024-token step, and TTFT rises to 6.2 s.
+requests wait: output tok/s stays at 2,282 to 2,387, 1,250 to 1,289 and
+648 to 654, and TTFT includes the wait. At 1k / 1k c96 and c128, the
+requests' verify rows and the prefill chunks fill each 1,024-token step, and
+TTFT rises to 1.7 s and 5.2 s.
+
+At concurrency 1 the split iHC streams run only in the 1,024-token prefill.
+They cut the median TTFT from 47.6 to 44.6 ms, and the new rounding changes
+the text: 1 of 64 sonnet 1k / 1k outputs stayed the same. The drafter then
+drafts other text. On those 64 prompts it kept 4.86 tokens a step and made
+625 output tok/s, against 5.01 and 646 without the split (commit
+`4b1e5712` with the second path and `TPU_GREEDY_TOP_TOKENS=1`, one server
+start each). The split was slower on 36 of the 64 requests (sign test
+p = 0.38). The table's concurrency-1 row comes from 16 of these prompts.
 
 Steps of 2,048 tokens don't raise the peak. At the default HBM share, the
 rejection sampler's precompile runs out of HBM: one f32 copy of the

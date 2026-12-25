@@ -16,5 +16,5 @@
 # bench_sweep.sh's sonnet rows at concurrency 1 to 128, 4 requests per slot (at least 16).
 . "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
 cd $HY4_KIT
-C="1 2 4 8 16 32 64 128"
+C="${CONCS:-1 2 4 8 16 32 64 96 128}"
 L1="$C" L8="$C" L16="$C" L32="$C" bash bench_sweep.sh $TAG > $RUN/sweep.log 2>&1

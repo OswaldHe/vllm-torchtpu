@@ -14,14 +14,18 @@
 """Speed and hourly margin of a v6e-8 server, from `vllm bench serve` results.
 
 Usage: python3 cost_model.py SWEEP_DIR ISL [chat|agentic]
+       python3 cost_model.py REPLAY_DIR replay
 
 Reads SWEEP_DIR/sonnet_isl{ISL}_c*.json (bench_sweep.sh results) and prints
 two Markdown tables: the speed at each concurrency, and the revenue and
 margin per server-hour when the measured tokens are sold at Hy4-Flash API
 prices. "chat" bills every input token as new input. "agentic" bills input
 in Artificial Analysis's 7:2:1 mix of cache hits, new input and output: 7 of
-every 9 input tokens at the cache-hit price. The server has no prefix cache,
-so it prefills every input token either way.
+every 9 input tokens at the cache-hit price. The sonnet sweeps run with
+prefix caching off, so the server prefills every input token either way.
+"replay" reads REPLAY_DIR/c*.json (dfx/agentic_replay.py results) and bills
+the input tokens the device cache or the host store served at the cache-hit
+price, the rest as new input.
 """
 
 import glob
@@ -73,20 +77,53 @@ def load(sweep_dir, isl):
     return sorted(rows, key=lambda x: x["conc"])
 
 
+def load_replay(replay_dir):
+    rows = []
+    for path in glob.glob(f"{replay_dir}/c[0-9]*.json"):
+        conc = int(re.search(r"c(\d+)\.json$", path).group(1))
+        r = json.load(open(path))
+        rows.append(
+            {
+                "conc": conc,
+                "out": r["output_throughput"],
+                "inp": r["total_token_throughput"] - r["output_throughput"],
+                "ttft": r["median_ttft_ms"],
+                "ttft99": r["p90_ttft_ms"],
+                "user": 1000 / r["median_tpot_ms"],
+                "acc": r.get("spec_decode_acceptance_length"),
+                "done": r["completed"],
+                "sent": r["completed"] + r["failed"],
+                "hit": r["prefix_cache_hit_rate"] + r.get("external_hit_rate", 0),
+            }
+        )
+    return sorted(rows, key=lambda x: x["conc"])
+
+
 def revenue(row, prices, mix):
     new, out, hit = prices
-    inp = new if mix == "chat" else (7 * hit + 2 * new) / 9
+    if mix == "chat":
+        inp = new
+    elif mix == "agentic":
+        inp = (7 * hit + 2 * new) / 9
+    else:
+        inp = row["hit"] * hit + (1 - row["hit"]) * new
     return 3600 * (row["out"] * out + row["inp"] * inp) / 1e6
 
 
 def main():
-    sweep_dir, isl = sys.argv[1], int(sys.argv[2])
-    mix = sys.argv[3] if len(sys.argv) > 3 else "chat"
-    rows = load(sweep_dir, isl)
-    print(f"Speed, sonnet ISL {isl}, from {sweep_dir}:\n")
+    sweep_dir = sys.argv[1]
+    if sys.argv[2] == "replay":
+        mix, tail = "replay", "P90"
+        rows = load_replay(sweep_dir)
+        print(f"Speed, Claude Code replay, from {sweep_dir}:\n")
+    else:
+        isl, tail = int(sys.argv[2]), "P99"
+        mix = sys.argv[3] if len(sys.argv) > 3 else "chat"
+        rows = load(sweep_dir, isl)
+        print(f"Speed, sonnet ISL {isl}, from {sweep_dir}:\n")
     print(
         "| Concurrency | Output tok/s | Input tok/s | Median TTFT ms "
-        "| P99 TTFT ms | Per-user tok/s | Tokens a step | Completed |"
+        f"| {tail} TTFT ms | Per-user tok/s | Tokens a step | Completed |"
     )
     print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
