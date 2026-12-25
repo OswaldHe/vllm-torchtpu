@@ -23,6 +23,7 @@ from vllm_torchtpu.kernels.hy_v4_flash import engram_gather
 from vllm_torchtpu.models.hy_v4_flash.engram import EngramHasher, head_range
 from vllm_torchtpu.models.hy_v4_flash.model import (
     FlashDecoderLayer,
+    engram_gather_parts,
     engram_gather_start,
 )
 
@@ -334,10 +335,11 @@ def test_large_steps_gather_the_rows_instead_of_reducing_the_projection(
         assert (side, calls) == ("local", [("reduce",)])
         width = layer.local_width
     assert rows.shape == (tokens, width)
-    # Either side takes both projections' weights in one order: the traces of
-    # all token counts take the same inputs.
-    norm, weight, bias, full_norm, full_weight, full_bias, indices = weights
+    # Either side takes both projections' weights and the rank's columns in
+    # one order: the traces of all token counts take the same inputs.
+    norm, weight, bias, full_norm, full_weight, full_bias, indices, columns = weights
     assert weight is layer.proj_weight and full_weight is layer.full_proj_weight
+    assert columns is layer.own_columns
     assert torch.equal(bias[0], layer.proj_bias)
     # The bias of the whole projection: on every rank, not only rank 0's.
     assert torch.equal(full_bias[0], layer.full_proj_bias)
@@ -346,6 +348,50 @@ def test_large_steps_gather_the_rows_instead_of_reducing_the_projection(
         layer.total_width,
     )
     assert indices.tolist() == [0, 0, 0, 0]
+
+
+def test_split_streams_reduce_scatter_the_rows_in_their_ranks_columns(monkeypatch):
+    # Rank 1 of 2: its rows in the second half of the columns, zeros in the
+    # first, so the sum over the ranks is every rank's rows side by side.
+    from vllm_torchtpu.models.hy_v4_flash import engram
+
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 1)
+    scattered = []
+
+    def reduce(x):
+        scattered.append(x)
+        return x[: x.shape[0] // 2]
+
+    monkeypatch.setattr(engram.seqpar, "active", lambda: True)
+    monkeypatch.setattr(engram.seqpar, "reduce", reduce)
+    monkeypatch.setattr(engram.seqpar, "take", lambda x: x[: x.shape[0] // 2])
+    layer = engram.FlashEngram(_gather_config(), [5, 9, 3, 7], "engram", tiles=1)
+    projected = []
+
+    def project(rows, *weights):
+        projected.append(rows)
+        return rows.new_zeros(rows.shape[0], weights[1].shape[1])
+
+    layer._gathered_project_op = project
+    layer._update_op = lambda *args: None
+    tokens, width = 256, layer.local_width
+    out = torch.zeros(tokens, 128, dtype=torch.bfloat16)
+    norm = torch.nn.RMSNorm(128, dtype=torch.bfloat16)
+    pending = (out, torch.zeros(tokens, 2), norm)
+    rows = torch.arange(1, tokens * width + 1, dtype=torch.float32).reshape(
+        tokens, width
+    )
+    rows = (rows % 251 + 1).bfloat16()
+    layer.update(
+        torch.zeros(tokens, 256, dtype=torch.bfloat16), pending, rows, out[:, :1]
+    )
+
+    ((full,),) = [scattered]
+    assert full.shape == (tokens, 2 * width)
+    assert torch.equal(full[:, width:], rows) and not full[:, :width].any()
+    ((got,),) = [projected]
+    assert got.shape == (tokens // 2, 2 * width)
 
 
 @pytest.mark.tpu_test
@@ -385,7 +431,8 @@ def test_gathered_projection_matches_the_reduced_one(monkeypatch):
             layer.full_proj_weight.data,
             layer.full_proj_bias.data[None],
         )
-        return op(*(x.to("tpu") for x in args), indices).cpu()
+        columns = layer.own_columns.to("tpu")
+        return op(*(x.to("tpu") for x in args), indices, columns).cpu()
 
     reduced = sum(
         project(
@@ -581,6 +628,24 @@ _DSA_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
 )
 def test_gather_starts_after_the_last_compacting_attention(index, barriers, expected):
     assert engram_gather_start(index, barriers) == expected
+
+
+@pytest.mark.parametrize(
+    "index, barriers, expected",
+    [
+        # After the attention of the layer right before: half the heads from
+        # the input two layers ahead (layer 0's: the step's start).
+        (1, _DSA_LAYERS, [((0, False), slice(0, 1)), ((0, True), slice(1, 2))]),
+        (6, (4, 5), [((4, False), slice(0, 1)), ((5, True), slice(1, 2))]),
+        # A whole layer or more after the barrier: one read.
+        (11, _DSA_LAYERS, [((9, True), slice(0, 2))]),
+        (21, _DSA_LAYERS, [((19, False), slice(0, 2))]),
+        (1, (), [((0, False), slice(0, 2))]),
+    ],
+)
+def test_gather_splits_heads_when_one_mlp_is_left_to_hide_it(index, barriers, expected):
+    assert engram_gather_parts(index, barriers, 2) == expected
+    assert engram_gather_parts(index, barriers, 1)[0][1] == slice(0, 1)
 
 
 def test_layer_hands_the_attention_output_to_after_attention():

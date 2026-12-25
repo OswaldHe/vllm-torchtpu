@@ -278,8 +278,9 @@ def _either_project_op(head_dim: int, gathered: bool):
     """The projection op of a layer that also keeps the whole weights.
 
     Both sides of its token-count branch take this chip's weights, the whole
-    weights and the stacks' indices in one order, so the traces of every
-    token count take the same inputs (`compilation/shape_variants.py`). The
+    weights, the stacks' indices and the layer's `own_columns` (which the
+    ops leave unread) in one order, so the traces of every token count take
+    the same inputs (`compilation/shape_variants.py`). The
     `gathered` op projects every head's rows with the whole weights, in
     `GATHER_BLOCK_TOKENS`-token blocks; the other one this chip's heads' rows
     with its own.
@@ -295,7 +296,9 @@ def _either_project_op(head_dim: int, gathered: bool):
         full_weight: jax.Array,
         full_bias: jax.Array,
         indices: jax.Array,
+        columns: jax.Array,
     ) -> jax.Array:
+        del columns
         if gathered:
             lookup_norm, weight, bias = full_lookup_norm, full_weight, full_bias
         return engram_kernel.engram_project(
@@ -443,6 +446,12 @@ class FlashEngram(nn.Module):
             self.full_proj_weight = param(self.total_width, (hc + 1) * hidden)
             self.full_proj_bias = param(hc + 1, hidden)
             self.full_lookup_norm_weight = param(self.total_width)
+            # 1 in this rank's columns of the gathered rows, as data, so that
+            # every chip compiles the same program (`update`).
+            columns = torch.zeros(1, tp * self.local_width, dtype=torch.bfloat16)
+            first = self.rank * self.local_width
+            columns[:, first : first + self.local_width] = 1
+            self.register_buffer("own_columns", columns, persistent=False)
         self.key_norm_weight = param(hc, hidden)
         self.query_norm_weight = param(hc, hidden)
         self.hc_scale_weight = param(hc, hidden)
@@ -543,8 +552,9 @@ class FlashEngram(nn.Module):
         rows: torch.Tensor,
         live: torch.Tensor,
         after: torch.Tensor | None = None,
+        heads: slice | None = None,
     ) -> torch.Tensor:
-        """`[T, local_heads * head_dim]` table rows of this chip's heads
+        """`[T, heads * head_dim]` table rows of this chip's `heads`
         (zero for tokens that are not `live`).
 
         Args:
@@ -553,14 +563,16 @@ class FlashEngram(nn.Module):
             live: `[T]` bool, the tokens that have buckets.
             after: A tensor the copies start after where the SparseCores
                 make them (`engram_gather.engram_gather`).
+            heads: The local heads to read (default all).
         """
-        tables = self.host_rows()
+        heads = slice(None) if heads is None else heads
+        tables = self.host_rows()[heads]
         # A program reads a tensor from pinned host memory only if the
         # compiler marks it so, which it does for the source of an
         # `ao.reload`: one 4 KiB tile of each table.
         probes = [torch.ops.ao.reload(t[:, :128], t.device) for t in tables]
         return self._gather_op(
-            rows, live, tables, probes, live if after is None else after
+            rows[:, heads], live, tables, probes, live if after is None else after
         )
 
     def forward(
@@ -609,14 +621,25 @@ class FlashEngram(nn.Module):
                 self.full_proj_weight,
                 full_bias,
                 indices,
+                self.own_columns,
             )
             if (
                 rows.shape[0] >= GATHER_TOKENS
                 and shape_variants.can_branch_on_token_count()
             ):
-                rows = tensor_model_parallel_all_gather(rows, dim=-1)
-                # With split streams, only this rank's tokens.
-                proj = self._gathered_project_op(seqpar.take(rows), *weights)
+                if seqpar.active():
+                    # This rank's tokens of every chip's heads: each chip's
+                    # rows in its own columns, zeros in the others, summed
+                    # over the chips by a reduce-scatter, which only adds
+                    # zeros. An all-gather of all the tokens moves the same
+                    # bytes, then the TensorCore spent about 80 us on
+                    # relayout copies before taking this rank's tokens.
+                    columns = weights[-1]
+                    repeats = columns.shape[-1] // rows.shape[1]
+                    rows = seqpar.reduce(rows.repeat(1, repeats) * columns)
+                else:
+                    rows = tensor_model_parallel_all_gather(rows, dim=-1)
+                proj = self._gathered_project_op(rows, *weights)
             else:
                 proj = self._local_project_op(rows, *weights)
                 proj = seqpar.take(tensor_model_parallel_all_reduce(proj))

@@ -321,8 +321,9 @@ class HCPre(nn.Module):
 # A block's output before its RMSNorm, its post gates and that RMSNorm, not
 # yet added to the residual streams.
 Pending = tuple[torch.Tensor, torch.Tensor, RMSNorm]
-# Each Engram layer's table rows read so far (`FlashEngram.gather`), live.
-EngramRows = tuple[list[torch.Tensor], torch.Tensor]
+# Each Engram layer's table rows read so far (`FlashEngram.gather`), one
+# tensor per read in head order, and the live tokens.
+EngramRows = tuple[list[list[torch.Tensor]], torch.Tensor]
 # How many layers before its Engram layer each table-row read starts.
 ENGRAM_GATHER_AHEAD = 2
 
@@ -346,6 +347,26 @@ def engram_gather_start(index: int, barriers: Iterable[int]) -> GatherStart:
     start = max(index - ENGRAM_GATHER_AHEAD, 0)
     last = max((b for b in barriers if start <= b < index), default=None)
     return (start, False) if last is None else (last, True)
+
+
+def engram_gather_parts(
+    index: int, barriers: Iterable[int], heads: int
+) -> list[tuple[GatherStart, slice]]:
+    """Where the SparseCore reads of the Engram in front of layer `index`
+    start, by local head: all at `engram_gather_start`, unless that is after
+    the attention of the layer right before, whose MLP alone is too short to
+    hide them (after layer 0's attention at 96 requests: 140 us against 296
+    us of copies). Then the first half of the heads starts at the input of
+    the layer `ENGRAM_GATHER_AHEAD` before (their copies end before the
+    barrier's SparseCore calls), and the rest after the barrier's attention.
+    """
+    barriers = tuple(barriers)
+    start = engram_gather_start(index, barriers)
+    if start != (index - 1, True) or heads < 2:
+        return [(start, slice(0, heads))]
+    half = heads // 2
+    early = (max(index - ENGRAM_GATHER_AHEAD, 0), False)
+    return [(early, slice(0, half)), (start, slice(half, heads))]
 
 
 def _engram_hash_op(
@@ -1021,8 +1042,12 @@ class FlashDecoderLayer(nn.Module):
             assert pending is not None and self.engram_index is not None
             out, post, out_norm = pending
             rows, live = engram
+            parts = rows[self.engram_index]
             hidden = self.engram_layer(
-                hidden, (out, post, out_norm), rows[self.engram_index], live
+                hidden,
+                (out, post, out_norm),
+                parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1),
+                live,
             )
             pending = None
         hidden, x, post = self.hc_attn_layer.mix(hidden, self.input_layernorm, pending)
@@ -1104,8 +1129,13 @@ class HYV4FlashModel(nn.Module):
         # (`dfly_proposer.py`), or None; set before the first compile.
         self.skipped_draft_token_id: int | None = None
         self._verify_q_len = static_verify_q_len(vllm_config)
-        # The Engram layers whose table rows `forward` reads from each layer.
-        self._engram_gathers: dict[GatherStart, list[FlashDecoderLayer]] = {}
+        # The Engram layers whose table rows `forward` reads from each layer,
+        # with their local heads. Steps that read on the TensorCore, where
+        # XLA places the reads, take the same parts: every trace must read
+        # the tables in one order (`compilation/shape_variants.py`).
+        self._engram_gathers: dict[
+            GatherStart, list[tuple[FlashDecoderLayer, slice]]
+        ] = {}
         compacting = compact_runs(None) > 0
         barriers = [
             idx
@@ -1114,8 +1144,9 @@ class HYV4FlashModel(nn.Module):
         ]
         for idx, layer in enumerate(layers):
             if layer.engram_layer is not None:
-                start = engram_gather_start(idx, barriers)
-                self._engram_gathers.setdefault(start, []).append(layer)
+                heads = layer.engram_layer.table.num_local_heads
+                for start, part in engram_gather_parts(idx, barriers, heads):
+                    self._engram_gathers.setdefault(start, []).append((layer, part))
         # Engram hash inputs, filled by the runner hook (`hooks.py`) before
         # each forward in one host-to-device copy (`EngramStaging`).
         block = engram_hash_kernel.BLOCK
@@ -1194,17 +1225,22 @@ class HYV4FlashModel(nn.Module):
     def _read_engram_rows(
         engram_rows: list[torch.Tensor],
         live: torch.Tensor,
-        rows: list[torch.Tensor],
-        targets: Iterable[FlashDecoderLayer],
-        after: torch.Tensor,
+        rows: list[list[torch.Tensor]],
+        targets: Iterable[tuple[FlashDecoderLayer, slice]],
+        after: torch.Tensor | None,
     ) -> None:
-        """Start the table-row reads of the `targets`' Engram layers after
-        `after`, appending them to `rows` in Engram order."""
-        for target in targets:
+        """Start the table-row reads of the `targets`' Engram layers' heads
+        after `after` (None: once the rows are hashed), adding them to `rows`
+        in Engram order."""
+        for target, heads in targets:
             which = cast(int, target.engram_index)
-            assert which == len(rows), (which, len(rows))
+            if heads.start == 0:
+                assert which == len(rows), (which, len(rows))
+                rows.append([])
             engram = cast(FlashEngram, target.engram_layer)
-            rows.append(engram.gather(engram_rows[which], live, after=after))
+            rows[which].append(
+                engram.gather(engram_rows[which], live, after=after, heads=heads)
+            )
 
     def forward(
         self,
@@ -1224,7 +1260,8 @@ class HYV4FlashModel(nn.Module):
         num_tokens = positions.shape[0]
         split = seqpar.enabled(num_tokens, self.config.hidden_size)
         engram_rows, live = self._engram_inputs(input_ids, num_tokens)
-        rows: list[torch.Tensor] = []
+        rows: list[list[torch.Tensor]] = []
+        gathers = self._engram_gathers
         pending = None
         skipped = self._skipped_draft_rows(input_ids, num_tokens)
         with seqpar.rows(split), token_padding.extra_padding(skipped):
@@ -1232,14 +1269,14 @@ class HYV4FlashModel(nn.Module):
             hidden = seqpar.take(inputs_embeds)
             for index, layer in enumerate(self.layers):
                 # The table rows of the Engram layers `ENGRAM_GATHER_AHEAD`
-                # layers on, from this layer's input or its attention's
-                # output; on the SparseCores their copies overlap the layers
-                # between.
+                # layers on, from this layer's input (the first layer's: once
+                # hashed) or its attention's output; on the SparseCores their
+                # copies overlap the layers between.
                 read = functools.partial(
                     self._read_engram_rows, engram_rows, live, rows
                 )
-                read(self._engram_gathers.get((index, False), ()), hidden)
-                later = self._engram_gathers.get((index, True))
+                read(gathers.get((index, False), ()), hidden if index else None)
+                later = gathers.get((index, True))
                 hidden, pending = layer(
                     positions,
                     hidden,
