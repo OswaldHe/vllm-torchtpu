@@ -155,11 +155,16 @@ def _reference(batch, q_nope, q_pe, sinks, visible, k_scale=1.0):
 
 
 # The decode call's window items span the window in 256 or 128-token DMA
-# chunks (three or five per item); DSA items are page-sized.
-CONFIGS = [{}, {"window_chunk": 128, "decode_bufs": 4, "k_scale": 0.5}]
+# chunks (three or five per item); DSA items are page-sized. A window's
+# prefill blocks read one item in 64 or 32-token pieces, or aligned blocks.
+CONFIGS = [
+    {},
+    {"window_chunk": 128, "decode_bufs": 4, "k_scale": 0.5, "prefill_chunk": 32},
+    {"prefill_chunk": None},
+]
 
 
-@pytest.mark.parametrize("config", CONFIGS, ids=["default", "chunk128"])
+@pytest.mark.parametrize("config", CONFIGS, ids=["default", "chunk128", "blocks"])
 @pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
 def test_mla_matches_reference(dsa, config):
     _check_reference(_Batch(1), dsa, config)
@@ -167,13 +172,27 @@ def test_mla_matches_reference(dsa, config):
 
 # The verify call as `_kernel` (None), and as `_verify_kernel` with one, three
 # and seven KV blocks in flight (more than the windows have).
+@pytest.mark.parametrize("chunk", [None, 32, 64], ids=["blocks", "c32", "c64"])
 @pytest.mark.parametrize("depth", [None, 2, 4, 8])
 @pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
-def test_mla_runs_verify_windows_in_small_query_blocks(dsa, depth):
+def test_mla_runs_verify_windows_in_small_query_blocks(dsa, depth, chunk):
+    if chunk is not None and (dsa or depth is None):
+        pytest.skip("only the two-stage kernel's sliding windows take chunks")
     _check_reference(
         _Batch(3, VERIFY_REQUESTS, verify_end=4),
         dsa,
-        {"verify_bq": 8, "verify_depth": depth},
+        {"verify_bq": 8, "verify_depth": depth, "verify_chunk": chunk},
+    )
+
+
+def test_mla_verify_chunks_past_the_page_table_are_masked():
+    # A window ending 3 tokens before the table's last position: its chunks
+    # run 61 tokens past the request's last page.
+    requests = [(700, 1), (1801, 1), (PAGES_PER_SEQ * PAGE - 3, 6), (6, 6)]
+    _check_reference(
+        _Batch(5, requests, verify_end=4),
+        False,
+        {"verify_bq": 8, "verify_depth": 4, "verify_chunk": 64},
     )
 
 
@@ -207,12 +226,52 @@ def test_mla_verify_pipeline_matches_the_one_stage_kernel_bit_for_bit(dsa):
                 prefill_bkv=PAGE,
                 verify_bq=8,
                 verify_depth=depth,
+                verify_chunk=None,
             )
         )(q_nope, q_pe, nope, rope, *batch.meta, *sinks, words)
 
     one_stage, two_stage = run(None), run(4)
     np.testing.assert_array_equal(
         np.asarray(one_stage.view(jnp.uint16)), np.asarray(two_stage.view(jnp.uint16))
+    )
+
+
+@pytest.mark.parametrize("verify", [False, True], ids=["plain", "verify"])
+@pytest.mark.parametrize("dsa", [False, True], ids=["window", "dsa"])
+def test_mla_fused_call_matches_the_separate_calls_bit_for_bit(dsa, verify):
+    """One call runs each of the separate calls' kernels on its requests."""
+    batch = _Batch(5, VERIFY_REQUESTS, verify_end=4) if verify else _Batch(5, REQUESTS)
+    nope, rope = _write(batch)
+    heads = 4 if dsa else 8
+    rng = batch.rng
+    q_nope = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 512)) * 0.05, jnp.bfloat16
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((NUM_TOKENS, heads, 64)) * 0.05, jnp.bfloat16
+    )
+    words = None
+    if dsa:
+        bits = rng.integers(0, 2**32, (NUM_TOKENS, 1, 128), dtype=np.uint64)
+        words = jnp.asarray(bits.astype(np.uint32).view(np.int32))
+    sinks = _sink_stack(rng.standard_normal(heads).astype(np.float32), rng)
+
+    def run(fused):
+        return jax.jit(
+            lambda *a: mla.hy4_flash_mla(
+                *a,
+                window=None if dsa else 512,
+                sm_scale=SCALE,
+                decode_bkv=PAGE,
+                prefill_bkv=PAGE,
+                verify_bq=8 if verify else None,
+                fused=fused,
+            )
+        )(q_nope, q_pe, nope, rope, *batch.meta, *sinks, words)
+
+    separate, fused = run(False), run(True)
+    np.testing.assert_array_equal(
+        np.asarray(separate.view(jnp.uint16)), np.asarray(fused.view(jnp.uint16))
     )
 
 
@@ -349,24 +408,33 @@ def test_mla_estimates_bound_each_calls_queries_and_reads(dsa):
     nope = jnp.zeros((PAGES, PAGE, 4, 128), jnp.uint8)
     rope = jnp.zeros((PAGES, PAGE // 4, 4, 128), jnp.uint8)
     words = jnp.zeros((NUM_TOKENS, 1, 128), jnp.int32) if dsa else None
-    got = kernel_cost_estimates(
-        lambda *a: mla.hy4_flash_mla(
-            *a,
-            window=None if dsa else 512,
-            sm_scale=SCALE,
-            decode_bkv=PAGE,
-            prefill_bkv=PAGE,
-        ),
-        q_nope,
-        q_pe,
-        nope,
-        rope,
-        *_Batch(1).meta,
-        *_sink_stack(np.zeros(heads, np.float32), rng),
-        words,
-    )
+
+    def estimates(fused):
+        return kernel_cost_estimates(
+            lambda *a: mla.hy4_flash_mla(
+                *a,
+                window=None if dsa else 512,
+                sm_scale=SCALE,
+                decode_bkv=PAGE,
+                prefill_bkv=PAGE,
+                fused=fused,
+            ),
+            q_nope,
+            q_pe,
+            nope,
+            rope,
+            *_Batch(1).meta,
+            *_sink_stack(np.zeros(heads, np.float32), rng),
+            words,
+        )
+
+    got = estimates(False)
     (decode,) = (v for k, v in got.items() if k.startswith("hy4_flash_mla_decode"))
     (prefill,) = (v for k, v in got.items() if k.startswith("hy4_flash_mla-"))
+    # The fused call estimates the separate calls' sum.
+    (fused,) = estimates(True).values()
+    for key in ("flops", "transcendentals", "bytes_accessed"):
+        assert fused[key] == decode[key] + prefill[key]
     # A decode query per request slot; the other tokens in blocks of 128.
     decodes, prefills, blocks = (
         SLOTS,
@@ -403,6 +471,7 @@ def test_mla_verify_estimate_bounds_its_queries_by_the_window():
             decode_bkv=PAGE,
             prefill_bkv=PAGE,
             verify_bq=8,
+            fused=False,
         ),
         q_nope,
         q_pe,

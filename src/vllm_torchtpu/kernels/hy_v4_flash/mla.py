@@ -137,6 +137,40 @@ def _cdiv(a, b):
     return div(a + b - 1, b)
 
 
+def _window_bkv(window: int, bq: int, chunk: int) -> int:
+    """Keys of a sliding-window item of `bq` queries read in `chunk`-token
+    pieces from the piece holding its first key: the window, the block and
+    up to `chunk - 1` keys before the window."""
+    return chunk * (_cdiv(window + bq - 1, chunk) + 1)
+
+
+def _kv_copies(copy, refs, tables, row0, pages, page_size, start, bkv, chunk):
+    """The copies of KV positions `start .. start + bkv` of the request whose
+    `pages` page table entries start at `tables[row0]`: one block within a
+    page, or with `chunk` pieces of that many tokens, where a piece past the
+    table's end reads the request's last page (its keys are masked).
+    `refs`: the flat u32 caches, the VMEM slot's two buffers and their
+    semaphores."""
+    nope_flat, rope_flat, kvn, kvr, sem_n, sem_r = refs
+    size = bkv if chunk is None else chunk
+    copies = []
+    for at in range(0, bkv, size):
+        pos = start + at
+        index = div(pos, page_size)
+        if chunk is not None:
+            index = jnp.minimum(index, pages - 1)
+        row = tables[row0 + index] * page_size + mod(pos, page_size)
+        copies += [
+            copy(nope_flat.at[pl.ds(row, size)], kvn.at[pl.ds(at, size)], sem_n),
+            copy(
+                rope_flat.at[pl.ds(div(row, GROUP), size // GROUP)],
+                kvr.at[pl.ds(at // GROUP, size // GROUP)],
+                sem_r,
+            ),
+        ]
+    return copies
+
+
 def _sink_pattern(sinks_ref, col, heads, rows):
     """`[rows, 128]` f32 with row `r` holding sink `r % heads`, from column
     `col` of the SMEM stack of the layers' sinks: `heads` divides 8 or 8
@@ -189,9 +223,12 @@ def _kernel(
     k_scale: float,
     use_words: bool,
     zero_tail: bool,
+    chunk: int | None = None,
 ):
     """The requests `first..end` of `segment_ref`, then, with `zero_tail`,
-    zeros in the rows past the scheduled tokens."""
+    zeros in the rows past the scheduled tokens. A query block reads its KV
+    blocks, or with `chunk` (sliding windows) one item: `bkv` keys from the
+    chunk holding its window's first, in `chunk`-token pieces."""
     del out_in_hbm
     num_pages, page_size = nope_hbm.shape[:2]
     num_seqs = seq_lens_ref.shape[0]
@@ -204,6 +241,8 @@ def _kernel(
     rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
 
     first, end = segment_ref[0], segment_ref[1]
+    # Keys from item `j` of a query block on: block `j`, or chunk `j`.
+    stride = bkv if chunk is None else chunk
 
     def info(s, b):
         q_start, q_end = cu_q_ref[s], cu_q_ref[s + 1]
@@ -213,6 +252,8 @@ def _kernel(
         kv_len = seq_lens_ref[s]
         p0 = kv_len - q_len + b * bq
         lo = 0 if window is None else jnp.maximum(p0 - window + 1, 0)
+        if chunk is not None:
+            return q0, nq, p0, kv_len, div(lo, chunk), div(lo, chunk) + 1
         j_lo = div(lo, bkv)
         j_hi = div(p0 + nq - 1, bkv) + 1
         return q0, nq, p0, kv_len, j_lo, j_hi
@@ -224,16 +265,18 @@ def _kernel(
         return pltpu.make_async_copy(src, dst, sem)
 
     def kv_copies(s, j, slot):
-        start = j * bkv
-        page = block_tables_ref[s * pages_per_seq + div(start, page_size)]
-        row = page * page_size + mod(start, page_size)
-        return (
-            copy(nope_flat.at[pl.ds(row, bkv)], kvn_buf.at[slot], sems.at[0, slot]),
-            copy(
-                rope_flat.at[pl.ds(div(row, GROUP), bkv // GROUP)],
-                kvr_buf.at[slot],
-                sems.at[1, slot],
-            ),
+        refs = (nope_flat, rope_flat, kvn_buf.at[slot], kvr_buf.at[slot])
+        refs += (sems.at[0, slot], sems.at[1, slot])
+        return _kv_copies(
+            copy,
+            refs,
+            block_tables_ref,
+            s * pages_per_seq,
+            pages_per_seq,
+            page_size,
+            j * stride,
+            bkv,
+            chunk,
         )
 
     def kv_waits(slot):
@@ -349,7 +392,7 @@ def _kernel(
                 s *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
 
                 col = raw_key_order(lax.broadcasted_iota(jnp.int32, (bq, bkv), 1), bkv)
-                key_row = j * bkv + col
+                key_row = j * stride + col
                 mask = key_row <= position
                 if window is not None:
                     mask &= key_row > position - window
@@ -480,9 +523,12 @@ def _verify_kernel(
     sm_scale: float,
     k_scale: float,
     use_words: bool,
+    chunk: int | None = None,
 ):
     """`_kernel` for verify windows (each request one query block), as a
-    flat list of items, one per KV block of a request, in two stages: an
+    flat list of items, one per KV block of a request (with `chunk`, a
+    sliding window's one item: `bkv` keys from the chunk holding the
+    window's first, copied in `chunk`-token pieces), in two stages: an
     item's scores (key decode, `q k`, mask), then its softmax update and
     `p v`. A step runs the scores of item `i + 1` and the update of item
     `i`, which do not depend on each other, so the MXU work of one overlaps
@@ -501,12 +547,17 @@ def _verify_kernel(
     rope_flat = rope_hbm.reshape(num_pages * page_size, 128).bitcast(jnp.uint32)
     first, end = segment_ref[0], segment_ref[1]
 
+    # Keys from item `j` of a request on: block `j`, or chunk `j`.
+    stride = bkv if chunk is None else chunk
+
     def info(s):
         q0 = cu_q_ref[s]
         nq = cu_q_ref[s + 1] - q0
         kv_len = seq_lens_ref[s]
         p0 = kv_len - nq
         lo = 0 if window is None else jnp.maximum(p0 - window + 1, 0)
+        if chunk is not None:
+            return q0, nq, p0, div(lo, chunk), div(lo, chunk) + 1
         return q0, nq, p0, div(lo, bkv), div(kv_len - 1, bkv) + 1
 
     def next_item(s, j):
@@ -518,16 +569,18 @@ def _verify_kernel(
         return pltpu.make_async_copy(src, dst, sem)
 
     def kv_copies(s, j, slot):
-        start = j * bkv
-        page = block_tables_ref[s * pages_per_seq + div(start, page_size)]
-        row = page * page_size + mod(start, page_size)
-        return (
-            copy(nope_flat.at[pl.ds(row, bkv)], kvn_buf.at[slot], sems.at[0, slot]),
-            copy(
-                rope_flat.at[pl.ds(div(row, GROUP), bkv // GROUP)],
-                kvr_buf.at[slot],
-                sems.at[1, slot],
-            ),
+        refs = (nope_flat, rope_flat, kvn_buf.at[slot], kvr_buf.at[slot])
+        refs += (sems.at[0, slot], sems.at[1, slot])
+        return _kv_copies(
+            copy,
+            refs,
+            block_tables_ref,
+            s * pages_per_seq,
+            pages_per_seq,
+            page_size,
+            j * stride,
+            bkv,
+            chunk,
         )
 
     def kv_waits(slot):
@@ -601,7 +654,7 @@ def _verify_kernel(
         token = lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
         position = p0 + token
         col = raw_key_order(lax.broadcasted_iota(jnp.int32, (bq, bkv), 1), bkv)
-        key_row = j * bkv + col
+        key_row = j * stride + col
         mask = key_row <= position
         if window is not None:
             mask &= key_row > position - window
@@ -1059,18 +1112,13 @@ def _context(cache_nope, block_tables, num_seqs, words, use_words) -> int:
     return context
 
 
-def _decode_call(
+def _decode_parts(
     q_nope,
-    q_pe,
     cache_nope,
     cache_rope,
     words,
-    sinks,
-    sink_col,
     seq_lens,
     block_tables,
-    cu_q,
-    segment,
     *,
     bkv: int,
     window_chunk: int,
@@ -1078,8 +1126,9 @@ def _decode_call(
     window: int | None,
     sm_scale: float,
     k_scale: float,
-    vmem_limit_bytes: int | None,
 ):
+    """`_decode_kernel` with its static arguments, its scratch, its cost
+    estimate and its name."""
     num_tokens, heads, _ = q_nope.shape
     num_seqs = seq_lens.shape[0]
     page_size = cache_nope.shape[1]
@@ -1118,8 +1167,6 @@ def _decode_call(
         cache_rope,
         words if use_words else None,
     )
-    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     kernel = functools.partial(
         _decode_kernel,
         bkv=bkv,
@@ -1129,7 +1176,62 @@ def _decode_call(
         k_scale=k_scale,
         use_words=use_words,
     )
+    scratch = [
+        pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
+        pltpu.VMEM((q_rows, heads, ROPE_LANES), jnp.bfloat16),
+        pltpu.VMEM((q_rows, 1, width) if use_words else (1, 1, 128), jnp.int32),
+        pltpu.VMEM((num_bufs, bkv, 128), jnp.uint32),
+        pltpu.VMEM((num_bufs, bkv // GROUP, 128), jnp.uint32),
+        pltpu.VMEM((2, 1, heads, LATENT), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((2, num_bufs)),
+        pltpu.SemaphoreType.DMA((5,)),
+        pltpu.SMEM((3, q_rows * blocks), jnp.int32),
+        pltpu.SMEM((1,), jnp.int32),
+        pltpu.VMEM((heads, 128), jnp.float32),
+        pltpu.VMEM((heads, 128), jnp.float32),
+        pltpu.VMEM((heads, LATENT), jnp.float32),
+    ]
     name = f"hy4_flash_mla_decode-{'swa' if window else 'dsa'}-bkv{bkv}-h{heads}"
+    return kernel, scratch, cost, name
+
+
+def _decode_call(
+    q_nope,
+    q_pe,
+    cache_nope,
+    cache_rope,
+    words,
+    sinks,
+    sink_col,
+    seq_lens,
+    block_tables,
+    cu_q,
+    segment,
+    *,
+    bkv: int,
+    window_chunk: int,
+    num_bufs: int,
+    window: int | None,
+    sm_scale: float,
+    k_scale: float,
+    vmem_limit_bytes: int | None,
+):
+    kernel, scratch, cost, name = _decode_parts(
+        q_nope,
+        cache_nope,
+        cache_rope,
+        words,
+        seq_lens,
+        block_tables,
+        bkv=bkv,
+        window_chunk=window_chunk,
+        num_bufs=num_bufs,
+        window=window,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+    )
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1137,21 +1239,7 @@ def _decode_call(
             grid=(1,),
             in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem],
             out_specs=hbm,
-            scratch_shapes=[
-                pltpu.VMEM((q_rows, heads, LATENT), jnp.bfloat16),
-                pltpu.VMEM((q_rows, heads, ROPE_LANES), jnp.bfloat16),
-                pltpu.VMEM((q_rows, 1, width) if use_words else (1, 1, 128), jnp.int32),
-                pltpu.VMEM((num_bufs, bkv, 128), jnp.uint32),
-                pltpu.VMEM((num_bufs, bkv // GROUP, 128), jnp.uint32),
-                pltpu.VMEM((2, 1, heads, LATENT), jnp.bfloat16),
-                pltpu.SemaphoreType.DMA((2, num_bufs)),
-                pltpu.SemaphoreType.DMA((5,)),
-                pltpu.SMEM((3, q_rows * blocks), jnp.int32),
-                pltpu.SMEM((1,), jnp.int32),
-                pltpu.VMEM((heads, 128), jnp.float32),
-                pltpu.VMEM((heads, 128), jnp.float32),
-                pltpu.VMEM((heads, LATENT), jnp.float32),
-            ],
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16),
         cost_estimate=cost,
@@ -1175,36 +1263,38 @@ def _decode_call(
     )
 
 
-def _call(
+def _call_parts(
     q_nope,
-    q_pe,
     cache_nope,
     cache_rope,
     words,
-    sinks,
-    sink_col,
-    out,
     seq_lens,
     block_tables,
-    cu_q,
-    segment,
     *,
     bq: int,
     bkv: int,
     window: int | None,
     sm_scale: float,
     k_scale: float,
-    vmem_limit_bytes: int | None,
     zero_tail: bool = True,
     max_q_len: int | None = None,
     verify_depth: int | None = None,
+    window_chunk: int | None = None,
 ):
-    """One `pallas_call` over the requests of `segment`: `_kernel`, or with
-    `verify_depth` (verify windows of at most `bq` queries, no `zero_tail`)
-    `_verify_kernel` with that many KV blocks in VMEM."""
+    """`_kernel`, or with `verify_depth` (verify windows of at most `bq`
+    queries, no `zero_tail`) `_verify_kernel` with that many KV blocks in
+    VMEM, where with `window_chunk` a sliding window's query block reads one
+    item of keys (their `chunk`): the kernel with its static arguments, its
+    scratch, its cost estimate and its name."""
     _, heads, _ = q_nope.shape
     page_size = cache_nope.shape[1]
-    if page_size % bkv or bkv % TOKENS_PER_WORD:
+    chunk = None
+    if window is not None and window_chunk:
+        chunk = window_chunk
+        if page_size % chunk or chunk % 32:
+            raise ValueError(f"window chunk {chunk} must divide the page, % 32")
+        bkv = _window_bkv(window, bq, chunk)
+    elif page_size % bkv or bkv % TOKENS_PER_WORD:
         raise ValueError(
             f"bkv {bkv} must divide the page ({page_size}) and be a multiple of 128"
         )
@@ -1233,8 +1323,6 @@ def _call(
         cache_rope,
         words if use_words else None,
     )
-    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     common = dict(
         bq=bq,
         bkv=bkv,
@@ -1246,20 +1334,83 @@ def _call(
     depth = 2 if verify_depth is None else verify_depth
     staged = []
     if verify_depth is None:
-        kernel = functools.partial(_kernel, zero_tail=zero_tail, **common)
+        kernel = functools.partial(_kernel, zero_tail=zero_tail, chunk=chunk, **common)
         state = 8
     else:
         if zero_tail or max_q_len is None or max_q_len > bq:
             raise ValueError("verify_depth needs windows of at most bq queries")
         if depth < 2 or depth & (depth - 1):
             raise ValueError(f"verify_depth {depth} must be a power of two from 2")
-        kernel = functools.partial(_verify_kernel, **common)
+        kernel = functools.partial(_verify_kernel, chunk=chunk, **common)
         staged = [
             [pltpu.VMEM((rows, bkv), jnp.float32)] * 2,
             [pltpu.VMEM((bkv, LATENT), jnp.bfloat16)] * 2,
         ]
         state = 16
+    scratch = [
+        pltpu.VMEM((depth, bq, heads, LATENT), jnp.bfloat16),
+        pltpu.VMEM((depth, bq, heads, ROPE_LANES), jnp.bfloat16),
+        pltpu.VMEM((depth, bq, 1, width if use_words else 128), jnp.int32),
+        pltpu.VMEM((depth, bkv, 128), jnp.uint32),
+        pltpu.VMEM((depth, bkv // GROUP, 128), jnp.uint32),
+        pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
+        *staged,
+        pltpu.SemaphoreType.DMA((6, depth)),
+        pltpu.SMEM((state,), jnp.int32),
+        pltpu.VMEM((rows, 128), jnp.float32),
+        pltpu.VMEM((rows, 128), jnp.float32),
+        pltpu.VMEM((rows, LATENT), jnp.float32),
+        pltpu.VMEM((rows, 128), jnp.float32),
+    ]
     name = f"hy4_flash_mla-{'swa' if window else 'dsa'}-bq{bq}-bkv{bkv}-h{heads}"
+    return kernel, scratch, cost, name
+
+
+def _call(
+    q_nope,
+    q_pe,
+    cache_nope,
+    cache_rope,
+    words,
+    sinks,
+    sink_col,
+    out,
+    seq_lens,
+    block_tables,
+    cu_q,
+    segment,
+    *,
+    bq: int,
+    bkv: int,
+    window: int | None,
+    sm_scale: float,
+    k_scale: float,
+    vmem_limit_bytes: int | None,
+    zero_tail: bool = True,
+    max_q_len: int | None = None,
+    verify_depth: int | None = None,
+    window_chunk: int | None = None,
+):
+    """One `pallas_call` over the requests of `segment` (`_call_parts`)."""
+    kernel, scratch, cost, name = _call_parts(
+        q_nope,
+        cache_nope,
+        cache_rope,
+        words,
+        seq_lens,
+        block_tables,
+        bq=bq,
+        bkv=bkv,
+        window=window,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        zero_tail=zero_tail,
+        max_q_len=max_q_len,
+        verify_depth=verify_depth,
+        window_chunk=window_chunk,
+    )
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1267,21 +1418,7 @@ def _call(
             grid=(1,),
             in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem, hbm],
             out_specs=hbm,
-            scratch_shapes=[
-                pltpu.VMEM((depth, bq, heads, LATENT), jnp.bfloat16),
-                pltpu.VMEM((depth, bq, heads, ROPE_LANES), jnp.bfloat16),
-                pltpu.VMEM((depth, bq, 1, width if use_words else 128), jnp.int32),
-                pltpu.VMEM((depth, bkv, 128), jnp.uint32),
-                pltpu.VMEM((depth, bkv // GROUP, 128), jnp.uint32),
-                pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
-                *staged,
-                pltpu.SemaphoreType.DMA((6, depth)),
-                pltpu.SMEM((state,), jnp.int32),
-                pltpu.VMEM((rows, 128), jnp.float32),
-                pltpu.VMEM((rows, 128), jnp.float32),
-                pltpu.VMEM((rows, LATENT), jnp.float32),
-                pltpu.VMEM((rows, 128), jnp.float32),
-            ],
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
         input_output_aliases={11: 0},
@@ -1304,6 +1441,105 @@ def _call(
         sinks.astype(jnp.float32),
         sink_col,
         out,
+    )
+
+
+def _fused_kernel(
+    seq_lens_ref, block_tables_ref, cu_q_ref, dist_ref, *refs, phases, inputs
+):
+    """The phases' kernels one after another in one call: each `(kernel,
+    scratch count, first, end, takes out_in)` attends the requests from
+    `dist_ref[first]` (0 for None) to `dist_ref[end]`, writing its rows of
+    the one output."""
+    ins, out_hbm = refs[:inputs], refs[inputs]
+    segments = refs[inputs + 1 : inputs + 1 + len(phases)]
+    scratch = refs[inputs + 1 + len(phases) :]
+    at = 0
+    for (kernel, count, first, end, out_in), segment in zip(phases, segments):
+        segment[0] = jnp.int32(0) if first is None else dist_ref[first]
+        segment[1] = dist_ref[end]
+        args = (seq_lens_ref, block_tables_ref, cu_q_ref, segment, *ins)
+        if out_in:
+            args += (None,)
+        kernel(*args, out_hbm, *scratch[at : at + count])
+        at += count
+
+
+def _fused_call(
+    args,
+    meta,
+    distribution,
+    decode_kw,
+    verify_kw,
+    prefill_kw,
+    *,
+    prefill_first: int,
+    window: int | None,
+    sm_scale: float,
+    k_scale: float,
+    vmem_limit_bytes: int | None,
+):
+    """The decode call, the verify call if `verify_kw` and the prefill call
+    as one `pallas_call` (`_fused_kernel`): each call costs a launch and a
+    copy of the page table into SMEM, 2 to 3 us on a v6e even with no
+    requests, and a one-request step runs about 80 such calls."""
+    q_nope, q_pe, cache_nope, cache_rope, words, sinks, sink_col = args
+    seq_lens, block_tables, cu_q = meta
+    statics = dict(window=window, sm_scale=sm_scale, k_scale=k_scale)
+    kv = (q_nope, cache_nope, cache_rope, words, seq_lens, block_tables)
+    # Each phase's (kernel, scratch, cost, name), first and end entries of the
+    # distribution, and whether its kernel takes `out_in`.
+    Parts = tuple[Callable[..., None], list, pl.CostEstimate, str]
+    parts: list[tuple[Parts, int | None, int, bool]] = [
+        (_decode_parts(*kv, **decode_kw, **statics), None, 0, False)
+    ]
+    if verify_kw is not None:
+        parts.append((_call_parts(*kv, **verify_kw, **statics), 0, 1, True))
+    parts.append((_call_parts(*kv, **prefill_kw, **statics), prefill_first, 2, True))
+    phases, scratch, costs = [], [], []
+    for (kernel, phase_scratch, cost, _), first, end, out_in in parts:
+        phases.append((kernel, len(phase_scratch), first, end, out_in))
+        scratch.extend(phase_scratch)
+        costs.append(cost)
+    cost = estimate(
+        flops=sum(c.flops for c in costs),
+        transcendentals=sum(c.transcendentals for c in costs),
+        bytes_accessed=sum(c.bytes_accessed for c in costs),
+    )
+    heads = q_nope.shape[1]
+    name = f"hy4_flash_mla_fused-{'swa' if window else 'dsa'}-h{heads}"
+    if verify_kw is not None:
+        name += f"-v{verify_kw['bq']}"
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    return pl.pallas_call(
+        functools.partial(_fused_kernel, phases=tuple(phases), inputs=len(args)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(1,),
+            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem],
+            out_specs=hbm,
+            scratch_shapes=[pltpu.SMEM((2,), jnp.int32) for _ in phases] + scratch,
+        ),
+        out_shape=jax.ShapeDtypeStruct(q_nope.shape, jnp.bfloat16),
+        cost_estimate=cost,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem_limit_bytes,
+        ),
+        name=name,
+    )(
+        seq_lens,
+        block_tables,
+        cu_q,
+        distribution.astype(jnp.int32),
+        q_nope,
+        q_pe,
+        cache_nope,
+        cache_rope,
+        words,
+        sinks.astype(jnp.float32),
+        sink_col,
     )
 
 
@@ -1332,6 +1568,9 @@ def hy4_flash_mla(
     compact_verify: Callable[[Callable[..., jax.Array], jax.Array], jax.Array]
     | None = None,
     verify_depth: int | None = 4,
+    verify_chunk: int | None = 64,
+    prefill_chunk: int | None = 64,
+    fused: bool = True,
 ) -> jax.Array:
     """Latent MLA attention with sinks over the paged caches.
 
@@ -1371,6 +1610,12 @@ def hy4_flash_mla(
         verify_depth: KV blocks of the verify call in VMEM (a power of two:
             `verify_depth - 1` in flight) for its two-stage pipeline
             (`_verify_kernel`), or None to run the windows as `_kernel`.
+        verify_chunk, prefill_chunk: A sliding-window verify window or
+            prefill block reads its keys as one item in pieces of this many
+            tokens, or with None as the aligned `prefill_bkv` blocks it spans
+            (2 of 512 for a window of 8 queries, 2 or 3 for 128).
+        fused: run the calls as one (`_fused_call`); a compacted verify call
+            stays its own, after it.
 
     Returns:
         `[T, H, 512]` bf16; rows past the scheduled tokens are zero.
@@ -1392,15 +1637,42 @@ def hy4_flash_mla(
     assert sink_col.shape == (1,) and sink_col.dtype == jnp.int32, sink_col
     args = (q_nope, q_pe, cache_nope, cache_rope, words, sinks, sink_col)
     meta = (seq_lens, block_tables, query_start_loc)
-    out = _decode_call(
-        *args,
-        *meta,
-        jnp.stack([jnp.int32(0), decode_end]).astype(jnp.int32),
+    decode_kw = dict(
         bkv=min(decode_bkv, cache_nope.shape[1]),
         window_chunk=min(window_chunk, cache_nope.shape[1]),
         num_bufs=decode_bufs,
-        **common,
     )
+    if fused:
+        verify_kw = None
+        if verify_bq is not None and compact_verify is None:
+            verify_kw = dict(
+                bq=verify_bq,
+                bkv=prefill_bkv,
+                zero_tail=False,
+                max_q_len=verify_bq,
+                verify_depth=verify_depth,
+                window_chunk=verify_chunk,
+            )
+        out = _fused_call(
+            args,
+            meta,
+            distribution,
+            decode_kw,
+            verify_kw,
+            dict(bq=prefill_bq, bkv=prefill_bkv, window_chunk=prefill_chunk),
+            prefill_first=0 if verify_bq is None else 1,
+            **common,
+        )
+        if verify_bq is None or compact_verify is None:
+            return out
+    else:
+        out = _decode_call(
+            *args,
+            *meta,
+            jnp.stack([jnp.int32(0), decode_end]).astype(jnp.int32),
+            **decode_kw,
+            **common,
+        )
     prefill_start = decode_end
     if verify_bq is not None:
         prefill_start = distribution[1]
@@ -1416,6 +1688,7 @@ def hy4_flash_mla(
             zero_tail=False,
             max_q_len=verify_bq,
             verify_depth=verify_depth,
+            window_chunk=verify_chunk,
             **common,
         )
         windows = jnp.stack([decode_end, prefill_start]).astype(jnp.int32)
@@ -1439,6 +1712,8 @@ def hy4_flash_mla(
         else:
             assert window is None, "only DSA layers select groups to compact"
             out = compact_verify(run, out)
+        if fused:
+            return out
     return _call(
         *args,
         out,
@@ -1446,5 +1721,6 @@ def hy4_flash_mla(
         jnp.stack([prefill_start, distribution[2]]).astype(jnp.int32),
         bq=prefill_bq,
         bkv=prefill_bkv,
+        window_chunk=prefill_chunk,
         **common,
     )
