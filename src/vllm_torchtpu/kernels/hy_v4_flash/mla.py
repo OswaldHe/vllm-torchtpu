@@ -442,7 +442,9 @@ def _kernel(
 
                 m_prev = m_ref[:, :1]
                 m_new = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
-                p = jnp.where(s == MASK_VALUE, 0.0, jnp.exp(s - m_new))
+                # A masked score's term is exp(MASK_VALUE - m_new), 0 once
+                # the row has seen a key; before that, alpha = 0 erases it.
+                p = jnp.exp(s - m_new)
                 alpha = jnp.exp(m_prev - m_new)
                 # Lane 0 only: the readers take `[:, :1]`, and a broadcast
                 # store of every lane cost a fifth of the block.
@@ -722,7 +724,7 @@ def _verify_kernel(
         s_ = s_bufs[par][...]
         m_prev = jnp.where(fresh, MASK_VALUE, m_ref[:, :1])
         m_new = jnp.maximum(m_prev, jnp.max(s_, axis=1, keepdims=True))
-        p = jnp.where(s_ == MASK_VALUE, 0.0, jnp.exp(s_ - m_new))
+        p = jnp.exp(s_ - m_new)  # As `_kernel`: alpha erases masked terms.
         alpha = jnp.exp(m_prev - m_new)
         l_prev = jnp.where(fresh, 0.0, l_ref[:, :1])
         # Lane 0 only, as `_kernel`.
@@ -1011,7 +1013,9 @@ def _decode_kernel(
                 mask &= ((value >> div(mod(col, TOKENS_PER_WORD), GROUP)) & 1) == 1
             s_ = jnp.where(mask, s_, MASK_VALUE)
             m = jnp.max(s_, axis=1, keepdims=True)
-            p = jnp.where(s_ == MASK_VALUE, 0.0, jnp.exp(s_ - m))
+            # An item without keys for a row sums its masked terms; the merge
+            # scales them by exp(MASK_VALUE - m) = 0.
+            p = jnp.exp(s_ - m)
             acc = jnp.einsum(
                 "nm,md->nd",
                 (p * 2.0**PRE_SHIFT).astype(jnp.bfloat16),
