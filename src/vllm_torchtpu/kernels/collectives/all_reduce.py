@@ -930,6 +930,201 @@ def reduce_scatter_ring_shard(
     )
 
 
+def _produce_scatter_kernel(
+    *refs, load, prepare, finish, operands, scratch, axis_name, n, ring, layout, group
+):
+    ins = refs[:operands]
+    o_hbm = refs[operands]
+    work = refs[operands + 1 : operands + 1 + scratch]
+    first, cur, recv, acc, recv_sems, send_sems, local_sems = refs[
+        operands + 1 + scratch :
+    ]
+    _, _, piece_h, piece_w, pieces = layout
+    block_h = first.shape[0] // (2 * group)
+    me = lax.axis_index(axis_name)
+    pos = _lookup(me, tuple(ring.index(device) for device in range(n)))
+    right = _lookup(pos, tuple(ring[(k + 1) % n] for k in range(n)))
+    left = _lookup(pos, tuple(ring[(k - 1) % n] for k in range(n)))
+    peers = (right, left)
+
+    def starts(j):
+        """The first rows of the blocks that production `j` computes: for
+        each of its `group` steps `s`, the two blocks (one per direction)
+        whose sums the reduce-scatter adds this device's part to at step
+        `s - 1` (step 0's are the first hop's), as `_ring_kernel`'s `rs`."""
+        return tuple(
+            (d * n + lax.rem(pos + (-s if d == 0 else s) % n, n)) * block_h
+            for s in range(j * group, (j + 1) * group)
+            for d in (0, 1)
+        )
+
+    def part(ref, d, k, i=0):
+        """Piece `k` of direction `d`'s block of a production's `i`-th step,
+        in a buffer holding its blocks in `starts` order."""
+        row, col = (2 * i + d) * block_h, 0
+        if piece_h != block_h:
+            row += k * piece_h
+        else:
+            col = k * piece_w
+        return ref.at[pl.ds(row, piece_h), pl.ds(col, piece_w)]
+
+    def remote(src, dst, d, s, k):
+        return pltpu.make_async_remote_copy(
+            src_ref=src,
+            dst_ref=dst,
+            send_sem=send_sems.at[d],
+            recv_sem=recv_sems.at[d, s, k],
+            device_id=(peers[d],),
+            device_id_type=_MESH,
+        )
+
+    # Production `j` writes the blocks of steps `j * group` to
+    # `(j + 1) * group - 1`: into `first` for the first, which holds the
+    # first hop's blocks, sent from there while the later steps run, and
+    # into `cur` after. Its `finish` runs in the step that first adds its
+    # blocks, and with `group` above 1 its `prepare` in the step after the
+    # previous production's `finish`, so the steps between hold half of a
+    # production each. Its inputs load right after the previous `prepare`.
+    productions = n // group
+
+    def begin(j):
+        prepare(*ins, *work, starts=starts(j), slot=j % 2)
+        if j + 1 < productions:
+            load(*ins, *work, starts=starts(j + 1), slot=(j + 1) % 2)
+
+    load(*ins, *work, starts=starts(0), slot=0)
+    begin(0)
+    finish(*ins, *work, slot=0, out=first)
+    util.local_barrier(left, right, double_barrier=True)
+    for d in (0, 1):
+        for k in range(pieces):
+            remote(part(first, d, k), recv.at[d, 0, k], d, 0, k).start()
+    for s in range(n - 1):
+        j, i = divmod(s + 1, group)
+        if i == 0:
+            if group == 1:
+                begin(j)
+            finish(*ins, *work, slot=j % 2, out=cur)
+        elif i == 1 and j + 1 < productions:
+            begin(j + 1)
+        mine = first if j == 0 else cur
+        for k in range(pieces):
+            for d in (0, 1):
+                remote(recv.at[d, s, k], recv.at[d, s, k], d, s, k).wait_recv()
+                own = part(mine, d, k, i)[...].astype(jnp.float32)
+                total = recv[d, s, k].astype(jnp.float32) + own
+                acc[d, s, k] = total.astype(acc.dtype)
+                if s < n - 2:
+                    remote(acc.at[d, s, k], recv.at[d, s + 1, k], d, s + 1, k).start()
+                else:
+                    pltpu.make_async_copy(
+                        acc.at[d, s, k], part(o_hbm, d, k), local_sems.at[d]
+                    ).start()
+    for d in (0, 1):
+        for k in range(pieces):
+            pltpu.make_async_copy(
+                acc.at[d, n - 2, k], part(o_hbm, d, k), local_sems.at[d]
+            ).wait()
+            for s in range(n - 1):
+                recv_d = recv.at[d, s, k]
+                remote(recv_d, recv_d, d, s, k).wait_send()
+
+
+def produce_reduce_scatter_ring_shard(
+    load: Callable[..., None],
+    prepare: Callable[..., None],
+    finish: Callable[..., None],
+    operands: Sequence[jax.Array],
+    in_specs: Sequence[Any],
+    out: jax.ShapeDtypeStruct,
+    *,
+    axis_name: str,
+    num_devices: int,
+    ring: tuple[int, ...],
+    collective_id: int,
+    cost_estimate: pl.CostEstimate,
+    name: str,
+    group: int = 1,
+    scratch_shapes: Sequence[Any] = (),
+    vmem_limit_bytes: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: `reduce_scatter_ring_shard` of the `[T, D]`
+    tensor `out` that this device computes, in the kernel that computes it,
+    the row blocks of `group` ring steps at a time (two per step, `2 *
+    group` blocks of `T / (2n)` rows) in the order the ring adds them.
+    Returns this device's `[T / n, D]` rows of the sum, as
+    `reduce_scatter_ring_shard`.
+
+    `load(*operand_refs, *scratch_refs, starts, slot)` starts the copies of
+    the inputs of the rows `[start, start + T / (2n))` for each of the
+    `2 * group` `starts` into slot `slot` (0 or 1) of the scratch;
+    `prepare(..., starts, slot)` waits for them and computes the first part
+    of those rows' output into the scratch, and `finish(..., slot, out)`
+    the rest, writing the rows in `starts` order into the
+    `[2 * group * T / (2n), D]` VMEM ref `out`. Each part runs while the
+    previous step's sums cross the links; a larger `group` computes taller
+    blocks, which the MXU runs faster, and with `group` 2 every step holds
+    one part. `in_specs` places the operands;
+    `cost_estimate` counts the computation with its operands. Needs
+    `ring_rows_layout(T, D, n)` and `group` dividing `n`.
+    """
+    n = num_devices
+    assert sorted(ring) == list(range(n)), ring
+    assert n % group == 0, (n, group)
+    rows, cols = out.shape
+    layout = ring_rows_layout(rows, cols, n)
+    if layout is None:
+        raise ValueError(f"ring cannot split {rows} rows {2 * n} ways")
+    _, _, piece_h, piece_w, pieces = layout
+    ring_buffer = pltpu.VMEM((2, n - 1, pieces, piece_h, piece_w), out.dtype)
+    limit = None if interpret else vmem_limit_bytes
+    return pl.pallas_call(
+        functools.partial(
+            _produce_scatter_kernel,
+            load=load,
+            prepare=prepare,
+            finish=finish,
+            operands=len(operands),
+            scratch=len(scratch_shapes),
+            axis_name=axis_name,
+            n=n,
+            ring=tuple(ring),
+            layout=layout,
+            group=group,
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows // n, cols), out.dtype),
+        cost_estimate=estimate(
+            flops=cost_estimate.flops + (n - 1) * rows * cols / n,
+            transcendentals=cost_estimate.transcendentals,
+            bytes_accessed=cost_estimate.bytes_accessed + nbytes(out) // n,
+            remote_bytes=(n - 1) * nbytes(out) / n,
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=list(in_specs),
+            out_specs=_HBM,
+            scratch_shapes=[
+                *scratch_shapes,
+                pltpu.VMEM((group * rows // n, cols), out.dtype),
+                pltpu.VMEM((group * rows // n, cols), out.dtype),
+                ring_buffer,
+                ring_buffer,
+                pltpu.SemaphoreType.DMA((2, n - 1, pieces)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=_vmem_limit(interpret) if limit is None else limit,
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name=name,
+    )(*operands)
+
+
 def all_gather_ring_shard(
     x: jax.Array,
     axis_name: str,

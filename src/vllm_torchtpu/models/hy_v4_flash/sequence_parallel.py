@@ -97,6 +97,22 @@ def reduce(out: torch.Tensor) -> torch.Tensor:
     return _impl().reduce_scatter(out)
 
 
+def reduce_gated_output(
+    attn: torch.Tensor,
+    x: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_o: torch.Tensor,
+) -> torch.Tensor | None:
+    """`reduce` of a gated MLA layer's output (`kernels/mla/gated_output.py`)
+    while the streams are split, computed in the reduce-scatter's kernel in
+    the order the ring adds the rows, so the output's computation runs while
+    the ring's sums cross the links; None in steps too small for it to pay
+    (`PallasAllReduce.gated_output_reduce_scatter`)."""
+    assert _active
+    return _impl().gated_output_reduce_scatter(attn, x, w_uv, w_gate, w_o)
+
+
 def gather(x: torch.Tensor) -> torch.Tensor:
     """Every rank's rows of a mix's output, when the streams are split."""
     return _impl().all_gather(x) if _active else x

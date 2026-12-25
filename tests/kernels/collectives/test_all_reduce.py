@@ -177,6 +177,8 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, PartitionSpec as P
 
 from vllm_torchtpu.kernels.collectives import all_reduce
@@ -262,6 +264,65 @@ for rows, cols in cases:
                 np.testing.assert_array_equal(
                     gathered_rider[viewer][b * height : (b + 1) * height], mine
                 )
+
+
+# The reduce-scatter of 2 * x, computed in the ring's kernel two row blocks
+# at a time from x in HBM.
+def doubled_scatter(x):
+    rows, cols = x.shape
+    block = rows // (2 * n)
+
+    def copies(x_hbm, buf0, buf1, sems, starts, slot):
+        for i, start in enumerate(starts):
+            yield pltpu.make_async_copy(
+                x_hbm.at[pl.ds(start, block)],
+                (buf0, buf1)[slot].at[pl.ds(i * block, block)],
+                sems.at[slot, i],
+            )
+
+    def load(*refs, starts, slot):
+        for copy in copies(*refs, starts, slot):
+            copy.start()
+
+    def prepare(*refs, starts, slot):
+        for copy in copies(*refs, starts, slot):
+            copy.wait()
+
+    def finish(*refs, slot, out):
+        rows_in = (refs[1], refs[2])[slot][...].astype(jnp.float32)
+        out[...] = (2 * rows_in).astype(out.dtype)
+
+    return all_reduce.produce_reduce_scatter_ring_shard(
+        load,
+        prepare,
+        finish,
+        (x,),
+        (pl.BlockSpec(memory_space=pltpu.HBM),),
+        jax.ShapeDtypeStruct(x.shape, x.dtype),
+        axis_name="x",
+        num_devices=n,
+        ring=ring,
+        collective_id=3,
+        cost_estimate=pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=0),
+        name="doubled_scatter",
+        scratch_shapes=[pltpu.VMEM((2 * block, cols), x.dtype)] * 2
+        + [pltpu.SemaphoreType.DMA((2, 2))],
+        interpret=True,
+    )
+
+
+produced = jax.jit(
+    jax.shard_map(
+        doubled_scatter, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
+    )
+)
+for rows, cols in cases:
+    x = jax.random.normal(jax.random.key(rows + 1), (n * rows, cols), jnp.float32)
+    x = x.astype(jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(produced(x).astype(jnp.float32)),
+        np.asarray(scatter(2 * x).astype(jnp.float32)),
+    )
 """
 
 
@@ -285,7 +346,10 @@ def _run_on_cpu_devices(script: str) -> None:
 def test_ring_reduce_scatter_and_all_gather_split_whole_rows():
     """Each device's reduce-scatter rows are its two blocks of the sum; the
     all-gather puts every device's rows back in place on all of them, with a
-    rider tensor's rows too, and `take_ring_rows` takes the same rows."""
+    rider tensor's rows too, and `take_ring_rows` takes the same rows. A
+    reduce-scatter whose kernel computes its input as the ring goes
+    (`produce_reduce_scatter_ring_shard`) gives the same rows bit for
+    bit."""
     _run_on_cpu_devices(_CHECK_ROWS)
 
 

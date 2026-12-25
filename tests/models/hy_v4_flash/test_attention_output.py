@@ -133,3 +133,51 @@ def test_fused_output_reduces_in_one_kernel_where_it_can(
 
     assert calls == want_calls
     assert got == want
+
+
+@pytest.mark.parametrize(
+    "fused, want_calls, want",
+    [
+        # The ring reduce-scatters the output in the kernel that computes it.
+        ("scattered", ["fused"], "scattered"),
+        # A step too small for that: the output kernel, then the ring.
+        (None, ["fused", "output", "scatter"], "rows"),
+    ],
+)
+def test_split_streams_reduce_scatter_the_output_in_one_kernel_where_it_pays(
+    monkeypatch, fused, want_calls, want
+):
+    from vllm_torchtpu.models.hy_v4_flash import attention, sequence_parallel
+
+    calls = []
+    weights = (torch.zeros(1), torch.zeros(2), torch.zeros(3))
+
+    def reduce_gated_output(out, x, *got):
+        assert all(a is b for a, b in zip(got, weights, strict=True))
+        calls.append("fused")
+        return fused
+
+    def output_op(out, x, *got):
+        calls.append("output")
+        return "partial"
+
+    class Ring:
+        def reduce_scatter(self, t):
+            assert t == "partial"
+            calls.append("scatter")
+            return "rows"
+
+    monkeypatch.setattr(sequence_parallel, "reduce_gated_output", reduce_gated_output)
+    monkeypatch.setattr(sequence_parallel, "installed_pallas_all_reduce", Ring)
+    layer = SimpleNamespace(
+        mla_attn=SimpleNamespace(W_UV=weights[0]),
+        linear_gate=SimpleNamespace(weight=weights[1]),
+        o_proj=SimpleNamespace(weight=weights[2], reduce_results=True, tp_size=8),
+        _output_op=output_op,
+    )
+
+    with sequence_parallel.rows(True):
+        got = attention.HyFlashAttention._fused_gated_output(layer, "attn", "x")
+
+    assert calls == want_calls
+    assert got == want

@@ -51,6 +51,12 @@ from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 _SUBLANES = 8
+# Rows `mla_gated_output_reduce_scatter_shard` computes together by default:
+# at 1,024 tokens on a v6e-8 (128 rows a ring step), two steps' rows split
+# into the gate and output halves ran the sliding-window layer's 8 heads in
+# 81 us against 99 for the kernel then the ring, where one step's rows took
+# 102 (the MXU runs shorter blocks slower).
+_PRODUCTION_ROWS = 256
 
 
 def _dot_nt(x: jax.Array, w: jax.Array) -> jax.Array:
@@ -66,6 +72,12 @@ def _kernel(
     out_ref,  # [bt, D]
     y_buf,  # [bt, H * V] bf16
 ):
+    _gated_values(attn_ref, x_ref, w_uv, w_gate, y_buf)
+    _project(y_buf, w_o, out_ref)
+
+
+def _gated_values(attn_ref, x_ref, w_uv, w_gate, y_buf):
+    """`y = v * sigmoid(x @ W_gate.T)` of a token block into `y_buf`."""
     heads, _, v_dim = w_uv.shape
     gate = _dot_nt(x_ref[...], w_gate[...]).astype(jnp.bfloat16)
     attn_words = attn_ref.bitcast(jnp.uint32)  # [bt, H / 2, L]
@@ -84,6 +96,10 @@ def _kernel(
             cols = slice(h * v_dim, (h + 1) * v_dim)
             g = jax.nn.sigmoid(gate[:, cols].astype(jnp.float32))
             y_buf[:, cols] = (pltpu.bitcast(v_h, jnp.float32) * g).astype(jnp.bfloat16)
+
+
+def _project(y_buf, w_o, out_ref):
+    """`y @ W_o.T` of a token block."""
     out_ref[...] = _dot_nt(y_buf[...], w_o[...]).astype(jnp.bfloat16)
 
 
@@ -182,6 +198,104 @@ def mla_gated_output(
         ),
         name="mla_gated_output",
     )(attn, x, *weights)
+
+
+def mla_gated_output_reduce_scatter_shard(
+    attn: jax.Array,
+    x: jax.Array,
+    w_uv: jax.Array,
+    w_gate: jax.Array,
+    w_o: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    *,
+    ring: tuple[int, ...],
+    collective_id: int,
+    group: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+    """Inside `shard_map`: this device's `[T / n, D]` rows of `mla_gated_output`
+    of every device's heads summed by the ring reduce-scatter
+    (`all_reduce.reduce_scatter_ring_shard`), in one kernel that computes
+    the output two row blocks at a time in the order the ring adds them
+    (`all_reduce.produce_reduce_scatter_ring_shard`). The attention output
+    and the hidden states stay in HBM and each step's rows load while the
+    step before computes. `group` ring steps' blocks compute together
+    (`all_reduce.produce_reduce_scatter_ring_shard`), by default as many as
+    make about `_PRODUCTION_ROWS` rows. Needs
+    `all_reduce.ring_rows_layout(T, D, n)`.
+    """
+    weights = (w_uv, w_gate, w_o)
+    _check(attn, x, *weights)
+    num_tokens, heads, latent = attn.shape
+    hidden = x.shape[1]
+    n = num_devices
+    if all_reduce.ring_rows_layout(num_tokens, hidden, n) is None:
+        raise ValueError(f"the ring cannot split {num_tokens} rows {2 * n} ways")
+    block = num_tokens // (2 * n)
+    if group is None:
+        group = max(1, _PRODUCTION_ROWS // (2 * block))
+        while n % group:
+            group //= 2
+    rows = 2 * group * block
+
+    def copies(attn_hbm, x_hbm, starts, slot, attn_bufs, x_bufs, sems):
+        for i, start in enumerate(starts):
+            src = pl.ds(pl.multiple_of(start, _SUBLANES), block)
+            dst = pl.ds(i * block, block)
+            yield pltpu.make_async_copy(
+                attn_hbm.at[src], attn_bufs[slot].at[dst], sems.at[slot, 0, i]
+            )
+            yield pltpu.make_async_copy(
+                x_hbm.at[src], x_bufs[slot].at[dst], sems.at[slot, 1, i]
+            )
+
+    def load(
+        attn_hbm, x_hbm, w_uv, w_gate, w_o, a0, a1, x0, x1, y_buf, sems, *, starts, slot
+    ):
+        for copy in copies(attn_hbm, x_hbm, starts, slot, (a0, a1), (x0, x1), sems):
+            copy.start()
+
+    def prepare(
+        attn_hbm, x_hbm, w_uv, w_gate, w_o, a0, a1, x0, x1, y_buf, sems, *, starts, slot
+    ):
+        for copy in copies(attn_hbm, x_hbm, starts, slot, (a0, a1), (x0, x1), sems):
+            copy.wait()
+        _gated_values((a0, a1)[slot], (x0, x1)[slot], w_uv, w_gate, y_buf)
+
+    def finish(*refs, slot, out):
+        w_o, y_buf = refs[4], refs[9]
+        _project(y_buf, w_o, out)
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
+    limit = None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes // 2
+    return all_reduce.produce_reduce_scatter_ring_shard(
+        load,
+        prepare,
+        finish,
+        (attn, x, *weights),
+        (hbm, hbm, vmem, vmem, vmem),
+        out,
+        axis_name=axis_name,
+        num_devices=n,
+        ring=ring,
+        collective_id=collective_id,
+        cost_estimate=_cost(attn, x, weights),
+        name="mla_gated_output_ring_scatter",
+        group=group,
+        scratch_shapes=[
+            pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
+            pltpu.VMEM((rows, heads, latent), jnp.bfloat16),
+            pltpu.VMEM((rows, hidden), jnp.bfloat16),
+            pltpu.VMEM((rows, hidden), jnp.bfloat16),
+            pltpu.VMEM((rows, heads * w_uv.shape[2]), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA((2, 2, 2 * group)),
+        ],
+        vmem_limit_bytes=limit,
+        interpret=interpret,
+    )
 
 
 def mla_gated_output_all_reduce_shard(

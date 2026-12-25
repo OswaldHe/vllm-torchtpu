@@ -190,6 +190,26 @@ def test_gated_output_all_reduce_runs_where_the_two_shot_would(monkeypatch):
     assert run(16) is None
 
 
+def test_gated_output_reduce_scatter_runs_from_1024_tokens():
+    from vllm_torchtpu.models.hy_v4_flash.all_reduce import PallasAllReduce
+
+    impl = PallasAllReduce()
+    impl.size = 8
+    impl._ops = {"gated-output-ring-scatter": lambda *args: "scattered"}
+    bf16 = torch.bfloat16
+    weights = (torch.empty(8, 512, 256, dtype=bf16),) * 3
+
+    def run(tokens):
+        attn = torch.empty(tokens, 8, 512, dtype=bf16)
+        x = torch.empty(tokens, 3072, dtype=bf16)
+        return impl.gated_output_reduce_scatter(attn, x, *weights)
+
+    # At 512 tokens the output kernel and then the ring are as fast.
+    assert run(512) is None
+    assert run(1024) == "scattered"
+    assert run(2048) == "scattered"
+
+
 def test_fused_all_reduces_need_the_pallas_all_reduce_installed(monkeypatch):
     from vllm_torchtpu.models.hy_v4_flash import all_reduce
 

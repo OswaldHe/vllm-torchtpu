@@ -1009,15 +1009,18 @@ class HyFlashAttention(nn.Module):
     ) -> torch.Tensor:
         """`o_proj(up_project(out) * sigmoid(linear_gate(x)))` by the fused
         kernel, all-reduced if `o_proj` reduces: in the same kernel where the
-        Pallas all-reduce's two-shot would reduce it (reduce-scattered with
-        split streams, `sequence_parallel`)."""
+        Pallas all-reduce's two-shot would reduce it, or, with split streams
+        (`sequence_parallel`), reduce-scattered by the ring in the same kernel
+        in steps large enough for that to pay."""
         weights = (self.mla_attn.W_UV, self.linear_gate.weight, self.o_proj.weight)
         if not (self.o_proj.reduce_results and self.o_proj.tp_size > 1):
             return self._output_op(out, hidden_states, *weights)
-        if not seqpar.active():
+        if seqpar.active():
+            reduced = seqpar.reduce_gated_output(out, hidden_states, *weights)
+        else:
             reduced = gated_output_all_reduce(out, hidden_states, *weights)
-            if reduced is not None:
-                return reduced
+        if reduced is not None:
+            return reduced
         return seqpar.reduce(self._output_op(out, hidden_states, *weights))
 
 

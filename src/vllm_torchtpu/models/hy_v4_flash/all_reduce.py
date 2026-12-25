@@ -65,6 +65,10 @@ TWO_SHOT_MAX_BYTES = 768 * 1024
 # The largest tensor the one-shot reduces: it sends the whole tensor to
 # every device.
 ONE_SHOT_MAX_BYTES = 64 * 1024
+# The fewest tokens whose gated MLA output is reduce-scattered in the kernel
+# that computes it: at 512 tokens on a v6e-8 it ran no faster than the
+# output kernel then the ring (65 against 66 us).
+GATED_SCATTER_MIN_TOKENS = 1024
 # Barrier semaphore ids: one step can run all three kernels (the attention
 # and MoE outputs differ in width), and no other kernel in the Hy4-Flash
 # program uses a barrier.
@@ -77,6 +81,7 @@ _COLLECTIVE_IDS = {
     "ring-scatter": 5,
     "ring-gather": 6,
     "ring-gather-rider": 7,
+    "gated-output-ring-scatter": 8,
 }
 
 
@@ -225,6 +230,21 @@ class PallasAllReduce:
             "gated-output-two-shot", out_shape, attn, x, w_uv, w_gate, w_o
         )
 
+    def gated_output_reduce_scatter(
+        self,
+        attn: torch.Tensor,
+        x: torch.Tensor,
+        w_uv: torch.Tensor,
+        w_gate: torch.Tensor,
+        w_o: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """`reduce_scatter` of the gated MLA output of this rank's heads, in
+        the kernel that computes the output (this rank's `T / n` rows), for
+        steps of at least `GATED_SCATTER_MIN_TOKENS` tokens; else None."""
+        if attn.shape[0] < GATED_SCATTER_MIN_TOKENS:
+            return None
+        return self._ops["gated-output-ring-scatter"](attn, x, w_uv, w_gate, w_o)
+
     def _fused(
         self, kind: str, out_shape: Sequence[int], *tensors: torch.Tensor
     ) -> torch.Tensor | None:
@@ -289,6 +309,8 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
         return _build_matmul_op(mesh, common)
     if kind == "gated-output-two-shot":
         return _build_gated_output_op(mesh, common)
+    if kind == "gated-output-ring-scatter":
+        return _build_gated_output_op(mesh, common, ring)
     if kind == "ring":
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_ring_shard, ring=ring, **common
@@ -438,12 +460,26 @@ def _build_matmul_op(mesh, common: dict[str, Any]) -> Any:
     return op
 
 
-def _build_gated_output_op(mesh, common: dict[str, Any]) -> Any:
+def _build_gated_output_op(
+    mesh, common: dict[str, Any], ring: tuple[int, ...] | None = None
+) -> Any:
+    """The gated output all-reduced by the two-shot, or with `ring`
+    reduce-scattered by the ring (`[T / n, D]` per rank)."""
     spec = P(mesh.axis_names[0])
     specs = (spec,) * 5  # every rank's own heads, weights and hidden states
-    kernel = functools.partial(
-        mla_gated_output.mla_gated_output_all_reduce_shard, **common
-    )
+    n = mesh.size
+    if ring is None:
+        kernel = functools.partial(
+            mla_gated_output.mla_gated_output_all_reduce_shard, **common
+        )
+        name, rows = "gated_output_all_reduce_two_shot", 1
+    else:
+        kernel = functools.partial(
+            mla_gated_output.mla_gated_output_reduce_scatter_shard,
+            ring=ring,
+            **common,
+        )
+        name, rows = "gated_output_ring_scatter", n
 
     def run(
         attn: jax.Array,
@@ -461,13 +497,13 @@ def _build_gated_output_op(mesh, common: dict[str, Any]) -> Any:
         )(*args)
 
     op = pallas.jax_op(
-        f"pallas::hy_v4_flash_gated_output_all_reduce_two_shot_{mesh.size}",
+        f"pallas::hy_v4_flash_{name}_{n}",
         run,
         mesh=mesh,
         input_partition_specs=specs,
         output_partition_specs=spec,
     )
     op.register_fake(
-        lambda attn, x, w_uv, w_gate, w_o: x.new_empty(x.shape[0], w_o.shape[0])
+        lambda attn, x, w_uv, w_gate, w_o: x.new_empty(x.shape[0] // rows, w_o.shape[0])
     )
     return op

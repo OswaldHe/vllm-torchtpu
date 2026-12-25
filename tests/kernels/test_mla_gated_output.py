@@ -167,6 +167,53 @@ def test_all_reduced_output_matches_the_output_then_the_all_reduce(num_tokens, h
     np.testing.assert_array_equal(run(fused), run(separate))
 
 
+@pytest.mark.multichip
+@pytest.mark.parametrize(
+    "num_tokens, heads, group",
+    [
+        (512, 8, None),  # 32-row blocks, four ring steps' rows at a time
+        (1024, 8, None),  # sliding-window layer heads, two steps at a time
+        (1024, 4, None),  # DSA layer heads
+        (1024, 8, 1),  # one step's rows at a time
+    ],
+)
+def test_reduce_scattered_output_matches_the_output_then_the_ring(
+    num_tokens, heads, group
+):
+    """On 8 chips, bit for bit what `mla_gated_output` and then the ring
+    `reduce_scatter_ring_shard` give."""
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.collectives import all_reduce
+
+    n = 8
+    devices = jax.devices()
+    if len(devices) < n:
+        pytest.skip(f"needs {n} chips, have {len(devices)}")
+    mesh = Mesh(np.array(devices[:n]), ("x",))
+    common = dict(axis_name="x", num_devices=n, ring=(0, 2, 4, 6, 7, 5, 3, 1))
+
+    def separate(*args):
+        out = gated_output.mla_gated_output(*args)
+        return all_reduce.reduce_scatter_ring_shard(out, collective_id=0, **common)
+
+    def fused(*args):
+        return gated_output.mla_gated_output_reduce_scatter_shard(
+            *args, collective_id=1, group=group, **common
+        )
+
+    args = _stacked_args(n, num_tokens, heads, seed=num_tokens * heads)
+
+    def run(fn):
+        mapped = jax.shard_map(
+            fn, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
+        )
+        return np.asarray(jax.jit(mapped)(*args), np.float32)
+
+    np.testing.assert_array_equal(run(fused), run(separate))
+
+
 def test_all_reduced_output_estimates_the_output_and_its_sends():
     """Lowered for an abstract mesh of 8 chips."""
     from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
