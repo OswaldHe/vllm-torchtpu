@@ -27,7 +27,8 @@ the final `HCHead` run on the rank's tokens, and each mix's output (the
 next block's input) and the model's output are all-gathered. The ring's two
 phases move the same bytes as its all-reduce. The sums round in a different
 order than the all-reduce's (each row block runs its own ring), so outputs
-differ in the last bits.
+differ in the last bits. A MoE layer routes its own tokens before the
+all-gather, and the gather carries the routing along (`gather_with`).
 
 `rows` holds the decision for the forward it wraps, while it is traced.
 """
@@ -99,6 +100,14 @@ def reduce(out: torch.Tensor) -> torch.Tensor:
 def gather(x: torch.Tensor) -> torch.Tensor:
     """Every rank's rows of a mix's output, when the streams are split."""
     return _impl().all_gather(x) if _active else x
+
+
+def gather_with(
+    x: torch.Tensor, rider: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`gather` of `x` and of `rider`, a tensor of the same rows (its width a
+    multiple of 128), in one collective."""
+    return _impl().all_gather_with(x, rider) if _active else (x, rider)
 
 
 def take(x: torch.Tensor) -> torch.Tensor:

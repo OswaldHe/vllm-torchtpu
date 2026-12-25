@@ -122,3 +122,20 @@ def test_routing_passes_the_banked_bias_stack_and_the_layers_row():
     assert stack.shape == (3, EXPERTS)
     assert index.dtype == torch.int32 and index.shape == (1,)
     assert torch.equal(stack[index[0]], want)
+
+
+def test_experts_take_the_routing_gathered_with_their_rows(monkeypatch):
+    from vllm_torchtpu.models.hy_v4_flash import model
+
+    gathered = (torch.rand(1024, TOPK), torch.zeros(1024, TOPK, dtype=torch.int32))
+    monkeypatch.setattr(model, "_gathered_routing", gathered)
+    calls = []
+    got = model._route_with_kernel(
+        _experts(),
+        lambda *args: calls.append(args),
+        hidden_states=torch.zeros(1024, 8),
+        gating_output=torch.empty(1024, EXPERTS),
+        topk=TOPK,
+        renormalize=True,
+    )
+    assert got is gathered and not calls

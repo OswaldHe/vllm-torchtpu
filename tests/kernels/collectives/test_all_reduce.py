@@ -205,6 +205,23 @@ def shard(kernel, **kw):
 scatter = shard(all_reduce.reduce_scatter_ring_shard, collective_id=0, interpret=True)
 gather = shard(all_reduce.all_gather_ring_shard, collective_id=1, interpret=True)
 take = shard(all_reduce.take_ring_rows, interpret=True)
+
+
+def gather_rider(x, rider):
+    return all_reduce.all_gather_ring_shard(
+        x, "x", n, ring=ring, collective_id=2, interpret=True, rider=rider
+    )
+
+
+pair = jax.jit(
+    jax.shard_map(
+        gather_rider,
+        mesh=mesh,
+        in_specs=(P("x"), P("x")),
+        out_specs=(P("x"), P("x")),
+        check_vma=False,
+    )
+)
 for rows, cols in cases:
     x = jax.random.normal(jax.random.key(rows), (n * rows, cols), jnp.float32)
     x = x.astype(jnp.bfloat16)
@@ -229,6 +246,22 @@ for rows, cols in cases:
                 parts[device][i * height : (i + 1) * height],
             )
         np.testing.assert_array_equal(taken[device], parts[device])
+    # A rider of the same rows (int32 bits) rides the gather's ring steps.
+    rider = jax.random.randint(
+        jax.random.key(cols), (rows, 128), -(2**31), 2**31 - 1, jnp.int32
+    )
+    with_rider, gathered_rider = pair(scatter(x), rider)
+    np.testing.assert_array_equal(np.asarray(with_rider), np.asarray(whole))
+    gathered_rider = np.asarray(gathered_rider).reshape(n, rows, 128)
+    local = np.asarray(rider).reshape(n, 2 * height, 128)
+    for device in range(n):
+        pos = ring.index(device)
+        for i, b in enumerate(((pos + 1) % n, n + (pos - 1) % n)):
+            mine = local[device][i * height : (i + 1) * height]
+            for viewer in range(n):
+                np.testing.assert_array_equal(
+                    gathered_rider[viewer][b * height : (b + 1) * height], mine
+                )
 """
 
 
@@ -251,8 +284,8 @@ def _run_on_cpu_devices(script: str) -> None:
 @pytest.mark.timeout(900)
 def test_ring_reduce_scatter_and_all_gather_split_whole_rows():
     """Each device's reduce-scatter rows are its two blocks of the sum; the
-    all-gather puts every device's rows back in place on all of them, and
-    `take_ring_rows` takes the same rows."""
+    all-gather puts every device's rows back in place on all of them, with a
+    rider tensor's rows too, and `take_ring_rows` takes the same rows."""
     _run_on_cpu_devices(_CHECK_ROWS)
 
 

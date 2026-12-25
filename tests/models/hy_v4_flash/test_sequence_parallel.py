@@ -36,6 +36,10 @@ class _Ring:
         self.calls.append("gather")
         return x.repeat(8, 1)
 
+    def all_gather_with(self, x, rider):
+        self.calls.append("gather with rider")
+        return x.repeat(8, 1), rider.repeat(8, 1)
+
     def take_rows(self, x):
         self.calls.append("take")
         return x[: x.shape[0] // 8]
@@ -81,3 +85,12 @@ def test_split_streams_reduce_scatter_and_gather(ring, monkeypatch):
         assert sequence_parallel.gather(x[:128]).shape == (1024, 16)
     assert not sequence_parallel.active()
     assert ring.calls == ["take", "scatter", "gather"] and len(reduced) == 1
+
+
+def test_the_rows_gather_carries_a_rider_in_one_collective(ring):
+    x, rider = torch.ones(128, 16), torch.zeros(128, 128, dtype=torch.int32)
+    assert sequence_parallel.gather_with(x, rider) == (x, rider)
+    with sequence_parallel.rows(True):
+        rows, routing = sequence_parallel.gather_with(x, rider)
+    assert rows.shape == (1024, 16) and routing.shape == (1024, 128)
+    assert ring.calls == ["gather with rider"]

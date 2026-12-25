@@ -497,14 +497,30 @@ def ring_chunks(
     return None
 
 
+def _ring_gather_rider_kernel(x_in, r_in, o_hbm, r_out, *scratch, **params):
+    *scratch, r_recv, r_send, r_local = scratch
+    rider = (r_in, r_out, r_recv, r_send, r_local)
+    _ring_kernel(x_in, o_hbm, *scratch, phase="gather", rider=rider, **params)
+
+
 def _ring_kernel(
-    x_in, o_hbm, *scratch, axis_name, n, ring, layout, chunks, phase="all"
+    x_in,
+    o_hbm,
+    *scratch,
+    axis_name,
+    n,
+    ring,
+    layout,
+    chunks,
+    phase="all",
+    rider=None,
 ):
     # One pass reads the whole input from VMEM. In row chunks the input
     # stays in HBM and each pass stages the pieces it adds in `x_ref`.
     # `phase` "scatter" stops after the reduce-scatter, writing the device's
     # two blocks into its output; "gather" starts at the all-gather from
-    # the device's two blocks in `x_in`.
+    # the device's two blocks in `x_in`, and moves `rider`'s blocks, each
+    # whole, along with the first piece of each of its own.
     staged = chunks > 1
     if phase == "gather":
         recv_sems, send_sems, local_sems = scratch
@@ -605,8 +621,43 @@ def _ring_kernel(
 
     if phase == "gather":
         assert chunks == 1
+        # The rider's two copies, if any: step `s`'s hop of chunk `c`'s block
+        # (as `remote`'s), and the device's own block into its output.
+        riders: list[tuple[Callable[..., Any], Callable[[int], Any]]] = []
+        if rider is not None:
+            r_in, r_out, r_recv, r_send, r_local = rider
+            rider_h = r_out.shape[0] // (2 * n)
+
+            def rider_block(ref, d, c=None):
+                """The rider's block of direction `d`: in the device's own
+                rows, or chunk `c`'s in the whole output."""
+                b = d if c is None else d * n + c
+                row = pl.multiple_of(b * rider_h, _ROW_TILE)
+                return ref.at[pl.ds(row, rider_h)]
+
+            def rider_hop(d, s, c, first=False):
+                block = rider_block(r_out, d, c)
+                return pltpu.make_async_remote_copy(
+                    src_ref=rider_block(r_in, d) if first else block,
+                    dst_ref=block,
+                    send_sem=r_send.at[d],
+                    recv_sem=r_recv.at[d, s],
+                    device_id=(peers[d],),
+                    device_id_type=_MESH,
+                )
+
+            def rider_own(d):
+                return pltpu.make_async_copy(
+                    rider_block(r_in, d), rider_block(r_out, d, ag(d, 0)), r_local.at[d]
+                )
+
+            riders.append((rider_hop, rider_own))
+
         util.local_barrier(left, right, double_barrier=True)
         for d in (0, 1):
+            for hop, own in riders:
+                hop(d, 0, ag(d, 0), first=True).start()
+                own(d).start()
             for k in range(pieces):
                 out = output(d, ag(d, 0), k, 0)
                 remote(own_piece(x_in, d, k), out, d, 1, 0, k).start()
@@ -614,6 +665,11 @@ def _ring_kernel(
                     own_piece(x_in, d, k), out, local_sems.at[d]
                 ).start()
         for s in range(n - 1):
+            for hop, _ in riders:
+                for d in (0, 1):
+                    hop(d, s, ag(d, s + 1)).wait_recv()
+                    if s < n - 2:
+                        hop(d, s + 1, ag(d, s + 1)).start()
             for k in range(pieces):
                 for d in (0, 1):
                     out = output(d, ag(d, s + 1), k, 0)
@@ -621,6 +677,10 @@ def _ring_kernel(
                     if s < n - 2:
                         ag_send(d, s + 1, k, 0)
         for d in (0, 1):
+            for hop, own in riders:
+                own(d).wait()
+                for s in range(n - 1):
+                    hop(d, s, ag(d, s)).wait_send()
             for k in range(pieces):
                 out = output(d, ag(d, 0), k, 0)
                 pltpu.make_async_copy(
@@ -765,8 +825,10 @@ def _ring_rows_call(
     ring: tuple[int, ...],
     collective_id: int,
     interpret: bool,
-) -> jax.Array:
-    """One phase of the ring over `rows` whole rows (`ring_rows_layout`)."""
+    rider: jax.Array | None = None,
+) -> Any:
+    """One phase of the ring over `rows` whole rows (`ring_rows_layout`).
+    The gather may carry `rider`, a second tensor of the same rows."""
     assert sorted(ring) == list(range(n)), ring
     cols = x.shape[1]
     layout = ring_rows_layout(rows, cols, n)
@@ -785,33 +847,53 @@ def _ring_rows_call(
         scratch = []
         sends = (n - 1) / n
     whole = jax.ShapeDtypeStruct((rows, cols), x.dtype)
-    return pl.pallas_call(
+    kernel: Callable[..., None] = _ring_kernel
+    params: dict[str, Any] = {"phase": phase}
+    inputs = [x]
+    out_shape = [jax.ShapeDtypeStruct((out_rows, cols), x.dtype)]
+    sems = [
+        pltpu.SemaphoreType.DMA((2, 2, n - 1, pieces)),
+        pltpu.SemaphoreType.DMA((2, 2)),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+    remote_bytes = sends * nbytes(whole)
+    if rider is not None:
+        if phase != "gather" or rider.shape[0] != x.shape[0]:
+            raise ValueError("only the gather carries a rider, of the same rows")
+        if rider.shape[1] % _LANES:
+            raise ValueError(f"rider width {rider.shape[1]} is not lane aligned")
+        kernel, params = _ring_gather_rider_kernel, {}
+        inputs.append(rider)
+        out_shape.append(jax.ShapeDtypeStruct((rows, rider.shape[1]), rider.dtype))
+        sems += [
+            pltpu.SemaphoreType.DMA((2, n - 1)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
+        remote_bytes += sends * rows * rider.shape[1] * rider.dtype.itemsize
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = pl.pallas_call(
         functools.partial(
-            _ring_kernel,
+            kernel,
             axis_name=axis_name,
             n=n,
             ring=tuple(ring),
             layout=layout,
             chunks=1,
-            phase=phase,
+            **params,
         ),
-        out_shape=jax.ShapeDtypeStruct((out_rows, cols), x.dtype),
+        out_shape=out_shape,
         cost_estimate=estimate(
             flops=(n - 1) * whole.size / n if phase == "scatter" else 0,
-            bytes_accessed=nbytes(x) + out_rows * cols * x.dtype.itemsize,
-            remote_bytes=sends * nbytes(whole),
+            bytes_accessed=sum(map(nbytes, inputs)) + sum(map(nbytes, out_shape)),
+            remote_bytes=remote_bytes,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(1,),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
-            out_specs=_HBM,
-            scratch_shapes=[
-                *scratch,
-                pltpu.SemaphoreType.DMA((2, 2, n - 1, pieces)),
-                pltpu.SemaphoreType.DMA((2, 2)),
-                pltpu.SemaphoreType.DMA((2,)),
-            ],
+            in_specs=[vmem] * len(inputs),
+            out_specs=[_HBM] * len(inputs),
+            scratch_shapes=[*scratch, *sems],
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
@@ -819,7 +901,8 @@ def _ring_rows_call(
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name=f"ring_{phase}",
-    )(x)
+    )(*inputs)
+    return out[0] if rider is None else tuple(out)
 
 
 def reduce_scatter_ring_shard(
@@ -855,10 +938,13 @@ def all_gather_ring_shard(
     ring: tuple[int, ...],
     collective_id: int,
     interpret: bool = False,
-) -> jax.Array:
+    rider: jax.Array | None = None,
+) -> Any:
     """Inside `shard_map`: the inverse of `reduce_scatter_ring_shard`'s
     split. `x` `[T / n, D]` holds this device's two row blocks; returns the
-    `[T, D]` tensor of every device's blocks in place."""
+    `[T, D]` tensor of every device's blocks in place. With `rider`, a
+    `[T / n, C]` tensor of the same rows (`C` lane aligned, any dtype), the
+    same ring steps gather it too, and both come back as a pair."""
     return _ring_rows_call(
         x,
         x.shape[0] * num_devices,
@@ -868,6 +954,7 @@ def all_gather_ring_shard(
         ring=ring,
         collective_id=collective_id,
         interpret=interpret,
+        rider=rider,
     )
 
 

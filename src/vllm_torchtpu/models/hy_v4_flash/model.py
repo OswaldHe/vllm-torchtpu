@@ -603,6 +603,11 @@ def use_dense_matmul(linear: nn.Module | None, out_dtype: torch.dtype) -> bool:
     return True
 
 
+# Lanes of the routing that `FlashMoE.forward_rows` all-gathers with its rows:
+# the top-k ids, then the weights' bits, then zeros.
+_ROUTING_WIDTH = 128
+
+
 @functools.cache
 def _router_op(topk: int, renormalize: bool, scale: float):
     """The sigmoid routing op (`kernels/sigmoid_topk_router.py`); it takes the
@@ -630,6 +635,11 @@ def _router_op(topk: int, renormalize: bool, scale: float):
     return op
 
 
+# The routing that `FlashMoE._route_then_run` computed (before the all-gather,
+# with split streams), `(weights, ids)` for every row, while its experts run.
+_gathered_routing: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
 def _route_with_kernel(
     experts: nn.Module,
     op: Any,
@@ -641,8 +651,11 @@ def _route_with_kernel(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`select_experts`' routing for `experts` as one kernel call. The f32
     weights are cast to the MoE op's dtype where `select_experts` casts them.
-    The correction bias goes as its stack (`param_bank.stacked_entries`)."""
+    The correction bias goes as its stack (`param_bank.stacked_entries`).
+    Inside `FlashMoE._route_then_run` the experts take its routing."""
     assert topk == experts.top_k and renormalize == experts.renormalize
+    if _gathered_routing is not None:
+        return _gathered_routing
     (bias,), index = stacked_entries(
         gating_output.device, (experts, "e_score_correction_bias")
     )
@@ -879,7 +892,13 @@ class FlashMoE(nn.Module):
         use_dense_matmul(self.moe.gate, torch.float32)
         use_dense_matmul(self.moe.routed_expert_down_proj, torch.bfloat16)
         use_dense_matmul(self.moe.routed_expert_up_proj, torch.bfloat16)
-        use_routing_kernel(self.moe.experts.routed_experts)
+        # With split streams a layer can route its own rows before the
+        # all-gather (`forward_rows`).
+        self.routes_rows = (
+            use_routing_kernel(self.moe.experts.routed_experts)
+            and self.moe.caller_combines
+            and config.num_experts_per_tok <= _ROUTING_WIDTH // 2
+        )
         use_fp8_moe_kernel(
             self.moe.experts.routed_experts,
             float(swiglu_limit) if swiglu_limit else None,
@@ -891,12 +910,55 @@ class FlashMoE(nn.Module):
         return self.combine_output_norm
 
     def forward(self, x: torch.Tensor, normalize: bool = True) -> torch.Tensor:
-        out = self.moe(x)
-        if self.moe.caller_combines:
-            out = combine_latent_moe(self.moe, x, out)
+        if self.routes_rows:
+            out = self._route_then_run(x, gather=False)
+        elif self.moe.caller_combines:
+            out = combine_latent_moe(self.moe, x, self.moe(x))
         else:
-            out = seqpar.take(out)
+            out = seqpar.take(self.moe(x))
         return self.combine_output_norm(out) if normalize else out
+
+    def forward_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """`forward` without the norm, from this rank's rows `x` of split
+        streams. The gate and the routing kernel run on these rows, and the
+        all-gather of the rows carries their routing: ids and f32 weight bits
+        in one `[rows, 128]` int32 tensor. A step of 1,024 tokens on a v6e-8
+        routed every row on every rank (31 us of the gate and the routing
+        kernel, 1.3 ms a step)."""
+        return self._route_then_run(x, gather=True)
+
+    def _route_then_run(self, x: torch.Tensor, gather: bool) -> torch.Tensor:
+        """Routes `x`, all-gathers the rows with their routing if `gather`,
+        and runs the experts on that routing. Both ways read the parameters
+        in one order, so the traces with and without split streams share
+        their compiled buckets (`shape_variants`)."""
+        global _gathered_routing
+        moe = self.moe
+        experts = moe.experts.routed_experts
+        logits, _ = moe.gate(x)
+        weights, ids = experts.custom_routing_function(
+            hidden_states=x,
+            gating_output=logits,
+            topk=experts.top_k,
+            renormalize=experts.renormalize,
+        )
+        if gather:
+            k = ids.shape[1]
+            pad = ids.new_zeros(ids.shape[0], _ROUTING_WIDTH - 2 * k, dtype=torch.int32)
+            bits = weights.to(torch.float32).view(torch.int32)
+            routing = torch.cat([ids.to(torch.int32), bits, pad], dim=1)
+            x, routing = seqpar.gather_with(x, routing)
+            ids = routing[:, :k].contiguous()
+            weights = routing[:, k : 2 * k].contiguous().view(torch.float32)
+        _gathered_routing = (weights, ids)
+        try:
+            # The experts route with `_route_with_kernel`, which returns this
+            # routing without reading the logits.
+            unread = logits.new_empty(x.shape[0], logits.shape[1])
+            out = moe.experts(hidden_states=x, router_logits=unread)
+        finally:
+            _gathered_routing = None
+        return combine_latent_moe(moe, x, out.view(x.shape[0], -1))
 
 
 class FlashDecoderLayer(nn.Module):
@@ -972,7 +1034,10 @@ class FlashDecoderLayer(nn.Module):
             self.post_attention_layernorm,
             (x, post, self.self_attn.output_norm),
         )
-        out = self.mlp(seqpar.gather(x), normalize=False)
+        if seqpar.active() and getattr(self.mlp, "routes_rows", False):
+            out = self.mlp.forward_rows(x)
+        else:
+            out = self.mlp(seqpar.gather(x), normalize=False)
         return hidden, (out, post, self.mlp.output_norm)
 
 

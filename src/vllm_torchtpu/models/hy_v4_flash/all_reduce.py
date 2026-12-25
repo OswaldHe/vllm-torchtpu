@@ -76,6 +76,7 @@ _COLLECTIVE_IDS = {
     "gated-output-two-shot": 4,
     "ring-scatter": 5,
     "ring-gather": 6,
+    "ring-gather-rider": 7,
 }
 
 
@@ -187,6 +188,14 @@ class PallasAllReduce:
         back into `[T, D]`."""
         return self._ops["ring-gather"](x)
 
+    def all_gather_with(
+        self, x: torch.Tensor, rider: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`all_gather` of `x` and of `rider`, a `[T / n, C]` tensor of the
+        same rows (`C` a multiple of 128, any dtype), in the same ring
+        steps."""
+        return self._ops["ring-gather-rider"](x, rider)
+
     def take_rows(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows of `x` `[T, ...]`, as `reduce_scatter` keeps
         them."""
@@ -286,6 +295,8 @@ def _build_op(mesh, kind: str, ring: tuple[int, ...]) -> Any:
         )
     elif kind in ("ring-scatter", "ring-gather"):
         return _build_rows_collective_op(mesh, kind, ring, common)
+    elif kind == "ring-gather-rider":
+        return _build_gather_rider_op(mesh, ring, common)
     else:
         kernel = functools.partial(
             all_reduce_kernel.all_reduce_shard, oneshot=kind == "one-shot", **common
@@ -338,6 +349,42 @@ def _build_rows_collective_op(
         op.register_fake(lambda x: x.new_empty(x.shape[0] // n, x.shape[1]))
     else:
         op.register_fake(lambda x: x.new_empty(x.shape[0] * n, x.shape[1]))
+    return op
+
+
+def _build_gather_rider_op(mesh, ring: tuple[int, ...], common: dict[str, Any]) -> Any:
+    spec = P(mesh.axis_names[0])
+    n = mesh.size
+
+    def gather(x: jax.Array, rider: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return all_reduce_kernel.all_gather_ring_shard(
+            x, ring=ring, rider=rider, **common
+        )
+
+    def run(x: jax.Array, rider: jax.Array) -> tuple[jax.Array, jax.Array]:
+        x = jax.device_put(x, NamedSharding(mesh, spec))
+        rider = jax.device_put(rider, NamedSharding(mesh, spec))
+        return jax.shard_map(
+            gather,
+            mesh=mesh,
+            in_specs=(spec, spec),
+            out_specs=(spec, spec),
+            check_vma=False,
+        )(x, rider)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_ring_gather_rider_{n}",
+        run,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=(spec, spec),
+    )
+    op.register_fake(
+        lambda x, rider: (
+            x.new_empty(x.shape[0] * n, x.shape[1]),
+            rider.new_empty(rider.shape[0] * n, rider.shape[1]),
+        )
+    )
     return op
 
 
