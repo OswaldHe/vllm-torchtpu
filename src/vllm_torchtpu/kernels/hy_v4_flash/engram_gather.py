@@ -78,6 +78,8 @@ SC_MIN_TOKENS = 256
 # Each scalar subcore's tile indices: a multiple of 128 words, so that its
 # slice of the indices starts on a tile of their HBM layout.
 _SC_INDEX_ALIGN = 128
+# Tokens per block of `_spread`.
+_SPREAD_TOKENS = 256
 
 
 def num_tiles(rows: int) -> int:
@@ -288,9 +290,57 @@ def engram_gather(
         jnp.where(sublane == slot // 2, tiles.reshape(tokens * heads, 8, 128), 0),
         axis=1,
     )  # [T * H, 128]
-    half = jnp.where(slot[:, 0] % 2 == 0, pair[:, :ROW_WORDS], pair[:, ROW_WORDS:])[
-        :, :words
-    ]
-    values = lax.bitcast_convert_type(half, jnp.bfloat16)  # [T * H, words, 2]
-    values = values.reshape(tokens, heads * head_dim)
-    return jnp.where(live[:, None], values, jnp.zeros_like(values))
+    half = jnp.where(slot[:, 0] % 2 == 0, pair[:, :ROW_WORDS], pair[:, ROW_WORDS:])
+    lane = lax.broadcasted_iota(jnp.int32, half.shape, 1)
+    half = jnp.where(jnp.repeat(live, heads)[:, None] & (lane < words), half, 0)
+    return _spread(half, heads=heads, head_dim=head_dim)
+
+
+def _spread_kernel(words_ref, out_ref, *, heads: int, head_dim: int):
+    """Token block `[bt, H * head_dim]` bf16 of its `[bt * H, ROW_WORDS]` u32
+    row words (token-major), each word's low half the even value."""
+    tokens, width = out_ref.shape
+    row = lax.broadcasted_iota(jnp.int32, (ROW_WORDS, width), 0)
+    col = lax.broadcasted_iota(jnp.int32, (ROW_WORDS, width), 1)
+    inside = row < head_dim // 2
+    out = jnp.zeros((tokens, width), jnp.float32)
+    for h in range(heads):
+        word = words_ref[pl.ds(h, tokens, stride=heads), :]
+        # Each half moved to the top of an f32 is its bf16 value exactly.
+        low = pltpu.bitcast(word << 16, jnp.float32).astype(jnp.bfloat16)
+        high = pltpu.bitcast(word & jnp.int32(-65536), jnp.float32)
+        to = h * head_dim + 2 * row
+        # One-hot matmuls put word `k`'s halves in columns `2k` and `2k + 1`
+        # (one nonzero product per output, so exact).
+        for half, column in ((low, to), (high.astype(jnp.bfloat16), to + 1)):
+            spread = jnp.where(inside & (col == column), 1.0, 0.0)
+            out += jnp.dot(
+                half,
+                spread.astype(jnp.bfloat16),
+                preferred_element_type=jnp.float32,
+            )
+    out_ref[...] = out.astype(jnp.bfloat16)
+
+
+def _spread(words: jax.Array, *, heads: int, head_dim: int) -> jax.Array:
+    """`[T, H * head_dim]` bf16 rows of their `[T * H, ROW_WORDS]` u32 words.
+
+    A bitcast to bf16 pairs and a reshape in XLA cost relayout copies: with
+    the select before them, 96 us for 1,024 tokens of 2 heads on a v6e,
+    against 21 us with this kernel.
+    """
+    tokens = words.shape[0] // heads
+    block = min(_SPREAD_TOKENS, tokens)
+    width = heads * head_dim
+    return pl.pallas_call(
+        lambda *refs: _spread_kernel(*refs, heads=heads, head_dim=head_dim),
+        grid=(pl.cdiv(tokens, block),),
+        in_specs=[pl.BlockSpec((block * heads, ROW_WORDS), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((block, width), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16),
+        cost_estimate=estimate(
+            flops=2 * 2 * tokens * heads * ROW_WORDS * width,
+            bytes_accessed=words.size * 4 + tokens * width * 2,
+        ),
+        name="hy4_flash_engram_spread",
+    )(words)
