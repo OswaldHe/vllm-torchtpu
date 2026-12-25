@@ -157,7 +157,12 @@ from 7,297, 7,939 and 8,001 to 7,547, 8,278 and 8,454 (commit `95f6eae3`,
 one server start each). The sums round in another order, so greedy outputs
 differ in the last bits. Paired per question, ARC-Challenge stayed at
 96.93, and the first 2,000 MMLU-Pro questions changed by +0.95 points (95 %
-CI ±1.23). The setting is off by default, and the configuration of
+CI ±1.23). Each MoE layer also routes its own eighth of the rows, and the
+ring all-gather carries the routing (ids and weight bits) in the same
+steps. At concurrency 96 the routing kernel then takes 0.22 ms of a
+forward instead of 0.75 ms. Output tok/s at concurrency 128 rose to 8,766
+and 8,675 in two server starts (commit `c9146ac9`), and the greedy outputs
+stayed the same. The setting is off by default, and the configuration of
 [Speeds of the recommended configuration](#speeds-of-the-recommended-configuration)
 turns it on.
 
