@@ -57,6 +57,9 @@ GROUP = 4
 FP8_MAX = 448.0
 TILE_GROUPS = 16  # pool rows per bf16 (16, 128) tile
 TILE_TOKENS = TILE_GROUPS * GROUP
+# Pool tiles that `update_pool` builds in one pass: their projections and
+# quantization run as one matmul each, which costs little more than a tile's.
+TILES_PER_STEP = 8
 TAIL_ROWS = 8  # f32 (8, 128) ring per page: row x % 8 holds position x
 # The longest step after which the next one may start earlier than its end
 # (a verify window of `1 + num_speculative_tokens` tokens). The next step
@@ -188,8 +191,8 @@ def _pool_kernel(
     old_tails,  # [S, 8, 128] f32
     new_tails,  # [S, 8, 128] f32
     tiles,  # [max_tiles, 16, 128] bf16
-    value_buf,  # [64, 128] f32
-    gate_buf,  # [64, 128] f32
+    value_buf,  # [TILES_PER_STEP * 64, 128] f32
+    gate_buf,  # [TILES_PER_STEP * 64, 128] f32
     req_meta,  # SMEM [6, S]
     tile_meta,  # SMEM [5, max_tiles]
     sems,  # DMA [4]
@@ -335,13 +338,26 @@ def _pool_kernel(
             out = jnp.where(row == m, member, out)
         return out
 
-    def build_tile(i):
+    ape_stack = jnp.concatenate([ape_rows] * TILES_PER_STEP, axis=0)
+
+    def members_of(i):
+        """Tile `i`'s `[TILE_TOKENS, 128]` member keys: this step's, or
+        before p0 the old ring's."""
         r = tile_meta[_T_REQ, i]
-        first = tile_meta[_T_GROUP, i]
-        q_start, p0, kv = req_meta[_Q_START, r], req_meta[_P0, r], req_meta[_KV, r]
-        start = first * GROUP
+        q_start, p0 = req_meta[_Q_START, r], req_meta[_P0, r]
+        start = tile_meta[_T_GROUP, i] * GROUP
         window = stage[pl.ds(_PAD + q_start - p0 + start, TILE_TOKENS), :]
-        members = jnp.where(start + rows < p0, tail_rows(r, TILE_TOKENS), window)
+        return jnp.where(start + rows < p0, tail_rows(r, TILE_TOKENS), window)
+
+    def build_tiles(step):
+        """Tiles `TILES_PER_STEP * step ..` in one pass: their rows go
+        through the projections and the quantization together (each row's
+        values as alone), and the tiles past the last are not written."""
+        index = [
+            jnp.minimum(TILES_PER_STEP * step + u, num_tiles - 1)
+            for u in range(TILES_PER_STEP)
+        ]
+        members = jnp.concatenate([members_of(i) for i in index], axis=0)
 
         def project(w_ref):
             return lax.dot_general(
@@ -353,30 +369,48 @@ def _pool_kernel(
             )
 
         value_buf[...] = project(value_w_ref)
-        gate_buf[...] = project(gate_w_ref) + ape_rows
-        gates = [gate_buf[pl.ds(m, TILE_GROUPS, stride=GROUP), :] for m in range(4)]
-        values = [value_buf[pl.ds(m, TILE_GROUPS, stride=GROUP), :] for m in range(4)]
-        top = jnp.maximum(
-            jnp.maximum(gates[0], gates[1]), jnp.maximum(gates[2], gates[3])
-        )
-        weights = [jnp.exp(g - top) for g in gates]
-        total = weights[0] + weights[1] + weights[2] + weights[3]
-        pooled = (weights[0] / total) * values[0]
-        for m in range(1, GROUP):
-            pooled = pooled + (weights[m] / total) * values[m]
+        gate_buf[...] = project(gate_w_ref) + ape_stack
+        parts = []
+        for u in range(TILES_PER_STEP):
+            at = u * TILE_TOKENS
+            gates = [
+                gate_buf[pl.ds(at + m, TILE_GROUPS, stride=GROUP), :] for m in range(4)
+            ]
+            values = [
+                value_buf[pl.ds(at + m, TILE_GROUPS, stride=GROUP), :] for m in range(4)
+            ]
+            top = jnp.maximum(
+                jnp.maximum(gates[0], gates[1]), jnp.maximum(gates[2], gates[3])
+            )
+            weights = [jnp.exp(g - top) for g in gates]
+            total = weights[0] + weights[1] + weights[2] + weights[3]
+            pooled = (weights[0] / total) * values[0]
+            for m in range(1, GROUP):
+                pooled = pooled + (weights[m] / total) * values[m]
+            parts.append(pooled)
+        pooled = jnp.concatenate(parts, axis=0)
         mean_sq = jnp.mean(pooled * pooled, axis=1, keepdims=True)
         pooled = pooled * lax.rsqrt(mean_sq + eps) * key_norm
         pooled = pooled.astype(jnp.bfloat16).astype(jnp.float32)
-        group = first + group_row[:, :1]
+        firsts = [tile_meta[_T_GROUP, i] for i in index]
+        position = jnp.concatenate([f + group_row[:, :1] for f in firsts], axis=0)
         q, scale = _rope_hadamard_quant(
-            pooled, group * GROUP, inv_ref[...], signs_ref[...]
+            pooled, position * GROUP, inv_ref[...], signs_ref[...]
         )
         key = (q * scale).astype(jnp.bfloat16)
-        group = first + group_row
-        done = (group >= div(p0, GROUP)) & (group < div(kv, GROUP))
-        tiles[i] = jnp.where(done, key, tiles[i])
+        for u in range(TILES_PER_STEP):
+            i = TILES_PER_STEP * step + u
 
-    each(num_tiles, build_tile)
+            @pl.when(i < num_tiles)
+            def _(i=i, u=u):
+                r = tile_meta[_T_REQ, i]
+                p0, kv = req_meta[_P0, r], req_meta[_KV, r]
+                group = firsts[u] + group_row
+                done = (group >= div(p0, GROUP)) & (group < div(kv, GROUP))
+                rows_u = key[u * TILE_GROUPS : (u + 1) * TILE_GROUPS]
+                tiles[i] = jnp.where(done, rows_u, tiles[i])
+
+    each(div(num_tiles + TILES_PER_STEP - 1, TILES_PER_STEP), build_tiles)
 
     # 4. Each request's new ring: row `x % ring` holds position `x` of
     # `[kv - ring, kv)`, from this step's keys or, before p0, the old ring.
@@ -530,8 +564,8 @@ def update_pool(
                 pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), jnp.float32),
                 pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), jnp.float32),
                 pltpu.VMEM((max_tiles, TILE_GROUPS, DIM), jnp.bfloat16),
-                pltpu.VMEM((TILE_TOKENS, DIM), jnp.float32),
-                pltpu.VMEM((TILE_TOKENS, DIM), jnp.float32),
+                pltpu.VMEM((TILES_PER_STEP * TILE_TOKENS, DIM), jnp.float32),
+                pltpu.VMEM((TILES_PER_STEP * TILE_TOKENS, DIM), jnp.float32),
                 pltpu.SMEM((6, num_slots), jnp.int32),
                 pltpu.SMEM((5, max_tiles), jnp.int32),
                 pltpu.SemaphoreType.DMA((4,)),
