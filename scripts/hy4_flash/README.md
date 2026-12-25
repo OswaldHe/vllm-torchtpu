@@ -37,8 +37,11 @@ have. The plots in the model README came from a separate one:
 - `serve_hy4.sh LOG [vllm args]` starts `vllm serve` with TP8 + EP, an FP8
   KV cache and the environment the model needs.
 - `dfly/serve_env.sh RUN_DIR [args]` adds the expert placement in
-  `runs/k59/placement.json` (made by `runs/k59/cal/`), tcmalloc and the
-  phased profiler.
+  `runs/kCO/placement.json`, tcmalloc and the phased profiler. kCO spreads
+  experts that the same small steps touch across chips. In `runs/kCO/`,
+  `record_routes.patch` records each step's experts, `step_load.py` sends the
+  calibration load and `place.py` fits it. `TPU_EXPERT_PLACEMENT=runs/k59/placement.json` (made by
+  `runs/k59/cal/`) serves the earlier placement.
 - `sc2/serve.sh RUN_DIR [args]` adds a 34,816-token context, and
   `dfx/session.sh` serves through it. With `SRC=DIR`, it serves the source
   tree in `DIR` ahead of the editable install.

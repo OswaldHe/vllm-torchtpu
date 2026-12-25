@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The kSC6 server (README "k59+ server"): k59 expert placement, tcmalloc, the
-# phased profiler and its profile dir. Usage: serve_env.sh RUN_DIR [extra args]
+# The kSC6 server (README "k59+ server") with the kCO expert placement
+# (TPU_EXPERT_PLACEMENT=FILE picks another), tcmalloc, the phased profiler and
+# its profile dir. Usage: serve_env.sh RUN_DIR [extra args]
 . "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
 RUN=$(realpath -m "$1"); shift
 mkdir -p "$RUN/prof"
 cd $HY4_KIT
-export TPU_EXPERT_PLACEMENT=$HY4_KIT/runs/k59/placement.json
+export TPU_EXPERT_PLACEMENT=${TPU_EXPERT_PLACEMENT:-$HY4_KIT/runs/kCO/placement.json}
 export USE_PHASED_PROFILER=true
 export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
 export TCMALLOC_LARGE_ALLOC_REPORT_THRESHOLD=1099511627776
