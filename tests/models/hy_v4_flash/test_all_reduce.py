@@ -271,6 +271,11 @@ for flag, expected in ((1, np.tile(want, (n, 1))), (0, bits)):
     out = run(x, jnp.full((n,), flag, jnp.int32))
     got = np.asarray(out).view(np.uint32)
     assert (got == expected).all(), flag
+    # The IndexPool's `[T, 1, W]` words gather the same rows.
+    out = run(x[:, None, :], jnp.full((n,), flag, jnp.int32))
+    assert out.shape == (n * rows, 1, cols), out.shape
+    got = np.asarray(out).view(np.uint32)[:, 0, :]
+    assert (got == expected).all(), flag
 """
 
 

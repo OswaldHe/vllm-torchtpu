@@ -48,6 +48,8 @@ from typing import Any
 
 import jax
 import torch
+from jax.experimental import pallas as jpl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
@@ -203,7 +205,7 @@ class PallasAllReduce:
         return self._ops["ring-gather-rider"](x, rider)
 
     def gather_own_rows_if(self, x: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
-        """`[T, C]` `x` of any 32- or 16-bit dtype (the ring copies its bits)
+        """`[T, ...]` `x` of any 32- or 16-bit dtype (the ring copies its bits)
         where `flag` (`[1]` int32) is above 0: every rank's own rows of its
         `x` (`take_rows`) all-gathered; else the rank's `x`."""
         return self._ops["ring-gather-own-rows"](x, flag)
@@ -430,14 +432,24 @@ def gather_own_rows_shard(
     interpret: bool = False,
 ) -> jax.Array:
     """Inside `shard_map`: where `flag[0] > 0`, every device's own rows of its
-    `[T, C]` `x` (`take_ring_rows`) all-gathered; else `x`. Every device must
-    hold the same flag, so all of them run the ring or none."""
+    `[T, ...]` `x` (`take_ring_rows`) all-gathered; else `x`. Every device must
+    hold the same flag, so all of them run the ring or none.
+
+    The ring takes `[T, C]` rows, so a gathering step views `x` that way,
+    and a `[T, 1, C]` `x` (the IndexPool's words) comes back through a
+    Pallas copy: viewed `[T, C]` at the `cond`, or reshaped back by XLA, the
+    words took the layout of `[T, C]` rows, and every DSA layer copied them
+    back for the MLA kernels."""
 
     def gathered() -> jax.Array:
         own = all_reduce_kernel.take_ring_rows(
-            x, axis_name, num_devices, ring=ring, interpret=interpret
+            x.reshape(x.shape[0], -1),
+            axis_name,
+            num_devices,
+            ring=ring,
+            interpret=interpret,
         )
-        return all_reduce_kernel.all_gather_ring_shard(
+        rows = all_reduce_kernel.all_gather_ring_shard(
             own,
             axis_name,
             num_devices,
@@ -445,8 +457,30 @@ def gather_own_rows_shard(
             collective_id=collective_id,
             interpret=interpret,
         )
+        if x.ndim == 2:
+            return rows
+        return _unit_middle(rows, interpret=interpret)
 
     return jax.lax.cond(flag[0] > 0, gathered, lambda: x)
+
+
+def _unit_middle_kernel(x_ref, o_ref):
+    o_ref[:, 0, :] = x_ref[...]
+
+
+def _unit_middle(rows: jax.Array, *, interpret: bool = False) -> jax.Array:
+    """`[T, C]` `rows` as `[T, 1, C]`, in the layout Pallas kernels read."""
+    tokens, cols = rows.shape
+    block = 128 if tokens % 128 == 0 else tokens
+    return jpl.pallas_call(
+        _unit_middle_kernel,
+        grid=(tokens // block,),
+        in_specs=[jpl.BlockSpec((block, cols), lambda i: (i, 0))],
+        out_specs=jpl.BlockSpec((block, 1, cols), lambda i: (i, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((tokens, 1, cols), rows.dtype),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="unit_middle",
+    )(rows)
 
 
 def _build_own_rows_op(mesh, ring: tuple[int, ...], common: dict[str, Any]) -> Any:

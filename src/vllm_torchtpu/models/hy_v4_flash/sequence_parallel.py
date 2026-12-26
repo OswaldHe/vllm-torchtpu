@@ -166,6 +166,4 @@ def gather_selected_rows(words: torch.Tensor, split: torch.Tensor) -> torch.Tens
     (`row_ranges`) gathered where the ranks selected only those (`split`,
     `[1]` int32, is above 0); else the rank's words, which hold every row."""
     assert _active
-    tokens, _, width = words.shape
-    out = _impl().gather_own_rows_if(words.view(tokens, width), split)
-    return out.view(tokens, 1, width)
+    return _impl().gather_own_rows_if(words, split)

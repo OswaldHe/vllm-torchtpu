@@ -187,6 +187,18 @@ stayed within their paired 95 % intervals. At 8k context and concurrency
 32, the KV cache reached 99 % instead of 73 %. `TPU_HY4_SP_LATENT_MOE=0`
 keeps the memory for the KV cache.
 
+In split steps the IndexPool's `[T, 1, W]` words pass a conditional that
+all-gathers each rank's rows when the ranks split a long prefill. Its
+gathering branch works on `[T, W]` rows and hands the words back through
+a Pallas copy (`gather_own_rows_shard`), so the conditional keeps the
+layout the MLA kernels read. With an XLA view or reshape there, the words
+took the rows' layout, and every DSA layer copied them back for its two
+attention calls and staged them through VMEM: 33 µs a layer at
+concurrency 96. The merge of the SparseCores' rows now writes the words
+in place (11 µs). Mixed forwards at concurrency 96 took 0.3 to 0.4 ms less
+outside attention, and outputs stayed the same (16 sonnet prompts, three
+32k prompts).
+
 ### Performance (v6e-8, TP8 + EP, `vllm bench serve`, random data)
 
 Both builds below were measured on 2026-12-19, one server start each, with
