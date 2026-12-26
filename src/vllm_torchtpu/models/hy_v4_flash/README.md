@@ -929,6 +929,16 @@ drafts):
 | 5, checkpoint's correction | 64 | 168 | 6.82 | 147 | 7,739 | 4.14 |
 | 5, checkpoint's correction | 96 | 423 | 8.37 | 119 | 9,400 | 4.21 |
 | 5, checkpoint's correction | 128 | 2,615 | 8.56 | 117 | 10,060 | 4.21 |
+| 6, retrained correction | 64 | 170 | 6.41 | 156 | 8,140 | 4.44 |
+| 6, retrained correction | 96 | 751 | 7.64 | 131 | 9,605 | 4.50 |
+| 6, retrained correction | 128 | 3,679 | 7.67 | 130 | 9,987 | 4.50 |
+
+Six drafts sit between them. At concurrency 96 they make more output tok/s
+than five or seven. At 128 they make about 1% less than five drafts, and
+each request runs 11% faster. The six-draft rows are from commit
+`170c3bff` (`K=6 dfx/sonnet_points.sh`). A second start made 9,612 and
+9,965 tok/s at concurrency 96 and 128. The checkpoint's correction made
+9,438 and 9,998.
 
 vLLM's batch-size schedule can't combine them on one server. Its window
 plan gives each token bucket one window length, so with
