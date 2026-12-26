@@ -900,6 +900,30 @@ concurrency 64, 128 and 256. With 1,024-token steps the same commit
 (`scripts/hy4_flash/dfx/sonnet_points.sh`). Step time grows with the step's
 tokens.
 
+From about 100 concurrent 1k / 1k requests, five drafts with the
+checkpoint's correction make more output tok/s than seven: each request's
+6-token window leaves more of the 1,024-token step to prefill, so more
+requests run (104 against 87 at c128) and they wait less for their first
+token. Each runs slower. Measured on 2026-12-26 at commit `5dee8664`, one
+server start each, with the final configuration's other settings
+(`K=5 ENV_EXTRA="... TPU_HY4_DFLY_WEIGHTS=" dfx/sonnet_points.sh` for five
+drafts):
+
+| Drafts | Concurrency | TTFT ms | TPOT ms | Per user tok/s | Output tok/s | Tokens a step |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7, retrained correction | 64 | 190 | 5.98 | 167 | 8,319 | 4.72 |
+| 7, retrained correction | 96 | 1,540 | 7.27 | 138 | 9,366 | 4.70 |
+| 7, retrained correction | 128 | 4,719 | 7.27 | 138 | 9,509 | 4.67 |
+| 5, checkpoint's correction | 64 | 168 | 6.82 | 147 | 7,739 | 4.14 |
+| 5, checkpoint's correction | 96 | 423 | 8.37 | 119 | 9,400 | 4.21 |
+| 5, checkpoint's correction | 128 | 2,615 | 8.56 | 117 | 10,060 | 4.21 |
+
+vLLM's batch-size schedule can't combine them on one server. Its window
+plan gives each token bucket one window length, so with
+`[[1, 64, 7], [65, 256, 5]]` the 1,024-token bucket verifies 6-token
+windows, and mixed steps of up to 64 requests pad to a larger program:
+7,178, 8,705 and 9,622 output tok/s at concurrency 64, 96 and 128.
+
 With the second path on (measured on 2026-12-23 at commit `deb28ac7` with
 `--max-model-len 34816`), concurrency 1:
 
