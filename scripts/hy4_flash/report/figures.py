@@ -45,9 +45,9 @@ FAMILY_KEYS = [
     ("MoE experts", ("dense_expert_moe",)),
     ("Collectives", ("all_reduce", "ring_scatter", "ring_gather", "distributed_all_gather", "take_ring_rows",
                      "all-gather", "matmul_all_reduce")),
-    ("Window attention", ("hy4_flash_mla-swa", "hy4_flash_mla_decode-swa")),
-    ("Sparse attention and IndexPool", ("hy4_flash_mla-dsa", "hy4_flash_mla_decode-dsa", "hy4_flash_dsa_compact",
-                                      "hy4_flash_indexpool", "hy4_flash_indexer")),
+    ("Window attention", ("hy4_flash_mla-swa", "hy4_flash_mla_decode-swa", "hy4_flash_mla_fused-swa")),
+    ("Sparse attention and IndexPool", ("hy4_flash_mla-dsa", "hy4_flash_mla_decode-dsa", "hy4_flash_mla_fused-dsa",
+                                      "hy4_flash_dsa_compact", "hy4_flash_indexpool", "hy4_flash_indexer")),
     ("Attention projections", ("mla_prologue", "mla_gated_output", "mla_tensorcore_kv_write")),
     ("iHC mix", ("hy4_flash_hc",)),
     ("Router and dense MLPs", ("sigmoid_topk_router", "dense_matmul", "swiglu_mlp")),
@@ -85,7 +85,7 @@ def when(stamp):
 def pareto_1k(out):
     """Output tok/s against tok/s per user at 1k / 1k: how the front moved."""
     fig, ax = plt.subplots(figsize=(8, 5))
-    marks = ((GRAY, "v"), (ORANGE, "s"), (AQUA, "^"), (BLUE, "o"))
+    marks = ((GRAY, "v"), (ORANGE, "s"), (AQUA, "^"), (VIOLET, "D"), (BLUE, "o"))
     for (name, rows), (color, marker) in zip(M["pareto_1k"].items(), marks):
         xs = [r["per_user_tok_s"] for r in rows]
         ys = [r["output_tok_s"] for r in rows]
@@ -95,8 +95,8 @@ def pareto_1k(out):
                     fontsize=7.5, color=INK2)
         ax.annotate(f"c{rows[-1]['concurrency']}", (xs[-1], ys[-1]), xytext=(-7, 3), textcoords="offset points",
                     fontsize=7.5, color=INK2, ha="right")
-    final = {r["concurrency"]: r for r in M["pareto_1k"]["Final, with DFly"]}
-    for c, dx, dy in ((2, 8, 6), (32, 8, 4), (96, 10, -2)):
+    final = {r["concurrency"]: r for r in M["pareto_1k"]["Final, with DFly, 2026-12-26"]}
+    for c, dx, dy in ((1, -30, 9), (32, 8, 4), (96, 10, 3)):
         r = final[c]
         ax.annotate(f"c{c}: {r['output_tok_s']:,.0f} tok/s at {r['per_user_tok_s']:.0f} per user",
                     (r["per_user_tok_s"], r["output_tok_s"]), xytext=(dx, dy), textcoords="offset points",
@@ -106,7 +106,7 @@ def pareto_1k(out):
     ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
     ax.yaxis.set_major_formatter(matplotlib.ticker.StrMethodFormatter("{x:,.0f}"))
     ax.set_ylim(50, 14000)
-    ax.set_xlim(0, 760)
+    ax.set_xlim(0, 1.09 * max(r["per_user_tok_s"] for rows in M["pareto_1k"].values() for r in rows))
     ax.set_xlabel("Interactivity: output tok/s per user (1,000 / median TPOT)", color=INK)
     ax.set_ylabel("Output tok/s, whole v6e-8 (log scale)", color=INK)
     ax.set_title("1k input / 1k output, concurrency 1 to 256: each build's throughput against interactivity",
@@ -122,8 +122,10 @@ STEP_NAMES = {
     "k54": "Every block on Pallas,\nPallas all-reduces", "k57": "Engram hash on device,\nrows by host DMA",
     "k61": "Expert placement,\nfused all-reduces", "kSC6": "Engram reads on\nSparseCores",
     "kDF5full": "DFly drafter,\n5 drafts", "SW7": "7 drafts, skipping,\nretrained correction",
-    "AK": "Shard argmax,\ntwo-stage verify", "SPON2": "Split iHC streams", "P128S": "Final sweep",
-    "RR2": "Routing before\nthe all-gather",
+    "AK": "Shard argmax,\ntwo-stage verify", "SPON2": "Split iHC streams", "P128S": "Sweep of Dec 24",
+    "RR2": "Routing before\nthe all-gather", "KW": "One attention call\nper layer",
+    "FR2": "Gated output with\nits reduce-scatter", "EG": "IndexPool and\nEngram kernels",
+    "LR3": "Co-activation placement,\nlatent MoE rows", "RPT": "Final sweep",
 }
 
 
@@ -133,8 +135,10 @@ def trajectory(out):
              "dfly-random": (ORANGE, "s", "DFly, first build (random 1k / 1k, temperature 0.9)"),
              "dfly-sonnet": (AQUA, "^", "DFly (sonnet 1k / 1k, greedy)")}
     steps = [t for t in M["timeline"] if t["tag"] in STEP_NAMES]
-    fig, axes = plt.subplots(2, 1, figsize=(10.5, 6.8), sharex=True)
-    for ax, key, title in ((axes[0], "c1", "One request"), (axes[1], "c64", "64 concurrent requests")):
+    fig, axes = plt.subplots(3, 1, figsize=(12, 9.4), sharex=True)
+    panels = ((axes[0], "c1", "One request"), (axes[1], "c64", "64 concurrent requests"),
+              (axes[2], "c96", "96 concurrent requests (measured from Dec 24)"))
+    for ax, key, title in panels:
         for kind, (color, marker, label) in kinds.items():
             pts = [(i, t[key]["output_tok_s"]) for i, t in enumerate(steps) if t["kind"] == kind and t.get(key)]
             ax.plot([p[0] for p in pts], [p[1] for p in pts], "-" + marker, color=color, linewidth=2,
@@ -148,14 +152,14 @@ def trajectory(out):
         ax.yaxis.set_major_formatter(matplotlib.ticker.StrMethodFormatter("{x:,.0f}"))
         style(ax, grid="y")
     axes[0].legend(fontsize=8, frameon=False, loc="upper left")
-    axes[1].set_xticks(range(len(steps)))
+    axes[2].set_xticks(range(len(steps)))
     labels = []
     for t in steps:
         d = when("20261218-120400" if t["tag"] == "basefix" else t["date"])
         labels.append(f"{d:%b %d}\n{STEP_NAMES[t['tag']]}")
-    axes[1].set_xticklabels(labels, fontsize=7, color=INK, rotation=38, ha="right", rotation_mode="anchor",
+    axes[2].set_xticklabels(labels, fontsize=7, color=INK, rotation=38, ha="right", rotation_mode="anchor",
                             linespacing=1.05)
-    axes[1].set_xlim(-0.5, len(steps) - 0.5)
+    axes[2].set_xlim(-0.5, len(steps) - 0.5)
     fig.tight_layout()
     save(fig, out, "trajectory")
 
@@ -250,9 +254,9 @@ def engram_wait(out):
 
 
 def step_breakdown(out):
-    """Device time of a 1,024-token step at concurrency 96 by kernel family, three builds."""
+    """Device time of a 1,024-token step at concurrency 96 by kernel family, four builds."""
     profiles = M["profiles"]
-    fig, ax = plt.subplots(figsize=(9.6, 3.2))
+    fig, ax = plt.subplots(figsize=(9.6, 3.8))
     fams = list(FAMILY_COLOR)
     for i, (name, p) in enumerate(profiles.items()):
         left = 0.0
@@ -274,7 +278,7 @@ def step_breakdown(out):
     ax.set_xlabel("Device time of one target forward on rank 0, ms (1,024 tokens, 96 requests)", color=INK, fontsize=8.5)
     style(ax, grid="x")
     handles = [Rectangle((0, 0), 1, 1, color=FAMILY_COLOR[f]) for f in fams]
-    ax.legend(handles, fams, fontsize=7.5, frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.46, 1.32))
+    ax.legend(handles, fams, fontsize=7.5, frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.46, 1.26))
     fig.tight_layout()
     save(fig, out, "step_breakdown_c96")
 
@@ -282,8 +286,10 @@ def step_breakdown(out):
 SHORT = (("all_reduce_ring", "ring all-reduce"), ("ring_gather", "all-gather"), ("ring_scatter", "reduce-scatter"),
          ("mla_prologue", "prologue"), ("hy4_flash_indexpool_update", "IndexPool update"),
          ("hy4_flash_mla-dsa-bq8", "sparse attention,\nverify windows"), ("hy4_flash_mla-dsa-bq128", "sparse, prefill rows"),
-         ("swiglu_mlp", "dense MLP\n(layer 0)"), ("vocab_embedding", "embedding"), ("mla_gated_output", "gated output"),
-         ("hy4_flash_hc", "iHC mix"), ("reshape", "copies"))
+         ("hy4_flash_mla_fused-dsa", "sparse, decode and\nprefill rows"),
+         ("swiglu_mlp", "dense MLP\n(layer 0)"), ("vocab_embedding", "embedding"),
+         ("mla_gated_output_ring_scatter", "gated output and\nreduce-scatter"), ("mla_gated_output", "gated output"),
+         ("dense_expert_moe", "MoE experts\n(layer 1)"), ("hy4_flash_hc", "iHC mix"), ("reshape", "copies"))
 
 
 def trace(out):
@@ -319,6 +325,7 @@ def trace(out):
         label = next((s for k, s in SHORT if name.startswith(k)), None)
         if not label or dur < 12:
             continue
+        dur = min(dur, 1500 - start)  # label the part inside the window
         if dur >= 8.2 * max(len(line) for line in label.split("\n")):
             ax.text(start + dur / 2, tc_y, label, ha="center", va="center", fontsize=6.8, color=INK, linespacing=0.95)
         else:
@@ -333,9 +340,9 @@ def trace(out):
             ax.add_patch(Rectangle((start, vec_y - 0.3 + (0.32 if core.endswith("1") else 0)), max(dur, 6), 0.28,
                                    color=YELLOW, linewidth=0))
         elif name.startswith("hy4_flash_engram"):
-            ax.add_patch(Rectangle((start, dma_y - 0.3), dur, 0.6, color=GRAY, linewidth=0))
-            ax.text(start + dur / 2, dma_y, f"Rows of the first Engram layer: {dur:.0f} µs of 4 KiB host tiles",
-                    ha="center", va="center", fontsize=7.5, color=INK)
+            ax.add_patch(Rectangle((start + 1, dma_y - 0.3), dur - 2, 0.6, color=GRAY, linewidth=0))
+            ax.text(start + dur / 2, dma_y, f"Engram rows, one\nhead: {dur:.0f} µs", ha="center", va="center",
+                    fontsize=7.2, color=INK, linespacing=0.95)
     tec = sorted(s[2] for s in t["sparsecore"] if s[1] == "TEC 0")
     ax.annotate("IndexPool selection of 10/16 of the row\nblocks: 10 µs on each SparseCore", (tec[0] + 5, 0.36),
                 xytext=(tec[0] + 40, 0.52), fontsize=7.5, color=INK,

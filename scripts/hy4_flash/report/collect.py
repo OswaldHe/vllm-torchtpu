@@ -38,7 +38,7 @@ CHIP_HOUR = {"Spot": 0.573957, "3-year commitment": 1.22, "DWS Flex-start": 1.35
 def load(path):
     d = json.load(open(path))
     return {
-        "date": d["date"], "output_tok_s": round(d["output_throughput"], 1),
+        "date": d["date"], "output_tok_s": round(d["output_throughput"], 2),
         "total_tok_s": round(d["total_token_throughput"], 1),
         "tpot_ms": round(d["median_tpot_ms"], 3), "ttft_ms": round(d["median_ttft_ms"], 1),
         "per_user_tok_s": round(1000 / d["median_tpot_ms"], 1),
@@ -75,14 +75,15 @@ def revenue(row, prices):
 
 
 # --- Pareto fronts, sonnet or random 1k / 1k ---
-final = sweep("P128S") + sweep("PFS96")
+final = sweep("RPT")
 pareto = {
     "First port, 2026-12-18 (no speculation)": first("basefix"),
     "Pallas kernels, 2026-12-19 (no speculation)": first("k54"),
-    "Final kernels, no speculation": sweep("CNS"),
-    "Final, with DFly": final,
+    "Kernels of 2026-12-24, no speculation": sweep("CNS"),
+    "With DFly, 2026-12-24": sweep("P128S") + sweep("PFS96"),
+    "Final, with DFly, 2026-12-26": final,
 }
-by_length = {f"{isl // 1024}k": sweep("P128S", isl) for isl in (1024, 8192, 16384, 32768)}
+by_length = {f"{isl // 1024}k": sweep("RPT", isl) for isl in (1024, 8192, 16384, 32768)}
 
 # --- Speed over time: (tag, source dir, what changed) ---
 MILESTONES = [
@@ -105,8 +106,13 @@ SONNET = [
     ("CT7", "6f801f04", "Same configuration, sweep to 256 requests", KIT),
     ("AK", "32d15cb5", "Greedy tokens from vocabulary shards, two-stage verify kernel, every draft verified above 64 rows", KIT),
     ("SPON2", "95f6eae3", "Split iHC streams (sequence parallelism)", KIT),
-    ("P128S", "4b1e5712", "Final sweep", KIT),
+    ("P128S", "4b1e5712", "Sweep of Dec 24", KIT),
     ("RR2", "c9146ac9", "Routing before the all-gather", KIT),
+    ("KW", "2187327d", "One attention call per layer, window keys in 64-key pieces", KIT),
+    ("FR2", "4d64b231", "Gated attention output reduce-scattered in its kernel", KIT),
+    ("EG", "53eed0da", "IndexPool tiles in one pass, selection split between chips, Engram rows spread in a kernel", KIT),
+    ("LR3", "5dee8664", "Co-activation expert placement, MoE rows in the latent width", KIT),
+    ("RPT", "b2890a2e", "Final sweep", KIT),
 ]
 for tag, commit, what, base in SONNET:
     rows = {r["concurrency"]: r for r in sweep(tag, base=base)}
@@ -121,7 +127,13 @@ profit = [{"concurrency": r["concurrency"], "per_user_tok_s": r["per_user_tok_s"
 profit_ns = [{"concurrency": r["concurrency"], "per_user_tok_s": r["per_user_tok_s"],
               "revenue_list": round(revenue(r, LIST), 2)} for r in sweep("CNS")]
 
-out = {"pareto_1k": pareto, "by_length": by_length, "timeline": timeline, "profit": profit,
+# --- Draft counts at high concurrency: (drafts, correction, commit, tag) ---
+DRAFTS = [(7, "retrained", "5dee8664", "LR3"), (6, "retrained", "170c3bff", "K6R"), (5, "checkpoint", "5dee8664", "KF5")]
+draft_counts = [{"drafts": k, "correction": corr, "commit": commit,
+                 "rows": [dict(r, revenue_list=round(revenue(r, LIST), 2)) for r in sweep(tag)]}
+                for k, corr, commit, tag in DRAFTS]
+
+out = {"pareto_1k": pareto, "by_length": by_length, "timeline": timeline, "profit": profit, "draft_counts": draft_counts,
        "profit_no_speculation": profit_ns, "server_hour": {k: round(v * 8, 2) for k, v in CHIP_HOUR.items()},
        "prices": {"list": LIST, "lowest": LOWEST}}
 
@@ -130,9 +142,9 @@ FAMILIES = [
     ("MoE experts", ("dense_expert_moe",)),
     ("Collectives", ("all_reduce", "ring_scatter", "ring_gather", "distributed_all_gather", "take_ring_rows",
                      "all-gather", "matmul_all_reduce")),
-    ("Window attention", ("hy4_flash_mla-swa", "hy4_flash_mla_decode-swa")),
-    ("Sparse attention and IndexPool", ("hy4_flash_mla-dsa", "hy4_flash_mla_decode-dsa", "hy4_flash_dsa_compact",
-                                      "hy4_flash_indexpool", "hy4_flash_indexer")),
+    ("Window attention", ("hy4_flash_mla-swa", "hy4_flash_mla_decode-swa", "hy4_flash_mla_fused-swa")),
+    ("Sparse attention and IndexPool", ("hy4_flash_mla-dsa", "hy4_flash_mla_decode-dsa", "hy4_flash_mla_fused-dsa",
+                                      "hy4_flash_dsa_compact", "hy4_flash_indexpool", "hy4_flash_indexer")),
     ("Attention projections", ("mla_prologue", "mla_gated_output", "mla_tensorcore_kv_write")),
     ("iHC mix", ("hy4_flash_hc",)),
     ("Router and dense MLPs", ("sigmoid_topk_router", "dense_matmul", "swiglu_mlp")),
@@ -218,11 +230,13 @@ if os.path.isdir(runs):
         "c96, before split streams (32d15cb5)": families(f"{runs}/PFA/prof/c96/balanced", "custom_kernel", 30, 60),
         "c96, split streams (4b1e5712)": families(f"{runs}/PFS96/prof/c96/balanced", "custom_kernel", 30, 60),
         "c96, routing before the gather (c9146ac9)": families(f"{runs}/RRP/prof/c96/balanced", "custom_kernel", 30, 60),
+        "c96, final (b2890a2e)": families(f"{runs}/RPT/prof/c96/balanced", "custom_kernel", 25, 60),
     }
-    out["drafter_c96"] = families(f"{runs}/RRP/prof/c96/balanced", "dfly_proposer", 1.5, 3)
-    out["c1_target"] = families(f"{runs}/PR_lc2/prof/c1_1k/decode_only", "custom_kernel", 2, 9)
-    out["c1_drafter"] = families(f"{runs}/PR_lc2/prof/c1_1k/decode_only", "dfly_proposer", 0.3, 2)
-    out["trace_c96"] = trace_excerpt(f"{runs}/RRP/prof/c96/balanced", "custom_kernel", 30, 60, 1500)
+    out["drafter_c96"] = families(f"{runs}/RPT/prof/c96/balanced", "dfly_proposer", 1.5, 3)
+    out["c1_target"] = families(f"{runs}/RPT1/prof/c1_1k/decode_only", "custom_kernel", 2, 9)
+    # With the second draft path, the one-request drafter program is the tree's.
+    out["c1_drafter"] = families(f"{runs}/RPT1/prof/c1_1k/decode_only", "tree_branch_to_copy", 0.3, 2)
+    out["trace_c96"] = trace_excerpt(f"{runs}/RPT/prof/c96/balanced", "custom_kernel", 25, 60, 1500)
 with open(OUT, "w") as f:  # one top-level key per line
     f.write("{\n" + ",\n".join(f"{json.dumps(k)}: {json.dumps(v)}" for k, v in out.items()) + "\n}\n")
 print("wrote", OUT)
