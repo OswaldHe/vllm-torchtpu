@@ -56,7 +56,7 @@ def main():
             out.append(row(f"sonnet {isl // 1024}k / 1k", c, d))
             if d["failed"]:
                 print(f"warning: sonnet {isl} c{c} has {d['failed']} failed requests", file=sys.stderr)
-            points.append([f"sonnet {isl // 1024}k in / 1k out", f"{isl // 1024}k in", c,
+            points.append([f"ISL {isl // 1024}k / OSL 1k tokens", f"ISL {isl // 1024}k", c,
                            d["median_ttft_ms"], d["median_tpot_ms"],
                            1000 / d["median_tpot_ms"], d["total_token_throughput"],
                            d["output_throughput"], d["output_throughput"] / CHIPS,

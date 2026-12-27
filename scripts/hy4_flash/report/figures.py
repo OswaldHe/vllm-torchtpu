@@ -82,6 +82,9 @@ def when(stamp):
     return datetime.datetime.strptime(stamp, "%Y%m%d-%H%M%S")
 
 
+FINAL = "Final configuration with the DFly drafter, Dec 26"
+
+
 def pareto_1k(out):
     """Output tok/s against tok/s per user at 1k / 1k: how the front moved."""
     fig, ax = plt.subplots(figsize=(8, 5))
@@ -91,26 +94,32 @@ def pareto_1k(out):
         ys = [r["output_tok_s"] for r in rows]
         ax.plot(xs, ys, "-" + marker, color=color, linewidth=2, markersize=7, label=name,
                 markeredgecolor="white", markeredgewidth=0.8)
-        ax.annotate(f"c{rows[0]['concurrency']}", (xs[0], ys[0]), xytext=(6, -3), textcoords="offset points",
-                    fontsize=7.5, color=INK2)
-        ax.annotate(f"c{rows[-1]['concurrency']}", (xs[-1], ys[-1]), xytext=(-7, 3), textcoords="offset points",
-                    fontsize=7.5, color=INK2, ha="right")
-    final = {r["concurrency"]: r for r in M["pareto_1k"]["Final, with DFly, 2026-12-26"]}
-    for c, dx, dy in ((1, -30, 9), (32, 8, 4), (96, 10, 3)):
+        if name == FINAL:
+            continue  # the final line's markers get full labels below
+        ax.annotate(f"concurrency {rows[0]['concurrency']}", (xs[0], ys[0]), xytext=(7, -3),
+                    textcoords="offset points", fontsize=7.5, color=INK2)
+        ax.annotate(f"concurrency {rows[-1]['concurrency']}", (xs[-1], ys[-1]), xytext=(-8, 2),
+                    textcoords="offset points", fontsize=7.5, color=INK2, ha="right")
+    final = {r["concurrency"]: r for r in M["pareto_1k"][FINAL]}
+    # The points the report's summary and profit section cite.
+    for c, dx, dy, ha in ((1, -2, -34, "right"), (8, 9, 2, "left"), (32, 9, 2, "left"), (64, 9, -3, "left"),
+                          (256, 9, 6, "left")):
         r = final[c]
-        ax.annotate(f"c{c}: {r['output_tok_s']:,.0f} tok/s at {r['per_user_tok_s']:.0f} per user",
+        ax.annotate(f"concurrency {c}: {r['output_tok_s']:,.0f} output tok/s, "
+                    f"{r['per_user_tok_s']:.0f} tok/s per user",
                     (r["per_user_tok_s"], r["output_tok_s"]), xytext=(dx, dy), textcoords="offset points",
-                    fontsize=7.5, color=INK)
+                    fontsize=7.5, color=INK, ha=ha)
     ax.set_yscale("log")
     ax.yaxis.set_major_locator(matplotlib.ticker.FixedLocator([50, 100, 200, 500, 1000, 2000, 5000, 10000]))
     ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
     ax.yaxis.set_major_formatter(matplotlib.ticker.StrMethodFormatter("{x:,.0f}"))
     ax.set_ylim(50, 14000)
-    ax.set_xlim(0, 1.09 * max(r["per_user_tok_s"] for rows in M["pareto_1k"].values() for r in rows))
-    ax.set_xlabel("Interactivity: output tok/s per user (1,000 / median TPOT)", color=INK)
-    ax.set_ylabel("Output tok/s, whole v6e-8 (log scale)", color=INK)
-    ax.set_title("1k input / 1k output, concurrency 1 to 256: each build's throughput against interactivity",
-                 fontsize=9, color=INK, loc="left")
+    ax.set_xlim(-95, 1.09 * max(r["per_user_tok_s"] for rows in M["pareto_1k"].values() for r in rows))
+    ax.set_xticks(range(0, 901, 100))
+    ax.set_xlabel("Interactivity (output tok/s per user = 1,000 / median TPOT in ms)", color=INK)
+    ax.set_ylabel("Output throughput (tok/s, 8-chip server, log scale)", color=INK)
+    ax.set_title("Workload: 1,024 input tokens and 1,024 output tokens per request.\n"
+                 "Each marker is one concurrency (requests in flight).", fontsize=9, color=INK, loc="left")
     style(ax)
     ax.legend(fontsize=8, frameon=False, loc="lower right")
     fig.tight_layout()
@@ -118,11 +127,11 @@ def pareto_1k(out):
 
 
 STEP_NAMES = {
-    "basefix": "First port", "k20full": "Pallas attention,\nIndexPool, iHC", "k37": "MoE and routing\nkernels",
+    "basefix": "Baseline build", "k20full": "Pallas attention,\nIndexPool, iHC", "k37": "MoE and routing\nkernels",
     "k54": "Every block on Pallas,\nPallas all-reduces", "k57": "Engram hash on device,\nrows by host DMA",
     "k61": "Expert placement,\nfused all-reduces", "kSC6": "Engram reads on\nSparseCores",
-    "kDF5full": "DFly drafter,\n5 drafts", "SW7": "7 drafts, skipping,\nretrained correction",
-    "AK": "Shard argmax,\ntwo-stage verify", "SPON2": "Split iHC streams", "P128S": "Sweep of Dec 24",
+    "kDF5full": "DFly drafter,\n5 draft tokens per step", "SW7": "7 draft tokens per step,\nskipping, retrained correction",
+    "AK": "Greedy tokens from shards,\ntwo-stage verify", "SPON2": "Split iHC streams", "P128S": "Sweep of Dec 24",
     "RR2": "Routing before\nthe all-gather", "KW": "One attention call\nper layer",
     "FR2": "Gated output with\nits reduce-scatter", "EG": "IndexPool and\nEngram kernels",
     "LR3": "Co-activation placement,\nlatent MoE rows", "RPT": "Final sweep",
@@ -131,13 +140,13 @@ STEP_NAMES = {
 
 def trajectory(out):
     """Output tok/s of one request and of 64 requests after each step, in time order."""
-    kinds = {"plain": (BLUE, "o", "No speculation (random 1k / 1k)"),
-             "dfly-random": (ORANGE, "s", "DFly, first build (random 1k / 1k, temperature 0.9)"),
-             "dfly-sonnet": (AQUA, "^", "DFly (sonnet 1k / 1k, greedy)")}
+    kinds = {"plain": (BLUE, "o", "No speculative decoding (random prompts)"),
+             "dfly-random": (ORANGE, "s", "DFly drafter, first build (random prompts, temperature 0.9)"),
+             "dfly-sonnet": (AQUA, "^", "DFly drafter (sonnet prompts, greedy)")}
     steps = [t for t in M["timeline"] if t["tag"] in STEP_NAMES]
     fig, axes = plt.subplots(3, 1, figsize=(12, 9.4), sharex=True)
-    panels = ((axes[0], "c1", "One request"), (axes[1], "c64", "64 concurrent requests"),
-              (axes[2], "c96", "96 concurrent requests (measured from Dec 24)"))
+    panels = ((axes[0], "c1", "Concurrency 1 (workload: 1,024 input tokens, 1,024 output tokens)"),
+              (axes[1], "c64", "Concurrency 64"), (axes[2], "c96", "Concurrency 96 (measured from Dec 24)"))
     for ax, key, title in panels:
         for kind, (color, marker, label) in kinds.items():
             pts = [(i, t[key]["output_tok_s"]) for i, t in enumerate(steps) if t["kind"] == kind and t.get(key)]
@@ -146,7 +155,7 @@ def trajectory(out):
             for x, y in pts:
                 ax.annotate(f"{y:,.0f}", (x, y), xytext=(0, 8), textcoords="offset points", fontsize=8,
                             color=INK, ha="center")
-        ax.set_ylabel("Output tok/s", color=INK)
+        ax.set_ylabel("Output throughput (tok/s)", color=INK)
         ax.set_title(title, fontsize=9.5, color=INK, loc="left")
         ax.set_ylim(0, max(t[key]["output_tok_s"] for t in steps if t.get(key)) * 1.18)
         ax.yaxis.set_major_formatter(matplotlib.ticker.StrMethodFormatter("{x:,.0f}"))
@@ -168,18 +177,18 @@ def acceptance(out):
     """Acceptance by draft position, the checkpoint's DFly against the final configuration."""
     tasks = C["acceptance_by_position"]["tasks"]
     names = {"Python code": "Python code instructions", "JSON (json-mode-eval)": "json-mode-eval",
-             "Creative writing": "no_robots Generation"}
-    fig, axes = plt.subplots(1, len(tasks), figsize=(10.5, 2.9), sharey=True)
+             "Creative writing": "Creative writing"}
+    fig, axes = plt.subplots(1, len(tasks), figsize=(12.5, 3.2), sharey=True)
     for ax, (name, t) in zip(axes, tasks.items()):
-        ax.plot(range(1, 6), t["start"], "-s", color=ORANGE, linewidth=2, markersize=5, label="Checkpoint DFly, 5 drafts")
-        ax.plot(range(1, 8), t["final"], "-o", color=BLUE, linewidth=2, markersize=5, label="Final, 7 drafts")
+        ax.plot(range(1, 6), [100 * v for v in t["start"]], "-s", color=ORANGE, linewidth=2, markersize=5, label="Checkpoint DFly, 5 draft tokens per step")
+        ax.plot(range(1, 8), [100 * v for v in t["final"]], "-o", color=BLUE, linewidth=2, markersize=5, label="Final drafter, 7 draft tokens per step")
         ax.set_title(names.get(name, name), fontsize=8.5, color=INK, loc="left")
         ax.set_xticks(range(1, 8))
-        ax.set_ylim(0, 1)
+        ax.set_ylim(0, 100)
         style(ax)
-    axes[0].set_ylabel("Share of steps that accept the draft", color=INK, fontsize=8)
-    axes[2].set_xlabel("Draft position in the window", color=INK, fontsize=8.5)
-    axes[-1].legend(fontsize=7.5, frameon=False, loc="upper right")
+    axes[0].set_ylabel("Steps that accept the draft token (%)", color=INK, fontsize=8)
+    axes[2].set_xlabel("Position of the draft token in the step (1 = first draft token)", color=INK, fontsize=8.5)
+    axes[0].legend(fontsize=7, frameon=False, loc="lower left")
     fig.tight_layout()
     save(fig, out, "acceptance_by_position")
 
@@ -190,16 +199,16 @@ def tasks(out):
     fig, ax = plt.subplots(figsize=(8, 3.6))
     for i, (name, a0, a1, t0, t1, change) in enumerate(rows):
         ax.plot([t0, t1], [i, i], "-", color=GRAY, linewidth=2, zorder=1)
-        ax.plot(t0, i, "s", color=ORANGE, markersize=8, zorder=2, label="Checkpoint DFly (5 drafts)" if i == 0 else None)
-        ax.plot(t1, i, "o", color=BLUE, markersize=8, zorder=2, label="Final configuration" if i == 0 else None)
-        ax.annotate(f"{1000 / t1:,.0f} tok/s per user ({change:+.1f} % TPOT paired, {a1:.2f} tokens a step)",
+        ax.plot(t0, i, "s", color=ORANGE, markersize=8, zorder=2, label="Checkpoint DFly (5 draft tokens per step)" if i == 0 else None)
+        ax.plot(t1, i, "o", color=BLUE, markersize=8, zorder=2, label="Final drafter (7 draft tokens per step)" if i == 0 else None)
+        ax.annotate(f"{1000 / t1:,.0f} tok/s per user ({change:+.1f} % TPOT paired, {a1:.2f} tokens per step)",
                     (max(t0, t1), i), xytext=(8, -3), textcoords="offset points", fontsize=7.5, color=INK)
     ax.set_yticks(range(len(rows)))
     ax.set_yticklabels([r[0] for r in rows], fontsize=8, color=INK)
     ax.set_xlim(0.9, 6.6)
-    ax.set_xlabel("Median TPOT at concurrency 1, ms (lower is faster)", color=INK)
+    ax.set_xlabel("Median TPOT at concurrency 1 (ms, lower is faster)", color=INK)
     style(ax, grid="x")
-    ax.legend(fontsize=8, frameon=False, loc="lower right")
+    ax.legend(fontsize=8, frameon=False, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2)
     fig.tight_layout()
     save(fig, out, "tasks_tpot_c1")
 
@@ -208,7 +217,7 @@ def sc_ablation(out):
     """Latency change of each SparseCore switch by context length and concurrency."""
     a = C["sparsecore_ablation"]
     names, cols = list(a["rows"]), a["columns"]
-    fig, ax = plt.subplots(figsize=(9.4, 2.7))
+    fig, ax = plt.subplots(figsize=(10.6, 3.0))
     cmap = matplotlib.colors.LinearSegmentedColormap.from_list("div", [BLUE, "#f2f2f2", RED])
     data = [a["rows"][n] for n in names]
     ax.imshow(data, cmap=cmap, vmin=-12, vmax=12, aspect="auto")
@@ -217,7 +226,7 @@ def sc_ablation(out):
             ax.text(j, i, f"{v:+.1f}", ha="center", va="center", fontsize=8.5,
                     color="white" if abs(v) > 6 else INK, fontweight="bold" if v <= -3 else "normal")
     ax.set_xticks(range(len(cols)))
-    ax.set_xticklabels(cols, fontsize=8, color=INK)
+    ax.set_xticklabels(cols, fontsize=7, color=INK)
     ax.set_yticks(range(len(names)))
     ax.set_yticklabels(["KV compaction", "Second compaction run\n(TensorCore attends while\nSparseCores copy)",
                         "SparseCore share of\nthe IndexPool selection"], fontsize=8, color=INK)
@@ -227,9 +236,9 @@ def sc_ablation(out):
     ax.tick_params(which="both", length=0)
     for s in ax.spines.values():
         s.set_visible(False)
-    ax.set_title("Change of the median inter-token latency when the switch is on, % (negative is faster)",
+    ax.set_title("Change of the median inter-token latency when the setting is on, in % (negative is faster)",
                  fontsize=9, color=INK, loc="left")
-    ax.set_xlabel("Input length and concurrency", color=INK, fontsize=8.5)
+    ax.set_xlabel("Input length (tokens) and concurrency (requests in flight)", color=INK, fontsize=8.5)
     fig.tight_layout()
     save(fig, out, "sparsecore_ablation")
 
@@ -241,7 +250,7 @@ def engram_wait(out):
     for i, (name, forward, wait) in enumerate(rows):
         ax.barh(i, wait, height=0.56, color=BLUE)
         ax.text(wait + 14, i, f"{wait:,.0f} µs" if wait >= 1 else f"{wait} µs", va="center", fontsize=8, color=INK)
-        ax.text(1790, i, f"forward {forward / 1000:.2f} ms", va="center", ha="right", fontsize=8, color=INK2)
+        ax.text(1790, i, f"forward pass {forward / 1000:.2f} ms", va="center", ha="right", fontsize=8, color=INK2)
     ax.set_yticks(range(len(rows)))
     ax.set_yticklabels([r[0] for r in rows], fontsize=8, color=INK)
     ax.invert_yaxis()
@@ -275,7 +284,8 @@ def step_breakdown(out):
     ax.invert_yaxis()
     ax.set_xlim(0, 42)
     ax.set_ylim(len(profiles) - 0.5, -0.5)
-    ax.set_xlabel("Device time of one target forward on rank 0, ms (1,024 tokens, 96 requests)", color=INK, fontsize=8.5)
+    ax.set_xlabel("Device time of one target forward pass on one chip (ms), for a 1,024-token step at concurrency 96",
+                  color=INK, fontsize=8.5)
     style(ax, grid="x")
     handles = [Rectangle((0, 0), 1, 1, color=FAMILY_COLOR[f]) for f in fams]
     ax.legend(handles, fams, fontsize=7.5, frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.46, 1.26))
@@ -303,8 +313,8 @@ def trace(out):
     top.set_xlim(0, t["forward_ms"])
     top.set_ylim(0, 1)
     top.set_yticks([])
-    top.set_title(f"One target forward on rank 0, {t['forward_ms']:.1f} ms: 42 layers, 1,024 tokens, 96 requests "
-                  "(the box is the part below)", fontsize=9, color=INK, loc="left")
+    top.set_title(f"One target forward pass on one chip, {t['forward_ms']:.1f} ms: 42 layers, a 1,024-token step at "
+                  "concurrency 96 (the box is the part below)", fontsize=9, color=INK, loc="left")
     top.set_xlabel("ms", color=INK2, fontsize=8, labelpad=1)
     for s in ("top", "right", "left"):
         top.spines[s].set_visible(False)
@@ -344,7 +354,7 @@ def trace(out):
             ax.text(start + dur / 2, dma_y, f"Engram rows, one\nhead: {dur:.0f} µs", ha="center", va="center",
                     fontsize=7.2, color=INK, linespacing=0.95)
     tec = sorted(s[2] for s in t["sparsecore"] if s[1] == "TEC 0")
-    ax.annotate("IndexPool selection of 10/16 of the row\nblocks: 10 µs on each SparseCore", (tec[0] + 5, 0.36),
+    ax.annotate("IndexPool selection of 10/16 of the row\nblocks: 9 µs on each SparseCore", (tec[0] + 5, 0.36),
                 xytext=(tec[0] + 40, 0.52), fontsize=7.5, color=INK,
                 arrowprops=dict(arrowstyle="-", color=INK2, linewidth=0.6))
     ax.set_yticks([tc_y, dma_y, vec_y])
@@ -352,7 +362,7 @@ def trace(out):
                        fontsize=8, color=INK)
     ax.set_ylim(-0.5, 4.3)
     ax.set_xlim(0, 1500)
-    ax.set_xlabel("µs from the start of the forward: embedding, layer 0, the first Engram layer, layer 1",
+    ax.set_xlabel("µs from the start of the forward pass: embedding, layer 0, the first Engram layer, layer 1",
                   color=INK, fontsize=8.5)
     style(ax, grid="x")
     handles = [Rectangle((0, 0), 1, 1, color=c) for c in FAMILY_COLOR.values()]
@@ -370,24 +380,25 @@ def profit(out):
     ax.plot(xs, [r["revenue_list"] for r in rows], "-o", color=BLUE, linewidth=2, markersize=7,
             label="Revenue with DFly at the list price (\\$0.07 input, \\$0.281 output per million tokens)")
     ax.plot(xs, [r["revenue_lowest"] for r in rows], "-^", color=AQUA, linewidth=2, markersize=7,
-            label="Revenue with DFly at the lowest OpenRouter price (\\$0.035, \\$0.1405)")
+            label="Revenue with DFly at the lowest OpenRouter price (\\$0.035 input, \\$0.1405 output per million tokens)")
     ns = {r["concurrency"]: r for r in M["profit_no_speculation"]}
     ax.plot([i for i, r in enumerate(rows) if r["concurrency"] in ns],
             [ns[r["concurrency"]]["revenue_list"] for r in rows if r["concurrency"] in ns], "-s", color=ORANGE,
-            linewidth=2, markersize=6, label="Revenue without speculation at the list price")
+            linewidth=2, markersize=6, label="Revenue without speculative decoding at the list price")
     for name, cost in M["server_hour"].items():
         ax.axhline(cost, color=INK2, linewidth=0.9, linestyle=(0, (4, 3)))
         ax.text(len(rows) - 0.42, cost + 0.18, f"{name}: \\${cost:.2f}", fontsize=7.5, color=INK, ha="left")
     for i, r in enumerate(rows):
         ax.annotate(f"{r['per_user_tok_s']:.0f}", (i, r["revenue_list"]), xytext=(0, 8), textcoords="offset points",
                     fontsize=7, color=INK2, ha="center")
-    ax.set_title("Dashed lines: what the server costs per hour. Numbers on the blue line: tok/s per user.",
+    ax.set_title("Dashed lines: server cost in USD per hour. Numbers on the blue line: interactivity in tok/s per user.",
                  fontsize=9, color=INK, loc="left")
     ax.set_xticks(list(xs))
     ax.set_xticklabels([str(r["concurrency"]) for r in rows])
     ax.set_xlim(-0.4, len(rows) + 1.7)
     ax.set_ylim(0, 23)
-    ax.set_xlabel("Concurrent requests (sonnet 1k input / 1k output, greedy)", color=INK)
+    ax.set_xlabel("Concurrency (requests in flight); workload: 1,024 input and 1,024 output tokens, greedy",
+                  color=INK)
     ax.set_ylabel("USD per server-hour (8 chips)", color=INK)
     style(ax, grid="y")
     ax.legend(fontsize=7.5, frameon=False, loc="upper left", bbox_to_anchor=(0.0, 0.93))

@@ -77,17 +77,17 @@ def revenue(row, prices):
 # --- Pareto fronts, sonnet or random 1k / 1k ---
 final = sweep("RPT")
 pareto = {
-    "First port, 2026-12-18 (no speculation)": first("basefix"),
-    "Pallas kernels, 2026-12-19 (no speculation)": first("k54"),
-    "Kernels of 2026-12-24, no speculation": sweep("CNS"),
-    "With DFly, 2026-12-24": sweep("P128S") + sweep("PFS96"),
-    "Final, with DFly, 2026-12-26": final,
+    "Baseline build, Dec 18 (no speculative decoding)": first("basefix"),
+    "Pallas kernels, Dec 19 (no speculative decoding)": first("k54"),
+    "Kernels of Dec 24 (no speculative decoding)": sweep("CNS"),
+    "With the DFly drafter, Dec 24": sweep("P128S") + sweep("PFS96"),
+    "Final configuration with the DFly drafter, Dec 26": final,
 }
 by_length = {f"{isl // 1024}k": sweep("RPT", isl) for isl in (1024, 8192, 16384, 32768)}
 
 # --- Speed over time: (tag, source dir, what changed) ---
 MILESTONES = [
-    ("basefix", "plain", "7fd6ddda", "First port: XLA ops, shared sparse-MLA kernel, SparseCore gathers"),
+    ("basefix", "plain", "7fd6ddda", "Baseline build: XLA ops, shared sparse-MLA kernel, SparseCore gathers"),
     ("k20full", "plain", "4568fafc", "Attention, IndexPool and iHC as Pallas kernels; FP8 linears as bf16; parameter banks"),
     ("k37", "plain", "12f8b958", "Routing and dense-expert MoE kernels"),
     ("k54", "plain", "a88219a5", "Every block as a Pallas kernel; Pallas all-reduces"),

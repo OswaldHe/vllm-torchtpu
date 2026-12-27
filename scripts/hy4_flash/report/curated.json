@@ -159,15 +159,15 @@
  "sparsecore_ablation": {
   "source": "SparseCore co-design report of 2026-12-21, ablation table: change of the greedy median inter-token latency (%) when one switch is turned on, 5 drafts, random prompts",
   "columns": [
-   "1k c1",
-   "8k c1",
-   "16k c1",
-   "32k c1",
-   "1k c8",
-   "8k c8",
-   "16k c8",
-   "32k c8",
-   "1k c32"
+   "1k input tokens\nconcurrency 1",
+   "8k input tokens\nconcurrency 1",
+   "16k input tokens\nconcurrency 1",
+   "32k input tokens\nconcurrency 1",
+   "1k input tokens\nconcurrency 8",
+   "8k input tokens\nconcurrency 8",
+   "16k input tokens\nconcurrency 8",
+   "32k input tokens\nconcurrency 8",
+   "1k input tokens\nconcurrency 32"
   ],
   "rows": {
    "KV compaction on the SparseCores": [
