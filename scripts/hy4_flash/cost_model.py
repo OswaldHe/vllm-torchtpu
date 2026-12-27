@@ -14,6 +14,7 @@
 """Speed and hourly margin of a v6e-8 server, from `vllm bench serve` results.
 
 Usage: python3 cost_model.py SWEEP_DIR ISL [chat|agentic]
+       python3 cost_model.py SWEEP_DIR specbench
        python3 cost_model.py REPLAY_DIR replay
 
 Reads SWEEP_DIR/sonnet_isl{ISL}_c*.json (bench_sweep.sh results) and prints
@@ -23,6 +24,8 @@ prices. "chat" bills every input token as new input. "agentic" bills input
 in Artificial Analysis's 7:2:1 mix of cache hits, new input and output: 7 of
 every 9 input tokens at the cache-hit price. The sonnet sweeps run with
 prefix caching off, so the server prefills every input token either way.
+"specbench" reads SWEEP_DIR's Spec-Bench results (specbench_c*_sweep_TAG.json beside
+the sweep folder, bench_sweep.sh's names) with chat billing.
 "replay" reads REPLAY_DIR/c*.json (dfx/agentic_replay.py results) and bills
 the input tokens the device cache or the host store served at the cache-hit
 price, the rest as new input.
@@ -30,6 +33,7 @@ price, the rest as new input.
 
 import glob
 import json
+import os
 import re
 import sys
 
@@ -58,8 +62,13 @@ PRICES = {
 
 def load(sweep_dir, isl):
     rows = []
-    for path in glob.glob(f"{sweep_dir}/sonnet_isl{isl}_c*.json"):
-        conc = int(re.search(r"_c(\d+)\.json$", path).group(1))
+    if isl == "specbench":
+        folder, tag = os.path.split(os.path.normpath(sweep_dir))
+        paths = glob.glob(f"{folder}/specbench_c*_{tag}.json")
+    else:
+        paths = glob.glob(f"{sweep_dir}/sonnet_isl{isl}_c*.json")
+    for path in paths:
+        conc = int(re.search(r"_c(\d+)[._]", os.path.basename(path)).group(1))
         r = json.load(open(path))
         rows.append(
             {
@@ -116,6 +125,10 @@ def main():
         mix, tail = "replay", "P90"
         rows = load_replay(sweep_dir)
         print(f"Speed, Claude Code replay, from {sweep_dir}:\n")
+    elif sys.argv[2] == "specbench":
+        mix, tail = "chat", "P99"
+        rows = load(sweep_dir, "specbench")
+        print(f"Speed, Spec-Bench, from {sweep_dir}:\n")
     else:
         isl, tail = int(sys.argv[2]), "P99"
         mix = sys.argv[3] if len(sys.argv) > 3 else "chat"

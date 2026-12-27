@@ -1641,13 +1641,13 @@ kernel copies the 7.1 MB of every routed expert once per layer.
   input token per output token, so one million output tokens earn $0.351
   together with their input tokens. The server runs at the given
   concurrency for the whole hour.
-- **Service level.** At every concurrency from 16 to 256, interactivity is
-  above 110 tok/s per user.
+- **Service level.** On the 1k / 1k workload, interactivity is above
+  110 tok/s per user at every concurrency from 16 to 256.
 - **Rounding.** Revenue is computed from the unrounded token rates and the
   unrounded Spot price ($4.5917 per hour), so a cell can differ by a cent,
   or a break-even rate by 2 tok/s, from what the rounded columns give.
 
-### When the server earns more than it costs
+### Margin on the 1k / 1k workload by server price
 
 ![Revenue per server-hour against server cost by price basis](../assets/hy4_flash/report/profit.png)
 
@@ -1696,24 +1696,50 @@ price:
 - **Value of throughput.** At concurrency 256, each percent of output
   throughput is worth $0.12 of revenue per hour.
 
-### Where revenue stays below cost
+### Margin on chat prompts, long inputs and agent sessions
 
-- **Agentic traffic.** Coding agents resend their history. Providers bill
-  cached input tokens at $0.003 per million, which is 4 % of the price of
-  new input tokens. With prefix caching and host offload, the session
-  replay of Dec 24 earned $2.40 per server-hour at concurrency 8, because
-  89 % of its input tokens bill at the cached price. Its highest revenue
-  was $2.58 per server-hour at concurrency 32, where TTFT was 40 s. List
-  token prices would have to rise 1.78 times to cover the Spot price.
-- **Long inputs.** On the 8k / 1k workload, assume that 7 of every 9 input
-  tokens bill at the cached price, as in an agentic mix. The highest
-  revenue is then $4.10 per server-hour, at concurrency 96.
-- **Natural chat.** The drafter averages about 3 tokens per step on chat
-  prompts, against 4.6 tokens per step on sonnet text. At concurrency 32,
-  Spec-Bench prompts give an output throughput of 3,932 tok/s where the
-  sonnet prompts give 5,260 tok/s. A chat workload reaches the break-even
-  output throughput at a higher concurrency than this sweep, or not at all
-  on the 3-year commitment.
+The table gives the margin of the other measured workloads on the final
+build, at the list token price. Every input token bills as new input,
+except in the last row. The chat rows at concurrency 96 and above send the
+480 Spec-Bench prompts three times (1,440 requests).
+
+| Workload | Draft tokens per step | Lowest concurrency that covers the Spot cost | Highest revenue (USD per server-hour) | Margin there on Spot (USD per hour) | Margin there on a 3-year commitment (USD per hour) |
+| :--- | ---: | :--- | :--- | ---: | ---: |
+| Chat prompts (Spec-Bench, up to 512 output tokens) | 5 | not run below concurrency 96 | $10.93 at concurrency 192 | +$6.33 | +$1.17 |
+| Chat prompts (Spec-Bench, up to 512 output tokens) | 6 | not run below concurrency 96 | $10.24 at concurrency 192 | +$5.65 | +$0.48 |
+| Chat prompts (Spec-Bench, up to 512 output tokens) | 7 | 32: 137 tok/s per user, TTFT 0.07 s | $9.57 at concurrency 192 | +$4.98 | -$0.19 |
+| 8k / 1k, sonnet prompts | 7 | 16: 162 tok/s per user, TTFT 0.49 s | $8.12 at concurrency 96 | +$3.53 | -$1.64 |
+| 16k / 1k, sonnet prompts | 7 | 8: 200 tok/s per user, TTFT 0.86 s | $7.41 at concurrency 128 | +$2.82 | -$2.35 |
+| 32k / 1k, sonnet prompts | 7 | 2: 428 tok/s per user, TTFT 1.2 s | $7.21 at concurrency 64 | +$2.62 | -$2.55 |
+| Claude Code session replay without prefix caching | 7 | 4 (the one point run): 123 tok/s per user, TTFT 11 s | $5.09 at concurrency 4 | +$0.50 | -$4.67 |
+| Claude Code session replay with prefix caching and host offload, cache hits at the cached price | 7 | none | $2.48 at concurrency 8 (the one point run) | -$2.12 | -$7.28 |
+
+- **Chat prompts cover the 3-year cost with five draft tokens per step.**
+  Chat prompts average 2.8 to 2.9 tokens per step, against 4.7 on sonnet
+  text, so the 8 rows of a request with seven draft tokens earn less. With
+  five draft tokens a request takes 6 rows, and 170 requests fit in a step
+  in place of 128. At concurrency 128 the server gives 8,859 output tok/s,
+  which is $10.60 per hour. That is $0.84 above the 3-year cost and $6.00
+  above the Spot cost, at 80 tok/s per user and a TTFT of 0.27 s. At
+  concurrency 192 the margin on the 3-year commitment is $1.17 per hour,
+  the revenue also covers DWS Flex-start by $0.13 per hour, and the TTFT
+  is 2.7 s. With seven draft tokens the highest revenue is $0.19 per hour
+  below the 3-year cost.
+- **Long inputs cover the Spot cost.** A step holds 1,024 tokens, and a
+  prefill token earns $0.07 per million where an output token earns $0.281
+  per million. The highest revenue of the three long-input workloads is
+  $7.21 to $8.12 per hour, which is 17 to 26 % below the 3-year cost.
+- **Agent sessions with cached-token prices stay below every server cost.**
+  Coding agents resend their history, and providers bill cached input
+  tokens at $0.003 per million, which is 4 % of the price of new input
+  tokens. In the replay a turn has 79,478 input tokens on average, and
+  89 % of them are cache hits. At concurrency 8 the server serves 51,344
+  tokens per second (input plus output) and earns $2.48 per hour. The
+  device KV cache holds 260,096 tokens, which is about three such
+  sessions, so the other sessions wait for a place: the median TTFT is
+  8.3 s. Without prefix caching the server prefills 19,480 input tok/s and
+  every one bills as new input. That earns $5.09 per hour at concurrency 4,
+  with a TTFT of 11 s.
 - **Idle hours and other costs.** Disks, network egress and operations
   aren't counted.
 
@@ -1866,6 +1892,18 @@ CONCS="$C 192 256" SPEC_CONCS="1 32" PROFILE_CONC=96 ENV_EXTRA="$FINAL" \
 python3 sweep_tables.py RPT               # its table and plot points
 python3 cost_model.py bench_hy4/sweep_RPT 1024 chat   # revenue and margins
 K=6 CONCS="64 96 128" ENV_EXTRA="$FINAL" dfx/sonnet_points.sh K6R   # six drafts
+# Section 9: chat prompts at high concurrency with 5, 6 and 7 drafts.
+for K in 5 6 7; do
+  K=$K CONCS= SPEC_CONCS="96 128 192 256" SPEC_PROMPTS=1440 \
+    ENV_EXTRA="$FINAL" dfx/sonnet_points.sh CK$K
+  python3 cost_model.py bench_hy4/sweep_CK$K specbench
+done
+# Section 9: the session replay on the final build, with host offload and
+# without prefix caching (the first server of agentic_drive.sh).
+export TPU_GREEDY_TOP_TOKENS=1 TPU_HY4_SEQUENCE_PARALLEL=1
+NO_CHECK=1 CONCS=8 dfx/offload_drive.sh OFF5
+python3 cost_model.py bench_hy4/agentic_OFF5 replay
+CONCS=4 dfx/agentic_drive.sh
 dfx/agentic_drive.sh                      # the Claude Code session replay
 dfx/qk_drive.sh; dfx/qf2_drive.sh         # DFly start and final on standard tasks
 ```

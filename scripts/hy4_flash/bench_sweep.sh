@@ -17,6 +17,8 @@
 # vllm bench serve against localhost:8000: sonnet slices (raw text, no chat template, ignore EOS) at
 # ISL 1k/8k/16k/32k x 1,024 output over a concurrency sweep (the Pareto points), then Spec-Bench
 # (512 output tokens, no_think, dfly/bench_specbench.sh) at c1 and c32. Greedy. Results: bench_hy4/sweep_TAG/*.json.
+# SPEC_PROMPTS sets the Spec-Bench request count above concurrency 1 (default 480, the whole set;
+# a larger count repeats the prompts).
 . "$(dirname "${BASH_SOURCE[0]}")/kit_env.sh"
 cd "$(dirname "$(realpath "$0")")"
 source $VLLM_VENV/bin/activate
@@ -43,7 +45,7 @@ for c in $L8; do run 8192 $c; done
 for c in $L16; do run 16384 $c; done
 for c in $L32; do run 32768 $c; done
 for c in $LS; do
-  dfly/bench_specbench.sh $c $(( c == 1 ? 80 : 480 )) sweep_$TAG > logs/sweep_${TAG}_specbench_c${c}.log 2>&1
+  dfly/bench_specbench.sh $c $(( c == 1 ? 80 : ${SPEC_PROMPTS:-480} )) sweep_$TAG > logs/sweep_${TAG}_specbench_c${c}.log 2>&1
 done
 echo "$(date +%H:%M) specbench done"
 # Reasoning with thinking on: Spec-Bench math_reasoning, reasoning_effort high, up to 4,096 tokens.
