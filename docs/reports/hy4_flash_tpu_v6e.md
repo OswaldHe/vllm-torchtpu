@@ -395,21 +395,26 @@ The server uses the chips this way:
 Per accelerator, from Google's and NVIDIA's own pages (the appendix quotes
 each source):
 
-| Property, per accelerator | TPU v6e | NVIDIA H100 SXM | NVIDIA B200 |
+| Property, per accelerator (unit) | TPU v6e | NVIDIA H100 SXM | NVIDIA B200 |
 | :--- | ---: | ---: | ---: |
-| Peak bf16 compute | 918 TFLOPs | 1,979 teraFLOPS with sparsity | 2.25 PFLOPS dense (36 PFLOPS with sparsity for 8 GPUs) |
-| FP8 compute | none in the MXU | 3,958 teraFLOPS with sparsity | 4.5 PFLOPS dense (72 PFLOPS with sparsity for 8 GPUs) |
-| Memory | 32 GB | 80 GB | 180 GB (1,440 GB for 8 GPUs) |
-| Memory bandwidth | 1,638 GBps | 3.35 TB/s | 8 TB/s (64 TB/s for 8 GPUs) |
-| Chip-to-chip link | ICI, 800 GBps bidirectional | NVLink, 900 GB/s | NVLink, 1.8 TB/s |
-| Second processor for irregular work | 2 SparseCores | none | none |
-| 8-accelerator server, on demand | $21.60 per hour | $88.49 per hour | not offered |
-| 8-accelerator server, 3-year commitment | $9.76 per hour | $38.86 per hour | $56.71 per hour |
+| Peak bf16 compute, dense (TFLOPS) | 918 | not published | 2,250 |
+| Peak bf16 compute, with sparsity (TFLOPS) | not published | 1,979 | 4,500 |
+| Peak FP8 compute, dense (TFLOPS) | 0 (the MXU takes no FP8) | not published | 4,500 |
+| Peak FP8 compute, with sparsity (TFLOPS) | 0 (the MXU takes no FP8) | 3,958 | 9,000 |
+| Memory (GB) | 32 | 80 | 180 |
+| Memory bandwidth (GB/s) | 1,638 | 3,350 | 8,000 |
+| Chip-to-chip link | ICI | NVLink | NVLink |
+| Chip-to-chip link bandwidth (GB/s) | 800 | 900 | 1,800 |
+| Second processors for irregular work (count) | 2 (SparseCores) | 0 | 0 |
+| 8-accelerator server, on demand (USD per hour) | 21.60 | 88.49 | not offered |
+| 8-accelerator server, 3-year commitment (USD per hour) | 9.76 | 38.86 | 56.71 |
 
-The B200 per-GPU figures are NVIDIA's 8-GPU totals divided by 8, with dense
-taken as half the sparse figure as NVIDIA's footnote says. TPU prices are
-for us-east1, and GPU prices are for us-central1 (`a3-highgpu-8g` and
-`a4-highgpu-8g`).
+Each row uses one unit. The sources write 1,000 TFLOPS as 1 PFLOPS and
+1,000 GB/s as 1 TB/s, and Google writes GB/s as GBps. The B200 figures per
+GPU are NVIDIA's totals for 8 GPUs divided by 8. NVIDIA gives the B200
+compute with sparsity and says that dense is half of it. Its H100 page
+gives compute with sparsity only. TPU prices are for us-east1, and GPU
+prices are for us-central1 (`a3-highgpu-8g` and `a4-highgpu-8g`).
 
 What the differences mean for this model:
 
@@ -431,7 +436,7 @@ What the differences mean for this model:
   B200s give 1.13 TB/s per dollar of hourly server cost.
   These figures are arithmetic from the table, and the two price lists are
   for different regions.
-- **Links.** The v6e's 800 GBps is the two-way total of a chip's four
+- **Links.** The v6e's 800 GB/s is the two-way total of a chip's four
   links. NVLink's figure is per GPU, so the figures in that row aren't on
   one basis. On this server, collectives took 22 % of a 1,024-token forward
   pass at concurrency 96 on Dec 25. They take 15 % in the final build, plus
