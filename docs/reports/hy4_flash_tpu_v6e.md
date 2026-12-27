@@ -1115,7 +1115,7 @@ tokens, 30.0 % with 16k input tokens and 14.8 % with 32k input tokens.
 
 ## 6. Speculative decoding: changes to the algorithm
 
-### The drafter in the checkpoint
+### DFly2, the checkpoint's drafter
 
 The checkpoint's DFly drafter is five decoder layers that share the target's
 embedding and LM head. The model card calls it DFly2.
@@ -1160,7 +1160,7 @@ Against decoding without speculation, this drafter gave 1.5 to 1.9 times
 the output throughput on natural prompts (Spec-Bench). On random prompts at
 concurrency 1 it gave up to 2.7 times the output throughput.
 
-### Why change the algorithm
+### Acceptance by draft position and the cost of a verified draft
 
 Two measurements set the direction:
 
@@ -1190,7 +1190,7 @@ the threshold is skipped. At concurrency 1 the real threshold is a
 probability of about 0.015 on prose. In the animation, `last` is the last
 accepted token and `d1` to `d7` are the 7 draft tokens.*
 
-### More draft tokens per step
+### Draft tokens per step: 5, 6 or 7
 
 `num_speculative_tokens` can be up to 13 draft tokens per step. The drafter
 appends more mask slots to its block and reads drafts from them. A step
@@ -1237,7 +1237,7 @@ tested a schedule of 7 draft tokens per step up to 64 running requests and
 figure is below the best fixed
 draft count at that concurrency.
 
-### An acceptance estimate learned while serving
+### Survival estimate from acceptance counts
 
 The drafter learns how often its drafts are right, without training:
 
@@ -1254,7 +1254,7 @@ The drafter learns how often its drafts are right, without training:
   `s_k = r_1 * r_2 * ... * r_k`: the estimated chance that draft `k` and all
   drafts before it are accepted.
 
-### Draft skipping
+### Skipping drafts with low survival
 
 A draft whose survival is below a threshold becomes a skipped token:
 
@@ -1266,7 +1266,7 @@ A draft whose survival is below a threshold becomes a skipped token:
 - The rejection sampler counts a skipped token as rejected, so skipping
   can't change the output.
 
-### A threshold that follows the step's load
+### Skip threshold from the step's load
 
 A draft stays when its expected gain is more than the tokens its verify time
 would give at the step's own rate:
@@ -1292,7 +1292,7 @@ expert's tokens into tiles, and one more draft adds almost no MoE work.
 That rule raised the output throughput by 2.7 to 4 % at concurrency 16 to
 96.
 
-### A retrained hidden correction
+### Hidden correction retrained for 7 draft tokens
 
 The checkpoint's drafter was trained for five draft tokens. A window of 7
 draft tokens reads two slots that it never trained on. We retrained only
@@ -1312,7 +1312,7 @@ on 13 prompt sets outside the training data. Tokens per step changed by
 -0.7 to +8.1 %, and TPOT at concurrency 1 changed by -6.7 to +1.0 %. The
 drafter's layers, the embedding and the LM head are unchanged.
 
-### A second draft path at concurrency 1
+### Second draft path at concurrency 1
 
 At concurrency 1, the 16-token program has 8 unused rows. The step uses
 them to verify a second path:
@@ -1349,7 +1349,7 @@ tokens of context, so the path turns off above 4,096 tokens of context. At
 concurrency 8 the path raised TPOT by 1.2 to 2.4 %, so it is a setting for
 concurrency 1.
 
-### What the changes gained
+### Tokens per step and TPOT gained by each change
 
 ![Acceptance by draft position for five tasks](../assets/hy4_flash/report/acceptance_by_position.png)
 
@@ -1383,23 +1383,7 @@ On code prompts, paired per request, the factors for the four quarters are
 1.30, 1.34, 1.33 and 1.30. The gain therefore doesn't depend on how far the
 request has run.
 
-### How the changes were judged
-
-- **Held-out prompts.** Each change was scored on prompt sets that no tuning
-  or training had used, against a server that differed only in the setting
-  under test.
-- **Paired per request.** TPOT changes are per-request ratios with a
-  bootstrap 95 % interval. A single-run difference under about 3 % isn't
-  claimed.
-- **A rule fixed before the run.** Each final comparison had its pass rule
-  written before the server started. Seven earlier commits that had been
-  tuned on their own test prompts were reverted when held-out runs showed no
-  gain.
-- **Exact outputs.** Greedy outputs at concurrency 1 must equal the
-  reference server's outputs, and the reference itself is checked against a
-  server without speculation.
-
-The appendix lists the methods that were measured and not used.
+Appendix C lists the methods that were measured and not used.
 
 ## 7. Results and evaluation
 
