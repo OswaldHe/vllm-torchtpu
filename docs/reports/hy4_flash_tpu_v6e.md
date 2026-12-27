@@ -1118,23 +1118,25 @@ tokens, 30.0 % with 16k input tokens and 14.8 % with 32k input tokens.
 ### The drafter in the checkpoint
 
 The checkpoint's DFly drafter is five decoder layers that share the target's
-embedding and LM head. One step works like this:
+embedding and LM head. The model card calls it DFly2.
 
-```mermaid
-flowchart LR
-  t["Target forward pass<br/>verifies last token + drafts"] --> rs["Rejection sampler<br/>keeps drafts before the first miss, +1 token"]
-  rs --> d["Drafter forward pass<br/>1 block per request"]
-  d --> h["LM head, slot by slot<br/>next drafts"]
-  h --> t
-  style t fill:#1565c0,color:#fff
-  style rs fill:#2e7d32,color:#fff
-  style d fill:#e65100,color:#fff
-  style h fill:#6a1b9a,color:#fff
-```
+![DFly2 architecture: each draft layer reuses the KV cache and the selected positions of one sparse attention layer of the target](../assets/hy4_flash/report/dfly2.png)
 
-*Figure 18. One speculative step. Both forward passes are compiled programs
-on the 8 chips. The next step's target forward pass starts before the host
-has seen this step's result.*
+*Figure 18. The drafter in the checkpoint, from the
+[Hy4-flash-FP8 model card](https://huggingface.co/tencent/Hy4-flash-FP8)
+(Tencent, Tencent Hy License, unchanged; a copy of the license is next to
+the image file). Left: the target model, which the drafter doesn't change.
+Each draft layer (Transformer Block) reads the KV cache of one of the
+target's sparse layers (DSA layers) and the positions that layer's indexer
+selected (blue cells). Bottom: the drafter's input is the last accepted
+token `t5`, fused with the target's last-layer hidden state, then mask
+tokens. Top: the hidden correction turns the states `z6` to `z8` into the
+drafts `t6` to `t8`, each with the token before it. The figure draws three
+draft layers and three mask tokens. The checkpoint has five of each.*
+
+One step works like this. Both forward passes are compiled programs on the
+8 chips. The next step's target forward pass starts before the host has
+seen this step's result.
 
 - **Verify.** The target runs one forward pass over each request's last sampled
   token and its five drafts. The rejection sampler keeps the drafts before
