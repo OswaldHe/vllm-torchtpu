@@ -66,7 +66,7 @@ the throughput.*
 | Final configuration | The serving settings of the final sweep of Dec 26 (Section 7): 7 draft tokens per step with the changes of Section 6. The final build is its code, commit `b2890a2e` |
 | Pallas build | Commit `a88219a5` of Dec 19: the first build in which every block of a decoder layer is a Pallas kernel |
 | Prefill chunk | Up to 1,024 prompt tokens of one request that the server processes in one step |
-| Second draft path | A second continuation that starts with the drafter's runner-up token at one draft position. The target verifies both continuations in one step (Section 6) |
+| Draft tree | The draft tokens of one step arranged as a tree, the usual name in tree-based speculative decoding. Here the tree is the chain of draft tokens plus one branch, which starts with the drafter's runner-up token at one draft position. The target verifies the whole tree in one step (Section 6) |
 | Tokens per step | The output tokens a request gains in one decode step with speculative decoding: its accepted draft tokens plus one. vLLM reports it as the acceptance length |
 | Sonnet prompts | Slices of vLLM's `sonnet.txt` benchmark text, cut to 1k, 8k, 16k or 32k tokens |
 | Random prompts | Prompts of random tokens from `vllm bench serve`'s `random` dataset. The builds up to Dec 21 were measured with them |
@@ -150,7 +150,7 @@ What the curves show:
   doubling of the concurrency lowers the interactivity by a fifth to a
   third and raises the output throughput by 23 to 69 %. At concurrency 32 a
   user still receives 209 tok/s. The highest median output throughput per
-  request of a hosted provider on OpenRouter is 119 tok/s (Fireworks Spot,
+  request of an API provider on OpenRouter is 119 tok/s (Fireworks Spot,
   Section 7).
 - **Concurrency 96 and above: the step is full.** Every step then holds
   1,024 tokens, the most the server batches. A request with 7 draft tokens
@@ -457,7 +457,7 @@ What the differences mean for this model:
   isn't a controlled comparison. This report measured no GPU throughput.
   The v6e server keeps the FP8 checkpoint. Its measured interactivity at
   concurrency 1 is 647 to 826 tok/s per user on sonnet prompts. Section 7
-  compares the server with hosted providers on live traffic.
+  compares the server with API providers on live traffic.
 
 ## 4. Optimizations
 
@@ -1030,16 +1030,16 @@ SparseCore's start cost in every step.
 At first only programs of 32 tokens or more could compact. A server at
 concurrency 1 or 2 runs the 16-token program, so its requests streamed
 every KV block of their context. A later change lets the 16-token program
-compact too, on servers without the second draft path of Section 6. In a
+compact too, on servers without the draft tree of Section 6. In a
 profile at concurrency 1 with a cached context of 70,000 tokens, the device
-time of a decode step fell from 9.0 ms to 7.1 ms. The second draft path and
+time of a decode step fell from 9.0 ms to 7.1 ms. The draft tree and
 compaction don't work together in the 16-token program: the outputs were
-wrong at 16k tokens of context. A server with the second path therefore
+wrong at 16k tokens of context. A server with the draft tree therefore
 keeps compaction to programs of 32 tokens or more. At load it refuses the
 setting that lets the 16-token program compact.
-A server for long contexts gains from running without the second path,
+A server for long contexts gains from running without the draft tree,
 which turns off above 4,096 tokens of context anyway. The final sweep ran
-with the second path on. Its rows at concurrency 1 and 2 for inputs of 8k
+with the draft tree on. Its rows at concurrency 1 and 2 for inputs of 8k
 to 32k tokens are therefore without compaction.
 
 ### Use 4, optional: a token memory for the drafter
@@ -1084,7 +1084,7 @@ build (Figure 13).*
 | :--- | :--- | :--- | :--- |
 | Engram reads | Steps of 256 tokens or more | Prefill chunk -3.0 %; TTFT -2.2 to -6.9 % | None: decode programs don't contain the call |
 | Selection share | Steps of 256 tokens or more | Selection time per sparse layer -18 to -37 % at 8k to 32k tokens of context; TTFT -1.7 to -4.3 % | +68 µs per 1,024-token step at 1k tokens of context |
-| KV compaction | Programs of 32 tokens or more (16 tokens without the second draft path), when the cost model picks it | Inter-token latency -11.7 % at concurrency 8 with 16k input tokens and -6.7 % at concurrency 8 with 32k input tokens. At concurrency 1 with 70k tokens of context, the decode step fell from 9.0 ms to 7.1 ms | About 22 µs of start and end cost per program. Inter-token latency +1.1 to +3.2 % at concurrency 1 with 1k to 16k input tokens, which is why the 16-token program first went without it |
+| KV compaction | Programs of 32 tokens or more (16 tokens without the draft tree), when the cost model picks it | Inter-token latency -11.7 % at concurrency 8 with 16k input tokens and -6.7 % at concurrency 8 with 32k input tokens. At concurrency 1 with 70k tokens of context, the decode step fell from 9.0 ms to 7.1 ms | About 22 µs of start and end cost per program. Inter-token latency +1.1 to +3.2 % at concurrency 1 with 1k to 16k input tokens, which is why the 16-token program first went without it |
 | Second compaction run | When the cost model picks it | Inter-token latency -4.2 % at concurrency 8 with 16k input tokens | The second call costs about 13 µs |
 | Token memory | Off by default | TPOT -24 to -25 % on HumanEval prompts at concurrency 1 | TPOT +1 to +2 % on text that doesn't repeat the prompt |
 
@@ -1180,7 +1180,7 @@ A longer window helps only where its extra drafts are accepted, and it hurts
 everywhere else. So the changes add drafts, learn which drafts are worth
 verifying, and make the drafts better.
 
-![One speculative step with skipping and a second path](../assets/hy4_flash/report/dfly_step.gif)
+![One speculative step with skipping and a draft tree](../assets/hy4_flash/report/dfly_step.gif)
 
 *Figure 19. One decode step of one request with the changes below. The
 tokens, the survival values and the threshold are examples. The survival of
@@ -1312,42 +1312,49 @@ on 13 prompt sets outside the training data. Tokens per step changed by
 -0.7 to +8.1 %, and TPOT at concurrency 1 changed by -6.7 to +1.0 %. The
 drafter's layers, the embedding and the LM head are unchanged.
 
-### Second draft path at concurrency 1
+### Draft tree at concurrency 1
 
 At concurrency 1, the 16-token program has 8 unused rows. The step uses
-them to verify a second path:
+them to verify a branch next to the chain of draft tokens. The drafts of
+the step then form a tree. This is tree-based speculative decoding:
+[EAGLE-2](https://arxiv.org/abs/2406.16858) and
+[SGLang](https://docs.sglang.io/docs/advanced_features/speculative_decoding)
+call the structure a draft tree, and
+[SpecInfer](https://arxiv.org/abs/2305.09781) calls it a token tree. The
+tree here has one branch:
 
-- **Where to branch.** The path leaves the chain at the depth `j` with the
-  highest `p_1 * ... * p_(j-1) * q_j`. Here `p_i` is the drafter's
+- **Where it branches.** The branch leaves the chain at the depth `j` with
+  the highest `p_1 * ... * p_(j-1) * q_j`. Here `p_i` is the drafter's
   probability for its draft at depth `i`, and `q_j` is the probability of
   its runner-up at depth `j`. This is the chance that the chain is right up
   to `j` and the runner-up takes over there.
-- **What it holds.** The runner-up and the drafter's greedy continuation of
-  it, drafted as one extra row in the drafter's passes. Branch drafts with
-  survival below 0.05 are skipped.
-- **How it is verified.** The target verifies the path as a second request
-  in rows 8 to 15 of the same program. The path needs its own copy of the
+- **What the branch holds.** The runner-up and the drafter's greedy
+  continuation of it, drafted as one extra row in the drafter's passes.
+  Branch drafts with survival below 0.05 are skipped.
+- **How it is verified.** The target verifies the branch as a second request
+  in rows 8 to 15 of the same program. The branch needs its own copy of the
   request's newest KV page, so its block table points at a scratch page that
-  a kernel fills inside the forward pass. When the path accepts more tokens, its
-  rows replace the chain's, and the next forward pass copies the page back.
-- **Exactness.** Both paths are scored against the target's greedy tokens,
-  so the output is the same as with one path.
+  a kernel fills inside the forward pass. When the branch accepts more
+  tokens, its rows replace the chain's, and the next forward pass copies the
+  page back.
+- **Exactness.** The chain and the branch are both scored against the
+  target's greedy tokens, so the output is the same as without the branch.
 
-The path was measured on the build of Dec 23 at concurrency 1, on short
-prompt sets. It added 5.0 to 12.4 % tokens per step, and TPOT changed by
--5.8 to +0.5 % (HumanEval is the one prompt set that got slower). A step
-with the path took 0.5 to 0.6 ms longer at short contexts. The extra time
+The draft tree was measured on the build of Dec 23 at concurrency 1, on
+short prompt sets. It added 5.0 to 12.4 % tokens per step, and TPOT changed
+by -5.8 to +0.5 % (HumanEval is the one prompt set that got slower). A step
+with the branch took 0.5 to 0.6 ms longer at short contexts. The extra time
 has four parts:
 
-- about 270 µs of MoE time for the tokens of the second path
-- 160 µs of window attention for the second window
+- about 270 µs of MoE time for the tokens of the branch
+- 160 µs of window attention for the branch's window
 - 127 µs in the drafter
 - the rest in collectives and copies
 
 The extra time grows with the context and reaches 1.03 ms at 32k
-tokens of context, so the path turns off above 4,096 tokens of context. At
-concurrency 8 the path raised TPOT by 1.2 to 2.4 %, so it is a setting for
-concurrency 1.
+tokens of context, so the branch turns off above 4,096 tokens of context.
+At concurrency 8 the branch raised TPOT by 1.2 to 2.4 %, so the draft tree
+is a setting for concurrency 1.
 
 ### Tokens per step and TPOT gained by each change
 
@@ -1375,7 +1382,7 @@ the Python code, XSum, WMT16 and MMLU-Pro prompts.*
 | :--- | :--- | :--- |
 | 7 draft tokens per step with draft skipping, against 5 draft tokens per step | TPOT -12 to +1 % at concurrency 1 and -11 to -1 % at concurrency 8; never slower beyond run noise | None (greedy outputs equal on every prompt) |
 | Retrained correction | Tokens per step -0.7 to +8.1 %; TPOT -6.7 to +1.0 % at concurrency 1 | None |
-| Second path | Tokens per step +5.0 to +12.4 %; TPOT -5.8 to +0.5 % at concurrency 1 | None (1,127 of 1,127 held-out outputs equal) |
+| Draft tree | Tokens per step +5.0 to +12.4 %; TPOT -5.8 to +0.5 % at concurrency 1 | None (1,127 of 1,127 held-out outputs equal) |
 | All of them, against the checkpoint's DFly | Tokens per step +15 to +31 %; TPOT -3.7 to -16.3 % at concurrency 1 and -1.5 to -12.4 % at concurrency 8 | None (280 of 280 outputs equal) |
 
 Tokens per step rose by about the same factor in each quarter of a request.
@@ -1396,7 +1403,7 @@ Appendix C lists the methods that were measured and not used.
   final configuration has these settings:
   - 7 draft tokens per step with draft skipping
   - the retrained correction
-  - the second draft path up to 4,096 tokens of context
+  - the draft tree up to 4,096 tokens of context
   - greedy tokens from the vocabulary shards
   - split iHC streams with MoE rows in the latent width
   - the co-activation expert placement
@@ -1411,65 +1418,21 @@ Appendix C lists the methods that were measured and not used.
 - **Noise.** Two server starts of the same build differ by up to 3 % in
   output throughput, at concurrency 1 and at high concurrency alike.
 
-### Output throughput by build
-
-The table gives the output throughput of the whole server in tok/s on the
-1k / 1k workload.
-
-| Concurrency (requests) | Baseline build (tok/s) | Pallas build (tok/s) | Kernels of Dec 24, no speculation (tok/s) | Final configuration, with DFly (tok/s) | Output throughput, final / baseline |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 72 | 126 | 218 | 715 | 9.9x |
-| 8 | 442 | 736 | 1,116 | 2,512 | 5.7x |
-| 32 | 1,019 | 1,870 | 2,524 | 5,260 | 5.2x |
-| 64 | 1,387 | 2,763 | 3,608 | 8,231 | 5.9x |
-| 128 | not run | not run | 4,894 | 9,600 | not run |
-| 256 | not run | not run | 4,960 | 9,843 | not run |
-
-- The kernels alone give 2.5 to 3.0 times the output throughput of the
-  baseline build (the column without speculation). That column is a run
-  with sonnet prompts on Dec 24 at commit `6f801f04`. It wasn't repeated
-  with the kernels of Dec 25 and 26. The Dec 20 run on random prompts gave
-  221 tok/s at concurrency 1 and 3,689 tok/s at concurrency 64. The cell at
-  concurrency 1 of the Pallas column is from a second run of that build.
-  Appendix B has the first run, which gave 124 tok/s.
-- The drafter and the later kernel work give another 2.0 to 3.3 times the
-  output throughput. The drafter averages 4.6 to 5.3 tokens per step on the
-  sonnet text.
-- The run without speculation used steps of 2,048 tokens
-  (`--max-num-batched-tokens 2048`), and each request is one row of a step.
-  Its output throughput kept rising up to concurrency 128. Its KV cache was
-  then full: 153 requests of up to 2,048 tokens each ran at a time. That
-  server's cache held 315,392 tokens, because it had no drafter programs.
-  With DFly the limit is the 1,024-token step, which holds 80 to 87 running
-  requests of 8 rows each.
-
 ### Accuracy
 
-All evaluations use `reasoning_effort=no_think`. MMLU-Pro has 12,032
-questions and uses a 5-shot chain-of-thought prompt. ARC-Challenge has
-1,172 questions. U-MATH has 900 text problems, judged by the served model.
-Every score is an accuracy in percent. A paired row gives the difference in
-percentage points with its 95 % confidence interval.
+All evaluations use `reasoning_effort=no_think`. Every score is an accuracy
+in percent, from the latest run of that benchmark.
 
-| Build | MMLU-Pro accuracy, micro / macro average (%) | ARC-Challenge accuracy (%) | U-MATH accuracy (%) |
-| :--- | ---: | ---: | ---: |
-| Baseline build | 82.9 / 82.4 | 96.8 | 80.3 |
-| Pallas kernels (`a88219a5`) | 83.4 / 82.9 | 96.9 | 81.7 |
-| With the DFly drafter (`939699f0`) | 83.1 / 82.7 | 96.8 | 80.3 |
-| With the SparseCore work (`04ac55fd`) | 83.1 / 82.6 | 96.8 | 80.6 |
-| DFly configuration of Dec 24 (`e3af5ecc`) | not run | 96.8 | not run |
-| Model card, Base model | 71.1 (one figure on the card) | 95.0 | 69.8 |
+| Benchmark | Questions | Accuracy (%) | Build of the latest run | Model card, Base model (%) |
+| :--- | ---: | ---: | :--- | ---: |
+| MMLU-Pro, 5-shot chain-of-thought prompt (micro / macro average) | 12,032 | 83.1 / 82.6 | `04ac55fd` | 71.1 (one figure on the card) |
+| ARC-Challenge | 1,172 | 97.0 | `5dee8664` | 95.0 |
+| U-MATH, text problems, judged by the served model | 900 | 80.6 | `04ac55fd` | 69.8 |
 
-Four later changes alter the numerics. Each was checked on ARC-Challenge
-and on the first 2,000 MMLU-Pro questions, with the change on against the
-change off:
-
-| Change (commit) | Change in MMLU-Pro accuracy on the first 2,000 questions (percentage points, ± 95 % confidence interval) | ARC-Challenge accuracy with the change against without it (%) |
-| :--- | ---: | ---: |
-| Split iHC streams (`95f6eae3`) | +0.95 ± 1.23 | 96.93 against 96.93 |
-| Window keys in 64-key pieces (`2187327d`) | 0.0 (76.7 % against 76.7 %; no interval computed) | 97.18 against 96.93 |
-| Co-activation expert placement (`0b209ffa`) | 0.00 ± 1.28 | 96.76 against 96.93 (paired difference -0.17 ± 0.24 percentage points) |
-| MoE rows in the latent width (`5dee8664`) | -0.95 ± 1.23 | 97.01 against 96.76 (paired difference +0.26 ± 0.29 percentage points) |
+Four changes after commit `04ac55fd` alter the numerics. Each was checked
+on ARC-Challenge and on the first 2,000 MMLU-Pro questions, with the change
+on against the change off. Appendix J has those checks and the scores of
+the earlier builds.
 
 The model card reports these benchmarks for the Base model, so the instruct
 checkpoint scoring higher is expected. A broken build scores far below.
@@ -1501,7 +1464,7 @@ long answer runs alone. The output throughput at concurrency 8 depends on
 that tail. It was 1,528 tok/s in the final sweep and 1,922 tok/s on Dec 24,
 with an interactivity of 282 and 281 tok/s per user.
 
-### Against hosted providers
+### Against API providers
 
 OpenRouter publishes each provider's median output throughput per request
 over its last 30 minutes of traffic. For the three fastest providers it
@@ -1522,25 +1485,6 @@ interactivity is above it. The two sides aren't measured the same way. The
 providers' figures come from live traffic with each user's prompts and
 sampling, measured by OpenRouter. Our figures come from one benchmark
 measured on the VM.
-
-### Limits of these results
-
-- All sweeps use greedy decoding. The model's default temperature is 0.9,
-  and sampling lowers the drafter's acceptance. On Spec-Bench at
-  concurrency 32 with 5 draft tokens per step, sampling at temperature 0.9
-  averaged 2.67 tokens per step and greedy decoding averaged 2.89 tokens
-  per step.
-- The split iHC streams change greedy outputs in their last bits
-  (Section 4). The 280 of 280 equal outputs are for the changes to the
-  drafter, measured without the split.
-- Sonnet text with `--ignore-eos` averages 3.6 to 6.2 tokens per step. That
-  is more than natural chat, which averages about 3 tokens per step.
-- The numbers come from one VM and mostly one server start per point.
-- Prefix caching shares whole 1,024-token KV pages, so a cache hit
-  recomputes up to 1,023 tokens.
-- The 30 window layers keep the whole context in the KV cache although they
-  read only its last 512 tokens. That is why the cache holds only 260,096
-  tokens.
 
 ## 8. Profile analysis
 
@@ -1656,7 +1600,7 @@ Reading the bottom panel from the left:
 
 In a profile of the final build at concurrency 1 with 1k tokens of context,
 a decode step takes 7.09 ms for the target forward pass and 0.76 ms for the
-drafter. The step has seven draft tokens and the second path, so the target
+drafter. The step has seven draft tokens and the draft tree, so the target
 verifies two windows of 8 rows each:
 
 | Part of the target forward pass | Device time (ms) | Note |
@@ -1833,7 +1777,7 @@ Both builds ran random prompts on 2026-12-19, with one server start each.
 The Pallas build is commit `a88219a5`. The baseline build is commit
 `7fd6ddda` with the Engram fix for async scheduling. A second run of the
 Pallas build gave an output throughput of 126 tok/s at concurrency 1, and
-Sections 2 and 7 use that run. The last three columns give the Pallas build
+Section 2 uses that run. The last three columns give the Pallas build
 relative to the baseline build, computed from the unrounded values.
 
 | ISL / OSL (tokens) | Concurrency (requests) | Baseline build, output throughput (tok/s) | Pallas build, output throughput (tok/s) | Output throughput, Pallas / baseline | TTFT, baseline / Pallas | TPOT, baseline / Pallas |
@@ -1860,7 +1804,7 @@ relative to the baseline build, computed from the unrounded values.
 | A memory of other requests' texts | 0.97 to 1.04 times the tokens per step of the request's own memory |
 | A draft count chosen each step from the recent tokens per step | An oracle choice of the draft count gains at most 2 % over the adaptive threshold |
 | Reading all drafts in a few batched passes | On code prompts, acceptance at draft positions 4 to 7 fell and TPOT rose 10 to 32 % |
-| SparseCore KV compaction inside the second path's 16-token programs | Wrong outputs at 16k tokens of context; the server refuses the combination at load |
+| SparseCore KV compaction inside the draft tree's 16-token programs | Wrong outputs at 16k tokens of context; the server refuses the combination at load |
 | The correction retrained again with four more task types (2.4M training rows in all) | 2.2 % more accepted draft tokens per step offline, all of it on the new task types. Served, it tied the first retrained correction: output throughput 9,342 tok/s against 9,110 tok/s at concurrency 96 and 9,614 tok/s against 9,507 tok/s at concurrency 128, inside the spread between server starts |
 | A draft count that follows the load (vLLM's batch-size schedule: 7 draft tokens up to 64 running requests, 5 draft tokens above) | Output throughput 7,178 tok/s at concurrency 64, 8,705 tok/s at concurrency 96 and 9,622 tok/s at concurrency 128, each below the best fixed draft count (Section 6) |
 
@@ -2011,3 +1955,31 @@ The margin is the revenue minus the server cost on that price basis.
 | 128 | 138 | 9,600 | $12.13 | +$7.54 | +$2.37 | +$1.33 | -$2.99 | -$9.47 |
 | 192 | 138 | 9,750 | $12.32 | +$7.73 | +$2.56 | +$1.52 | -$2.80 | -$9.28 |
 | 256 | 137 | 9,843 | $12.44 | +$7.85 | +$2.68 | +$1.64 | -$2.68 | -$9.16 |
+
+### J. Accuracy by build and by change
+
+All evaluations use `reasoning_effort=no_think`. MMLU-Pro has 12,032
+questions and uses a 5-shot chain-of-thought prompt. ARC-Challenge has
+1,172 questions. U-MATH has 900 text problems, judged by the served model.
+Every score is an accuracy in percent.
+
+| Build | MMLU-Pro accuracy, micro / macro average (%) | ARC-Challenge accuracy (%) | U-MATH accuracy (%) |
+| :--- | ---: | ---: | ---: |
+| Baseline build | 82.9 / 82.4 | 96.8 | 80.3 |
+| Pallas kernels (`a88219a5`) | 83.4 / 82.9 | 96.9 | 81.7 |
+| With the DFly drafter (`939699f0`) | 83.1 / 82.7 | 96.8 | 80.3 |
+| With the SparseCore work (`04ac55fd`) | 83.1 / 82.6 | 96.8 | 80.6 |
+| DFly configuration of Dec 24 (`e3af5ecc`) | not run | 96.8 | not run |
+| Model card, Base model | 71.1 (one figure on the card) | 95.0 | 69.8 |
+
+Four later changes alter the numerics. Each was checked on ARC-Challenge
+and on the first 2,000 MMLU-Pro questions, with the change on against the
+change off. A paired difference is in percentage points with its 95 %
+confidence interval.
+
+| Change (commit) | Change in MMLU-Pro accuracy on the first 2,000 questions (percentage points, ± 95 % confidence interval) | ARC-Challenge accuracy with the change against without it (%) |
+| :--- | ---: | ---: |
+| Split iHC streams (`95f6eae3`) | +0.95 ± 1.23 | 96.93 against 96.93 |
+| Window keys in 64-key pieces (`2187327d`) | 0.0 (76.7 % against 76.7 %; no interval computed) | 97.18 against 96.93 |
+| Co-activation expert placement (`0b209ffa`) | 0.00 ± 1.28 | 96.76 against 96.93 (paired difference -0.17 ± 0.24 percentage points) |
+| MoE rows in the latent width (`5dee8664`) | -0.95 ± 1.23 | 97.01 against 96.76 (paired difference +0.26 ± 0.29 percentage points) |

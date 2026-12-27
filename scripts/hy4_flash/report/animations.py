@@ -164,8 +164,8 @@ def dfly_step(out):
         "1. The drafter proposes 7 tokens after the last accepted token, in one forward",
         "2. A table learned while serving gives each draft its chance that it and all drafts before it are accepted",
         "3. Drafts below the step's threshold are skipped: the MoE routes them to no expert",
-        "4. With one request, a second path branches where the runner-up is most likely to take over",
-        "5. The target model verifies both paths in the same forward",
+        "4. With one request, the draft tree gets one branch, where the runner-up is most likely to take over",
+        "5. The target model verifies the chain and the branch in the same forward",
         "6. The longer accepted path wins: 5 drafts and 1 token from the target, 6 tokens in this step",
     ]
     chain_ok = [True, True, True, False, None, None, None]
@@ -208,7 +208,7 @@ def dfly_step(out):
             ax.text(8.5, -0.45, f"threshold {threshold:.2f}: the tokens a draft's verify time would give at this step's rate",
                     fontsize=8, color=INK2, ha="right")
         if stage >= 3:
-            ax.text(-1.5, -1.1, "second\npath", fontsize=8.5, color=INK2, va="center")
+            ax.text(-1.5, -1.1, "branch", fontsize=8.5, color=INK2, va="center")
             ax.plot([3.0, 3.0, 3.55], [0.3, -1.1, -1.1], color=INK2, linewidth=1)
             for j, (name, ok) in enumerate(branch):
                 edge = (GREEN if ok else RED) if stage >= 4 else None

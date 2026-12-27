@@ -234,7 +234,7 @@ if os.path.isdir(runs):
     }
     out["drafter_c96"] = families(f"{runs}/RPT/prof/c96/balanced", "dfly_proposer", 1.5, 3)
     out["c1_target"] = families(f"{runs}/RPT1/prof/c1_1k/decode_only", "custom_kernel", 2, 9)
-    # With the second draft path, the one-request drafter program is the tree's.
+    # With the draft tree on, the one-request drafter program is the tree's.
     out["c1_drafter"] = families(f"{runs}/RPT1/prof/c1_1k/decode_only", "tree_branch_to_copy", 0.3, 2)
     out["trace_c96"] = trace_excerpt(f"{runs}/RPT/prof/c96/balanced", "custom_kernel", 25, 60, 1500)
 with open(OUT, "w") as f:  # one top-level key per line
