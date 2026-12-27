@@ -32,7 +32,9 @@ VM with `vllm bench serve` or with the replay client in
   on all 280 test prompts (commit `e3af5ecc`, Dec 24).
 - A server on a 3-year commitment costs $9.76 per hour. At OpenRouter's list
   price for Hy4-Flash, it earns $0.64 per hour more than it costs at
-  concurrency 64 and $2.68 per hour more at concurrency 256.
+  concurrency 64 and $2.68 per hour more at concurrency 256, on the 1k / 1k
+  workload. On chat prompts with five draft tokens per step, it earns $0.84
+  per hour more than it costs at concurrency 128.
 
 ![Output throughput against interactivity for five builds](../assets/hy4_flash/report/pareto_1k_builds.png)
 
@@ -1715,16 +1717,16 @@ except in the last row. The chat rows at concurrency 96 and above send the
 | Claude Code session replay with prefix caching and host offload, cache hits at the cached price | 7 | none | $2.48 at concurrency 8 (the one point run) | -$2.12 | -$7.28 |
 
 - **Chat prompts cover the 3-year cost with five draft tokens per step.**
-  Chat prompts average 2.8 to 2.9 tokens per step, against 4.7 on sonnet
-  text, so the 8 rows of a request with seven draft tokens earn less. With
-  five draft tokens a request takes 6 rows, and 170 requests fit in a step
-  in place of 128. At concurrency 128 the server gives 8,859 output tok/s,
-  which is $10.60 per hour. That is $0.84 above the 3-year cost and $6.00
-  above the Spot cost, at 80 tok/s per user and a TTFT of 0.27 s. At
-  concurrency 192 the margin on the 3-year commitment is $1.17 per hour,
-  the revenue also covers DWS Flex-start by $0.13 per hour, and the TTFT
-  is 2.7 s. With seven draft tokens the highest revenue is $0.19 per hour
-  below the 3-year cost.
+  Chat prompts average 2.8 to 2.9 tokens per step, against 4.6 to 4.7 on
+  sonnet text, so the 8 rows of a request with seven draft tokens earn
+  less. With five draft tokens a request takes 6 rows, and 170 requests fit
+  in a step in place of 128. At concurrency 128 the server gives 8,859
+  output tok/s, which is $10.60 per hour. That is $0.84 above the 3-year
+  cost and $6.00 above the Spot cost, at 80 tok/s per user and a TTFT of
+  0.27 s. At concurrency 192 the margin on the 3-year commitment is $1.17
+  per hour, the revenue also covers DWS Flex-start by $0.13 per hour, and
+  the TTFT is 2.7 s. With seven draft tokens the highest revenue is $0.19
+  per hour below the 3-year cost.
 - **Long inputs cover the Spot cost.** A step holds 1,024 tokens, and a
   prefill token earns $0.07 per million where an output token earns $0.281
   per million. The highest revenue of the three long-input workloads is
@@ -1918,7 +1920,7 @@ The figures of this report:
 ```bash
 python report/collect.py KIT EVALS report/measured.json   # needs xprof
 python report/figures.py ../../docs/assets/hy4_flash/report
-python report/diagrams.py ../../docs/assets/hy4_flash/report   # Section 4
+python report/diagrams.py ../../docs/assets/hy4_flash/report   # Sections 4, 5
 python report/animations.py ../../docs/assets/hy4_flash/report
 python plot_pareto.py bench_hy4/pareto_RPT.csv \
   ../../docs/assets/hy4_flash/report/sonnet_pareto "TITLE" "upper right" \
