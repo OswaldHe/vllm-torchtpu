@@ -62,6 +62,8 @@ from vllm_torchtpu.kernels.pow2_div import floor_div as div
 from vllm_torchtpu.kernels.pow2_div import floor_mod as mod
 
 MASK_VALUE = -0.7 * float(jnp.finfo(jnp.float32).max)
+# The log-sum-exp of a row that sees none of a rank's keys (`shards`).
+LSE_NONE = -1e30
 LATENT = 512
 ROPE = 64
 ROPE_LANES = 128
@@ -257,11 +259,21 @@ def _kernel(
     use_words: bool,
     zero_tail: bool,
     chunk: int | None = None,
+    shards: int | None = None,
+    lse: tuple | None = None,
 ):
     """The requests `first..end` of `segment_ref`, then, with `zero_tail`,
     zeros in the rows past the scheduled tokens. A query block reads its KV
     blocks, or with `chunk` (sliding windows) one item: `bkv` keys from the
-    chunk holding its window's first, in `chunk`-token pieces."""
+    chunk holding its window's first, in `chunk`-token pieces.
+
+    With `shards` (DSA), the caches hold this rank's share of every request:
+    `segment_ref[2]` is the rank, and its page `k` holds positions
+    `k * shards * page_size + rank * page_size` on, in local order. Blocks
+    of `bkv` local keys read whole pages, the causal limits come from the
+    rows' positions, the words are this rank's (`shard_words`), and with
+    `lse = (lse_hbm, lse_buf, lse_sems)` the rows leave out the sinks and
+    write their log-sum-exp (`[T * H, 128]`, every lane) for the merge."""
     del out_in_hbm
     num_pages, page_size = nope_hbm.shape[:2]
     num_seqs = seq_lens_ref.shape[0]
@@ -277,6 +289,14 @@ def _kernel(
     first, end = segment_ref[0], segment_ref[1]
     # Keys from item `j` of a query block on: block `j`, or chunk `j`.
     stride = bkv if chunk is None else chunk
+    if shards is not None:
+        rank_start = segment_ref[2] * page_size
+        span = shards * page_size
+
+    def local_count(p):
+        """This rank's keys before position `p`."""
+        within = jnp.clip(mod(p, span) - rank_start, 0, page_size)
+        return div(p, span) * page_size + within
 
     def info(s, b):
         q_start, q_end = cu_q_ref[s], cu_q_ref[s + 1]
@@ -288,6 +308,16 @@ def _kernel(
         lo = 0 if window is None else jnp.maximum(p0 - window + 1, 0)
         if chunk is not None:
             return q0, nq, p0, kv_len, div(lo, chunk), div(lo, chunk) + 1
+        if shards is not None:
+            # At least one block, so the prefetched block is always waited.
+            return (
+                q0,
+                nq,
+                p0,
+                kv_len,
+                0,
+                jnp.maximum(_cdiv(local_count(p0 + nq), bkv), 1),
+            )
         j_lo = div(lo, bkv)
         j_hi = div(p0 + nq - 1, bkv) + 1
         return q0, nq, p0, kv_len, j_lo, j_hi
@@ -310,7 +340,7 @@ def _kernel(
             page_size,
             j * stride,
             bkv,
-            chunk,
+            page_size if shards is not None else chunk,
         )
 
     def kv_waits(slot):
@@ -354,12 +384,23 @@ def _kernel(
             o_buf.at[slot, pl.ds(0, nq)], out_hbm.at[pl.ds(q0, nq)], sems.at[5, slot]
         )
 
+    def lse_copy(q0, nq, slot):
+        assert lse is not None
+        lse_hbm, lse_buf, lse_sems = lse
+        return copy(
+            lse_buf.at[slot, pl.ds(0, nq * heads)],
+            lse_hbm.at[pl.ds(q0 * heads, nq * heads)],
+            lse_sems.at[slot],
+        )
+
     def wait_out(slot):
         nq = state[_O_NQ + slot]
 
         @pl.when(nq > 0)
         def _():
             out_copy(state[_O_Q0 + slot], nq, slot).wait()
+            if lse is not None:
+                lse_copy(state[_O_Q0 + slot], nq, slot).wait()
             state[_O_NQ + slot] = 0
 
     def load_rows(buf, slot, lanes):
@@ -394,6 +435,11 @@ def _kernel(
             delta = col - lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
             if use_words:
                 group_shift = 31 - div(mod(col, TOKENS_PER_WORD), GROUP)
+            if shards is not None:
+                # Row `t` sees this rank's keys before position `p0 + t + 1`.
+                row_end = local_count(
+                    p0 + 1 + lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
+                )
 
             def kv_block(j, carry):
                 slot = state[_KV_SLOT]
@@ -428,7 +474,10 @@ def _kernel(
                 s *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
 
                 limit = p0 - j * stride
-                mask = delta <= limit
+                if shards is not None:
+                    mask = col < row_end - j * stride
+                else:
+                    mask = delta <= limit
                 if window is not None:
                     mask &= delta > limit - window
                 if use_words:
@@ -465,12 +514,26 @@ def _kernel(
             sink = sink_ref[:, :1]
             m = m_ref[:, :1]
             scale = k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
-            out = acc_ref[...] * scale / (l_ref[:, :1] + jnp.exp(sink - m))
+            if lse is None:
+                out = acc_ref[...] * scale / (l_ref[:, :1] + jnp.exp(sink - m))
+                lse_out = None
+            else:
+                # A masked score counts exp(MASK_VALUE - MASK_VALUE) = 1 until
+                # the row sees a key, so only the max tells whether it saw one.
+                row_sum = l_ref[:, :1]
+                seen = m > 0.5 * MASK_VALUE
+                out = jnp.where(seen, acc_ref[...] * scale / row_sum, 0.0)
+                lse_out = (lse[1], seen, row_sum)
             wait_out(q_slot)
             o_buf.bitcast(jnp.uint32).at[q_slot].reshape(rows // 2, LATENT)[...] = (
                 pltpu.bitcast(out.astype(jnp.bfloat16), jnp.uint32)
             )
             out_copy(q0, nq, q_slot).start()
+            if lse_out is not None:
+                lse_buf, seen, row_sum = lse_out
+                log_sum = jnp.where(seen, m + jnp.log(row_sum), LSE_NONE)
+                lse_buf.at[q_slot][...] = jnp.broadcast_to(log_sum, (rows, 128))
+                lse_copy(q0, nq, q_slot).start()
             state[_O_Q0 + q_slot] = q0
             state[_O_NQ + q_slot] = nq
             state[_Q_SLOT] = 1 - q_slot
@@ -1468,6 +1531,303 @@ def _call(
         sink_col,
         out,
     )
+
+
+def _sharded_kernel(
+    seq_lens_ref,
+    block_tables_ref,
+    cu_q_ref,
+    segment_ref,
+    q_nope_hbm,
+    q_pe_hbm,
+    nope_hbm,
+    rope_hbm,
+    words_hbm,
+    sinks_ref,
+    sink_col_ref,
+    out_in_hbm,
+    lse_in_hbm,
+    out_hbm,
+    lse_hbm,
+    *scratch,
+    **kwargs,
+):
+    """`_kernel` over this rank's share of the caches (`shards`), with the
+    rows' log-sum-exp as a second output."""
+    del lse_in_hbm
+    *scratch, lse_buf, lse_sems = scratch
+    _kernel(
+        seq_lens_ref,
+        block_tables_ref,
+        cu_q_ref,
+        segment_ref,
+        q_nope_hbm,
+        q_pe_hbm,
+        nope_hbm,
+        rope_hbm,
+        words_hbm,
+        sinks_ref,
+        sink_col_ref,
+        out_in_hbm,
+        out_hbm,
+        *scratch,
+        lse=(lse_hbm, lse_buf, lse_sems),
+        **kwargs,
+    )
+
+
+def _sharded_call(
+    q_nope,
+    q_pe,
+    cache_nope,
+    cache_rope,
+    words,
+    out,
+    lse,
+    seq_lens,
+    block_tables,
+    cu_q,
+    segment,
+    *,
+    shards: int,
+    bq: int,
+    bkv: int,
+    sm_scale: float,
+    k_scale: float,
+    zero_tail: bool,
+    vmem_limit_bytes: int | None,
+):
+    """One `pallas_call` of `_sharded_kernel` over the requests of `segment`
+    (`[3]`: first, end request, rank); `out` and `lse` keep the other rows."""
+    num_tokens, heads, _ = q_nope.shape
+    num_seqs = seq_lens.shape[0]
+    page_size = cache_nope.shape[1]
+    if bkv % page_size or bkv % TOKENS_PER_WORD:
+        raise ValueError(f"bkv {bkv} must span whole pages of {page_size}")
+    if heads % 2 or (8 % heads and heads % 8):
+        raise ValueError("the head count must be even and divide 8 or be a multiple")
+    rows = bq * heads
+    width = words.shape[-1]
+    span = _context(cache_nope, block_tables, num_seqs, words, True)
+    cost = _cost_estimate(
+        num_tokens,
+        span,
+        pl.cdiv(num_tokens, bq) * span,
+        q_nope,
+        cache_nope,
+        cache_rope,
+        words,
+    )
+    kernel = functools.partial(
+        _sharded_kernel,
+        bq=bq,
+        bkv=bkv,
+        window=None,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        use_words=True,
+        zero_tail=zero_tail,
+        shards=shards,
+    )
+    scratch = [
+        pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
+        pltpu.VMEM((2, bq, heads, ROPE_LANES), jnp.bfloat16),
+        pltpu.VMEM((2, bq, 1, width), jnp.int32),
+        pltpu.VMEM((2, bkv, 128), jnp.uint32),
+        pltpu.VMEM((2, bkv // GROUP, 128), jnp.uint32),
+        pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((6, 2)),
+        pltpu.SMEM((8,), jnp.int32),
+        pltpu.VMEM((rows, 128), jnp.float32),
+        pltpu.VMEM((rows, 128), jnp.float32),
+        pltpu.VMEM((rows, LATENT), jnp.float32),
+        pltpu.VMEM((rows, 128), jnp.float32),
+        pltpu.VMEM((2, rows, 128), jnp.float32),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(1,),
+            in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem, hbm, hbm],
+            out_specs=[hbm, hbm],
+            scratch_shapes=scratch,
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct(out.shape, out.dtype),
+            jax.ShapeDtypeStruct(lse.shape, lse.dtype),
+        ],
+        input_output_aliases={11: 0, 12: 1},
+        cost_estimate=cost,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem_limit_bytes,
+        ),
+        name=f"hy4_flash_mla-dsa_shard-bq{bq}-bkv{bkv}-h{heads}",
+    )(
+        seq_lens,
+        block_tables,
+        cu_q,
+        segment,
+        q_nope,
+        q_pe,
+        cache_nope,
+        cache_rope,
+        words,
+        jnp.zeros((heads, 1), jnp.float32),
+        jnp.zeros((1,), jnp.int32),
+        out,
+        lse,
+    )
+
+
+def local_kv_lens(kv_lens: jax.Array, rank: jax.Array, shards: int, page_size: int):
+    """This rank's keys among the first `kv_lens` positions: position `p` is
+    on rank `p // page_size % shards`."""
+    span = shards * page_size
+    within = jnp.clip(kv_lens % span - rank * page_size, 0, page_size)
+    return kv_lens // span * page_size + within
+
+
+def shard_words(mask_words: jax.Array, rank: jax.Array, shards: int) -> jax.Array:
+    """This rank's `[T, 1, W']` words: a word covers 128 positions, one
+    page's share, so local word `k` is word `k * shards + rank`; padded to
+    whole 128-lane tiles."""
+    width = mask_words.shape[-1]
+    if width % shards:
+        raise ValueError(f"{width} words don't split over {shards} ranks")
+    local = width // shards
+    words = jnp.take(mask_words, rank + shards * jnp.arange(local), axis=2)
+    return jnp.pad(words, ((0, 0), (0, 0), (0, -local % 128)))
+
+
+def write_kv_sharded(
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    kv_c: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    rank: jax.Array,
+    *,
+    shards: int,
+    k_scale: float = 1.0,
+) -> tuple[jax.Array, jax.Array]:
+    """`tensorcore_kv_write.write_kv` of the step's latents on this rank: a
+    request's tokens here are consecutive in its local order, so the rows
+    move up into one run per request, written at the local lengths."""
+    page_size = cache_nope.shape[1]
+    if page_size != TOKENS_PER_WORD:
+        raise ValueError(
+            f"sharded pages hold {TOKENS_PER_WORD} tokens, not {page_size}"
+        )
+    num_tokens, num_seqs = kv_c.shape[0], seq_lens.shape[0]
+    rows = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq = jnp.minimum(
+        jnp.searchsorted(query_start_loc[1:], rows, side="right"), num_seqs - 1
+    )
+    pos = seq_lens[seq] - (query_start_loc[seq + 1] - rows)
+    owned = (rows < query_start_loc[distribution[2]]) & (
+        pos // page_size % shards == rank
+    )
+    ahead = jnp.cumsum(owned.astype(jnp.int32))
+    dest = jnp.where(owned, ahead - 1, num_tokens)
+    kv_local = jnp.zeros_like(kv_c).at[dest].set(kv_c, mode="drop")
+    pe_local = jnp.zeros_like(k_pe).at[dest].set(k_pe, mode="drop")
+    before = jnp.concatenate([jnp.zeros((1,), jnp.int32), ahead])
+    return tensorcore_kv_write.write_kv(
+        cache_nope,
+        cache_rope,
+        kv_local,
+        pe_local,
+        local_kv_lens(seq_lens, rank, shards, page_size),
+        block_tables,
+        before[query_start_loc],
+        distribution,
+        k_scale=k_scale,
+    )
+
+
+def hy4_flash_mla_sharded(
+    q_nope: jax.Array,
+    q_pe: jax.Array,
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    mask_words: jax.Array,
+    rank: jax.Array,
+    *,
+    shards: int,
+    sm_scale: float,
+    k_scale: float = 1.0,
+    window_bq: int = 8,
+    prefill_bq: int = 16,
+    bkv: int = 1024,
+) -> tuple[jax.Array, jax.Array]:
+    """DSA latent attention over this rank's share of the caches.
+
+    Position `p` is on rank `p // page_size % shards` (`write_kv_sharded`),
+    so each rank attends every query against its own keys, without sinks;
+    the ranks then weigh their outputs by the log-sum-exp (the merge).
+
+    Args:
+        q_nope, q_pe, cache_nope, cache_rope, seq_lens, block_tables,
+            query_start_loc, distribution, mask_words: as `hy4_flash_mla`;
+            `seq_lens` count every position, and the caches hold this rank's.
+        rank: `[]` int32 rank.
+        shards: Ranks sharing the caches.
+        window_bq, prefill_bq: Query tokens per block for the requests before
+            `distribution[1]` (decodes and verify windows) and after.
+        bkv: Local keys per streamed block.
+
+    Returns:
+        `[T, H, 512]` bf16 output over this rank's keys (zero for rows that
+        see none, and past the scheduled tokens) and its `[T, H]` f32
+        log-sum-exp (`LSE_NONE` for those rows).
+    """
+    if q_pe.shape[-1] != ROPE_LANES:
+        assert q_pe.shape[-1] == ROPE, q_pe.shape
+        q_pe = jnp.pad(q_pe, ((0, 0), (0, 0), (0, ROPE_LANES - ROPE)))
+    num_tokens, heads, _ = q_nope.shape
+    rank = jnp.asarray(rank, jnp.int32).reshape(())
+    words = shard_words(mask_words, rank, shards)
+    out = jnp.zeros(q_nope.shape, jnp.bfloat16)
+    lse = jnp.full((num_tokens * heads, 128), LSE_NONE, jnp.float32)
+    meta = (seq_lens, block_tables, query_start_loc)
+    common = dict(
+        shards=shards,
+        bkv=bkv,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        vmem_limit_bytes=scoped_vmem_limit(0.75),
+    )
+    bounds = ((0, distribution[1], window_bq, False),)
+    bounds += ((distribution[1], distribution[2], prefill_bq, True),)
+    for first, end, bq, zero_tail in bounds:
+        segment = jnp.stack([jnp.int32(first), end, rank]).astype(jnp.int32)
+        out, lse = _sharded_call(
+            q_nope,
+            q_pe,
+            cache_nope,
+            cache_rope,
+            words,
+            out,
+            lse,
+            *meta,
+            segment,
+            bq=bq,
+            zero_tail=zero_tail,
+            **common,
+        )
+    return out, lse.reshape(num_tokens, heads, 128)[..., 0]
 
 
 def _fused_kernel(
