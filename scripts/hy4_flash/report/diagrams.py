@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Draws the diagrams of Section 4 of docs/reports/hy4_flash_tpu_v6e.md.
+"""Draws the diagrams of Sections 4 and 5 of docs/reports/hy4_flash_tpu_v6e.md.
 
 Each diagram shows what one optimization does. The numbers in the labels are
-the measured figures that the section's text gives; the layouts are schematic
+the measured figures that the report's text gives; the layouts are schematic
 unless a label gives a unit on an axis.
 
 Usage: PLOTVENV/bin/python diagrams.py OUT_DIR [NAME ...]
@@ -197,8 +197,101 @@ def verify_row_blocks(out):
     save(fig, out, "verify_row_blocks")
 
 
+def indexpool_split(out):
+    """The IndexPool selection of one sparse layer, on the TensorCore alone and split with the SparseCores."""
+    alone, split = 897, 566  # µs per sparse layer, one 1,024-token prefill chunk at 32k tokens of context
+    fig = plt.figure(figsize=(8, 4.2))
+    top = fig.add_axes([0.02, 0.74, 0.96, 0.24])
+    bare(top)
+    for b in range(16):
+        box(top, b * 1.05, 0, 1, 1, ORANGE if b < 10 else BLUE, str(b + 1), size=7.5)
+    top.text(5.2, 1.25, "10 of the 16 blocks of query rows: selected by the SparseCores", ha="center", fontsize=8,
+             color=INK)
+    top.text(13.6, 1.25, "6 blocks: selected by the TensorCore", ha="center", fontsize=8, color=INK)
+    top.set_xlim(-4.2, 17.6)
+    top.set_ylim(-0.2, 1.9)
+    ax = fig.add_axes([0.2, 0.13, 0.77, 0.54])
+    box(ax, 0, 3.1, alone, 0.75, BLUE, "score and select all 16 blocks")
+    ax.text(alone + 8, 3.48, f"{alone} µs", va="center", fontsize=8.5, color=INK)
+    first, merge = 190, 40  # schematic phase lengths inside the split bars
+    box(ax, 0, 1.3, first, 0.75, PALE_BLUE, "score 10 blocks,\nwrite sort keys", INK, size=7.5)
+    box(ax, first, 1.3, split - first - merge, 0.75, BLUE, "score and select 6 blocks")
+    box(ax, split - merge, 1.3, merge, 0.75, GRAY)
+    ax.annotate("merge the\nmask words", xy=(split - merge / 2, 1.3), xytext=(split + 70, 0.75), fontsize=7.5,
+                color=INK, ha="center", va="center", arrowprops=dict(arrowstyle="-", color=INK2, linewidth=0.7))
+    box(ax, first, 0.2, split - first - merge, 0.75, ORANGE, "byte-histogram select of 10 blocks")
+    ax.text(split + 8, 1.68, f"{split} µs", va="center", fontsize=8.5, color=INK)
+    for y, name in ((3.48, "TensorCore only"), (1.68, "Split: TensorCore"),
+                    (0.58, "Split: 32 vector subcores\nof the 2 SparseCores")):
+        ax.text(-12, y, name, ha="right", va="center", fontsize=8, color=INK)
+    ax.axhline(2.6, color=GRID, linewidth=0.8)
+    ax.set_xlim(0, 1000)
+    ax.set_ylim(0, 4.05)
+    ax.set_yticks([])
+    for s in ("top", "right", "left"):
+        ax.spines[s].set_visible(False)
+    ax.spines["bottom"].set_color(INK2)
+    ax.tick_params(colors=INK2, labelsize=8)
+    ax.set_xlabel("µs of selection per sparse layer, one 1,024-token prefill chunk at 32k tokens of context",
+                  fontsize=8.5, color=INK)
+    save(fig, out, "indexpool_selection_split")
+
+
+def token_memory(out):
+    """The drafter's token memory: the suffix match in a request's history, and when the search runs."""
+    history = ["def", "sort_items", "(", "items", ",", "key", ")", ":", "...", "result", "=", "sort_items", "("]
+    drafts = ["items", ",", "key", ")"]
+    fig = plt.figure(figsize=(8, 4.4))
+    ax = fig.add_axes([0.02, 0.36, 0.96, 0.63])
+    bare(ax)
+    x, spans = 0.0, []
+    for i, tok in enumerate(history + drafts):
+        w = 0.55 + 0.13 * len(tok)
+        if i >= len(history):
+            color, ink, kw = "#d6efd9", INK, dict(hatch="///")
+        elif i in (1, 2, 11, 12):
+            color, ink, kw = YELLOW, INK, {}
+        elif 3 <= i <= 6:
+            color, ink, kw = GREEN, "white", {}
+        else:
+            color, ink, kw = LIGHT, INK, {}
+        box(ax, x, 0, w, 1, color, tok, ink, size=8, **kw)
+        spans.append((x, x + w))
+        x += w + 0.06
+    mid = lambda a, b: (spans[a][0] + spans[b][1]) / 2  # noqa: E731
+    ax.text(mid(11, 12), -0.35, "the request's\nlast tokens", ha="center", va="top", fontsize=8, color=INK)
+    ax.text(mid(1, 2), -0.35, "their latest earlier\noccurrence", ha="center", va="top", fontsize=8, color=INK)
+    ax.text(mid(3, 6), -0.35, "the tokens that\nfollowed it", ha="center", va="top", fontsize=8, color=INK)
+    ax.text(mid(13, 16), -0.35, "returned as\nextra drafts", ha="center", va="top", fontsize=8, color=INK)
+    ax.add_patch(FancyArrowPatch((mid(11, 12), 1.08), (mid(1, 2), 1.08), connectionstyle="arc3,rad=0.28",
+                                 arrowstyle="-|>", mutation_scale=9, color=INK2, linewidth=1.0))
+    ax.text((mid(11, 12) + mid(1, 2)) / 2, 2.75, "1. search the history for the request's last 2 to 8 tokens",
+            ha="center", fontsize=8, color=INK)
+    arrow(ax, (mid(3, 6), -1.75), (mid(13, 16), -1.75), GREEN, 1.3)
+    ax.text((mid(3, 6) + mid(13, 16)) / 2, -1.6, "2. copy what followed", ha="center", va="bottom", fontsize=8,
+            color=INK)
+    ax.text(spans[0][0], 3.75, "One request's history on the device (example tokens)", fontsize=8.5, color=INK)
+    ax.set_xlim(-0.2, x + 0.1)
+    ax.set_ylim(-2.1, 4.3)
+    low = fig.add_axes([0.2, 0.04, 0.77, 0.27])
+    bare(low)
+    box(low, 0, 1.15, 7, 0.7, BLUE, "the drafter's layers")
+    box(low, 7, 1.15, 2.2, 0.7, AQUA, "drafts to the\nverify pass", size=7.5)
+    box(low, 0.6, 0.15, 1.9, 0.7, ORANGE, "search: 4 to 8 µs")
+    low.annotate("the TensorCore waits 0.1 µs\nfor the result", xy=(7, 1.15), xytext=(5.2, 0.5), fontsize=7.5,
+                 color=INK, ha="center", va="center", arrowprops=dict(arrowstyle="-", color=INK2, linewidth=0.7))
+    low.text(-0.15, 1.5, "TensorCore", ha="right", va="center", fontsize=8, color=INK)
+    low.text(-0.15, 0.5, "One vector subcore\nof a SparseCore", ha="right", va="center", fontsize=8, color=INK)
+    arrow(low, (0, -0.05), (9.2, -0.05))
+    low.text(9.25, -0.05, "time,\nschematic", ha="left", va="center", fontsize=7.5, color=INK2)
+    low.set_xlim(0, 10.2)
+    low.set_ylim(-0.3, 2.0)
+    save(fig, out, "drafter_token_memory")
+
+
 DIAGRAMS = dict(moe_expert_pipeline=moe_pipeline, engram_host_round_trip=host_round_trip,
-                two_shot_all_reduce=two_shot_all_reduce, verify_row_blocks=verify_row_blocks)
+                two_shot_all_reduce=two_shot_all_reduce, verify_row_blocks=verify_row_blocks,
+                indexpool_selection_split=indexpool_split, drafter_token_memory=token_memory)
 
 if __name__ == "__main__":
     out = sys.argv[1]

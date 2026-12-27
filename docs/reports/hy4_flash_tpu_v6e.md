@@ -931,6 +931,16 @@ same rows, so moving the whole selection would be slower.
 rows while the TensorCore scores and selects the rest. A merge joins the
 mask words. The words are bit-identical to the TensorCore-only path.
 
+![The IndexPool selection on the TensorCore alone and split with the SparseCores](../assets/hy4_flash/report/indexpool_selection_split.png)
+
+*Figure 14. The selection of one sparse layer for a 1,024-token prefill
+chunk at 32k tokens of context. Top: the 16 blocks of query rows. The
+SparseCores select the 10 orange blocks and the TensorCore selects the 6
+blue blocks. Bottom: the time in µs on the TensorCore alone, and with the
+split. The orange bar runs on the SparseCores while the TensorCore works on
+its own 6 blocks. The total lengths, 897 µs and 566 µs, are measured. The
+lengths of the parts inside the split bars are schematic.*
+
 | Context (tokens) | Selection per sparse layer, TensorCore only | Selection per sparse layer, 10/16 of the blocks on the SparseCores | Change |
 | :--- | ---: | ---: | ---: |
 | 8k | 341 µs | 278 µs | -18 % |
@@ -966,7 +976,7 @@ subsection are from that build.
 
 ![Streaming all 64 KV blocks against attending 8 compact blocks](../assets/hy4_flash/report/dsa_compaction.gif)
 
-*Figure 14. KV compaction for the verify window of one request at 32k
+*Figure 15. KV compaction for the verify window of one request at 32k
 tokens of context. The positions of the selected groups are schematic. The
 block counts are measured. The times are in µs per sparse layer for a step
 of 8 such requests. Top: the attention streams all 64 KV blocks. Bottom:
@@ -1022,6 +1032,15 @@ SparseCore kernel finds the latest earlier occurrence of the request's last
 search takes 4 to 8 µs on one vector subcore. It starts while the TensorCore
 runs the drafter's layers, and the TensorCore waits 0.1 µs for the result.
 
+![The token memory finds the request's last tokens in its history and returns what followed](../assets/hy4_flash/report/drafter_token_memory.png)
+
+*Figure 16. The drafter's token memory. Top: one request's history, with
+example tokens. The kernel searches the history for the request's last
+tokens (yellow) and finds their latest earlier occurrence. The tokens that
+followed it (green) come back as extra drafts (hatched). Bottom: the search
+runs on one vector subcore of a SparseCore while the TensorCore runs the
+drafter's layers. The x axis is time and isn't to scale.*
+
 The memory helps where the output repeats the prompt. On the build of
 Dec 22, TPOT on HumanEval prompts at concurrency 1 fell 24 to 25 % with
 the memory, against 12 % for seven draft tokens alone. On prompts whose
@@ -1032,7 +1051,7 @@ the default configuration leaves it off.
 
 ![Latency change of each SparseCore setting by input length and concurrency](../assets/hy4_flash/report/sparsecore_ablation.png)
 
-*Figure 15. Change of the median inter-token latency in percent when one
+*Figure 17. Change of the median inter-token latency in percent when one
 SparseCore setting is turned on alone. Each row is one setting. Each column
 is one input length in tokens and one concurrency in requests. Negative is
 faster. Each cell prints the change in percent. A blue cell is faster and a
@@ -1057,18 +1076,6 @@ concurrency 1, its median inter-token latency fell 2.6 % with 1k input
 tokens, 5.3 % with 8k input tokens, 8.1 % with 16k input tokens and 11.8 %
 with 32k input tokens. At concurrency 8 it fell 15.4 % with 8k input
 tokens, 30.0 % with 16k input tokens and 14.8 % with 32k input tokens.
-
-### What stayed on the TensorCore
-
-| Candidate | Measured (SparseCore against TensorCore) | Why it stays |
-| :--- | :--- | :--- |
-| Whole IndexPool selection for decode rows | Inter-token latency 3 to 9 % higher end to end with 8k input tokens | For 32 decode rows, scoring is 62 of the TensorCore kernel's 75 µs, and a SparseCore call costs what the radix select saves |
-| iHC mix (the stream reduction alone) | 70.6 µs on all 32 vector subcores against 56.2 µs as an XLA op, at 1,024 tokens | Dense f32 work with a matmul; a decode call (about 2 µs) is shorter than a SparseCore launch |
-| MoE routing | 6.4 µs for 8 rows against 4.2 to 5.5 µs | The window it could hide behind is about 6 µs |
-| MoE dispatch and combine | 109.8 µs against 25.8 µs per MoE layer | The MoE kernel has no sort; its one-hot moves hide under the weight copies |
-| FP8 dequantization | Not built | The SparseCores would write bf16 copies that the TensorCore reads again |
-| Engram reads for decode steps | A decode step at concurrency 1 got 18 to 34 µs longer | The start cost exceeds the 26 µs of copies in that step |
-| Engram row cache | Saves at most 0.3 % of a decode step's time | 22 to 65 % of n-grams repeat, but prefill reads are already hidden |
 
 ### Scheduling lessons
 
@@ -1132,7 +1139,7 @@ flowchart LR
   style h fill:#6a1b9a,color:#fff
 ```
 
-*Figure 16. One speculative step. Both forward passes are compiled programs
+*Figure 18. One speculative step. Both forward passes are compiled programs
 on the 8 chips. The next step's target forward pass starts before the host
 has seen this step's result.*
 
@@ -1180,7 +1187,7 @@ verifying, and make the drafts better.
 
 ![One speculative step with skipping and a second path](../assets/hy4_flash/report/dfly_step.gif)
 
-*Figure 17. One decode step of one request with the changes below. The
+*Figure 19. One decode step of one request with the changes below. The
 tokens, the survival values and the threshold are examples. The survival of
 a draft token is the estimated probability, from 0 to 1, that it and all
 draft tokens before it are accepted. A draft token whose survival is below
@@ -1351,7 +1358,7 @@ concurrency 1.
 
 ![Acceptance by draft position for five tasks](../assets/hy4_flash/report/acceptance_by_position.png)
 
-*Figure 18. Share of decode steps that accept the draft token at each draft
+*Figure 20. Share of decode steps that accept the draft token at each draft
 position, at concurrency 1. The x axis is the position of the draft token
 in the step (1 is the first draft token). The y axis is the share of steps
 in percent. Each panel is one task: Python code instructions, MMLU-Pro
@@ -1362,7 +1369,7 @@ Both are measured at commit `e3af5ecc`.*
 
 ![Median TPOT per task at concurrency 1, checkpoint drafter and final drafter](../assets/hy4_flash/report/tasks_tpot_c1.png)
 
-*Figure 19. Median TPOT in ms at concurrency 1 for seven tasks, at commit
+*Figure 21. Median TPOT in ms at concurrency 1 for seven tasks, at commit
 `e3af5ecc`. Orange squares are the checkpoint's drafter and blue circles
 are the final drafter configuration. The label of each row gives the final
 drafter's interactivity in tok/s per user, the change of TPOT in percent
@@ -1492,7 +1499,7 @@ passphrase from 8k tokens back.
 
 ### Interactivity by task
 
-Figure 19 gives the TPOT and the interactivity at concurrency 1 for seven
+Figure 21 gives the TPOT and the interactivity at concurrency 1 for seven
 tasks, measured at commit `e3af5ecc`. The tokens per step decide the
 interactivity. JSON output averages 5.9 tokens per step and reaches 943
 tok/s per user. Creative writing (no_robots Generation) averages 2.3 tokens
@@ -1572,7 +1579,7 @@ programs around them. The scripts in
 
 ![Device time of one forward pass by kernel family for four builds](../assets/hy4_flash/report/step_breakdown_c96.png)
 
-*Figure 20. Device time in ms of one target forward pass of a 1,024-token
+*Figure 22. Device time in ms of one target forward pass of a 1,024-token
 step at concurrency 96, on one chip (rank 0), by kernel family. The four
 bars are
 the build before the split streams (`32d15cb5`, Dec 24), the build with the
@@ -1624,7 +1631,7 @@ inside the kernels and between the chips:
 
 ![Device trace of one forward pass: whole run and first 1.5 ms](../assets/hy4_flash/report/device_trace_c96.png)
 
-*Figure 21. One target forward pass of a 1,024-token step at concurrency
+*Figure 23. One target forward pass of a 1,024-token step at concurrency
 96, as the device ran it (the step of median length). The x axis is the
 time since the start of the forward pass, in ms in the top panel and in µs
 in the bottom panel. Top: all 30.5 ms of the forward pass colored by kernel
@@ -1721,7 +1728,7 @@ kernel copies the 7.1 MB of every routed expert once per layer.
 
 ![Revenue per server-hour against server cost by price basis](../assets/hy4_flash/report/profit.png)
 
-*Figure 22. Revenue in USD per server-hour at each concurrency on the
+*Figure 24. Revenue in USD per server-hour at each concurrency on the
 1k / 1k workload, against the server's cost in USD per hour on each price
 basis (dashed lines). The three solid lines are revenue with DFly at the
 list price, revenue with DFly at the lowest OpenRouter price, and revenue
@@ -2011,7 +2018,7 @@ All rows use the 1k / 1k workload.
 | Dec 25 23:31 | `5dee8664` | Co-activation expert placement; MoE rows in the latent width | not run | not run | 8,319 | 9,366 |
 | Dec 26 18:27 | `b2890a2e` | Selection words keep their layout; final sweep | 715 | 1.21 | 8,231 | 9,298 |
 
-### I. Revenue and margin by concurrency: the points of Figure 22
+### I. Revenue and margin by concurrency: the points of Figure 24
 
 The workload is 1k / 1k with sonnet prompts, at OpenRouter's list price.
 The margin is the revenue minus the server cost on that price basis.
