@@ -71,7 +71,7 @@ GROUP = 4
 TOKENS_PER_WORD = 32 * GROUP
 
 # Scalar state slots (SMEM scratch).
-_KV_SLOT, _Q_SLOT, _O_Q0, _O_NQ = 0, 1, 2, 4
+_KV_SLOT, _Q_SLOT, _O_Q0, _O_NQ, _BLOCK = 0, 1, 2, 4, 6
 # `_verify_kernel`'s: the (request, KV block) the DMAs, the scores and the
 # updates reach next, the query blocks each of them has reached, and each
 # output slot's first row and row count.
@@ -135,11 +135,16 @@ def _block_words(tile, first, bkv):
     `TOKENS_PER_WORD * first`, in `raw_key_order` `[bq, bkv]`: the tile
     rotated so words `first..` sit in lanes `0..`, then each key's lane
     takes its word."""
-    bq = tile.shape[0]
     count = bkv // TOKENS_PER_WORD
     offset = mod(first, 128)
     tile = pltpu.roll(tile, jnp.where(offset == 0, 0, 128 - offset), 1)
-    word = [tile[:, c : c + 1] for c in range(count)]
+    return _key_words([tile[:, c : c + 1] for c in range(count)], bkv)
+
+
+def _key_words(word, bkv):
+    """`[bq, 1]` i32 words of the `bkv // 128` pieces of a block, in order ->
+    the word of each key of the block in `raw_key_order` `[bq, bkv]`."""
+    bq = word[0].shape[0]
     lane = lax.broadcasted_iota(jnp.int32, (bq, 128), 1)
     columns = {}
     parts = []
@@ -206,6 +211,28 @@ def _kv_copies(copy, refs, tables, row0, pages, page_size, start, bkv, chunk):
     return copies
 
 
+def _page_copies(copy, refs, tables, row0, page_size, pages):
+    """The copies of the listed local `pages` of a request (its page table
+    entries from `tables[row0]`) into one block, in order; `refs` as
+    `_kv_copies`'s."""
+    nope_flat, rope_flat, kvn, kvr, sem_n, sem_r = refs
+    copies = []
+    for c, page in enumerate(pages):
+        at = c * page_size
+        row = tables[row0 + page] * page_size
+        copies += [
+            copy(
+                nope_flat.at[pl.ds(row, page_size)], kvn.at[pl.ds(at, page_size)], sem_n
+            ),
+            copy(
+                rope_flat.at[pl.ds(div(row, GROUP), page_size // GROUP)],
+                kvr.at[pl.ds(at // GROUP, page_size // GROUP)],
+                sem_r,
+            ),
+        ]
+    return copies
+
+
 def _sink_pattern(sinks_ref, col, heads, rows):
     """`[rows, 128]` f32 with row `r` holding sink `r % heads`, from column
     `col` of the SMEM stack of the layers' sinks: `heads` divides 8 or 8
@@ -261,6 +288,7 @@ def _kernel(
     chunk: int | None = None,
     shards: int | None = None,
     lse: tuple | None = None,
+    live: tuple | None = None,
 ):
     """The requests `first..end` of `segment_ref`, then, with `zero_tail`,
     zeros in the rows past the scheduled tokens. A query block reads its KV
@@ -273,7 +301,11 @@ def _kernel(
     of `bkv` local keys read whole pages, the causal limits come from the
     rows' positions, the words are this rank's (`shard_words`), and with
     `lse = (lse_hbm, lse_buf, lse_sems)` the rows leave out the sinks and
-    write their log-sum-exp (`[T * H, 128]`, every lane) for the merge."""
+    write their log-sum-exp (`[T * H, 128]`, every lane) for the merge.
+    With `live = (lists_ref, counts_ref)` (SMEM, `page_lists`), query block
+    `g` of the call (numbered across its requests) reads only the
+    `counts_ref[g]` local pages its rows select, from its list, `bkv`
+    keys' worth at a time."""
     del out_in_hbm
     num_pages, page_size = nope_hbm.shape[:2]
     num_seqs = seq_lens_ref.shape[0]
@@ -298,7 +330,21 @@ def _kernel(
         within = jnp.clip(mod(p, span) - rank_start, 0, page_size)
         return div(p, span) * page_size + within
 
-    def info(s, b):
+    if live is not None:
+        lists_ref, counts_ref = live
+        pieces = bkv // page_size
+        list_words = lists_ref.shape[0] // counts_ref.shape[0]
+        if pieces % 4:
+            raise ValueError(f"blocks of {pieces} pages don't fill list words")
+
+        def live_page(g, j, c):
+            """Page `c` of block `j` of query block `g`'s list (four 8-bit
+            entries a word), 0 past the list's end (its keys are masked)."""
+            word = lists_ref[g * list_words + j * (pieces // 4) + c // 4]
+            page = (word >> (8 * (c % 4))) & 0xFF
+            return jnp.where(j * pieces + c < counts_ref[g], page, 0)
+
+    def info(s, b, g=None):
         q_start, q_end = cu_q_ref[s], cu_q_ref[s + 1]
         q_len = q_end - q_start
         q0 = q_start + b * bq
@@ -310,14 +356,11 @@ def _kernel(
             return q0, nq, p0, kv_len, div(lo, chunk), div(lo, chunk) + 1
         if shards is not None:
             # At least one block, so the prefetched block is always waited.
-            return (
-                q0,
-                nq,
-                p0,
-                kv_len,
-                0,
-                jnp.maximum(_cdiv(local_count(p0 + nq), bkv), 1),
-            )
+            if live is None:
+                count = _cdiv(local_count(p0 + nq), bkv)
+            else:
+                count = _cdiv(counts_ref[g], pieces)
+            return (q0, nq, p0, kv_len, 0, jnp.maximum(count, 1))
         j_lo = div(lo, bkv)
         j_hi = div(p0 + nq - 1, bkv) + 1
         return q0, nq, p0, kv_len, j_lo, j_hi
@@ -328,9 +371,18 @@ def _kernel(
     def copy(src, dst, sem):
         return pltpu.make_async_copy(src, dst, sem)
 
-    def kv_copies(s, j, slot):
+    def kv_copies(s, j, slot, g=None):
         refs = (nope_flat, rope_flat, kvn_buf.at[slot], kvr_buf.at[slot])
         refs += (sems.at[0, slot], sems.at[1, slot])
+        if live is not None:
+            return _page_copies(
+                copy,
+                refs,
+                block_tables_ref,
+                s * pages_per_seq,
+                page_size,
+                [live_page(g, j, c) for c in range(pieces)],
+            )
         return _kv_copies(
             copy,
             refs,
@@ -372,11 +424,11 @@ def _kernel(
             )
         return cps
 
-    def start_block(s, b, q_slot, kv_slot):
-        q0, nq, _, _, j_lo, _ = info(s, b)
+    def start_block(s, b, q_slot, kv_slot, g=None):
+        q0, nq, _, _, j_lo, _ = info(s, b, g)
         for cp in q_copies(q0, nq, q_slot):
             cp.start()
-        for cp in kv_copies(s, j_lo, kv_slot):
+        for cp in kv_copies(s, j_lo, kv_slot, g):
             cp.start()
 
     def out_copy(q0, nq, slot):
@@ -415,11 +467,13 @@ def _kernel(
             state[_Q_SLOT] = 0
             state[_O_NQ] = 0
             state[_O_NQ + 1] = 0
-            start_block(seq, 0, 0, 0)
+            state[_BLOCK] = 0
+            start_block(seq, 0, 0, 0, 0)
             sink_ref[...] = _sink_pattern(sinks_ref, sink_col_ref[0], heads, rows)
 
         def q_block(b, carry):
-            q0, nq, p0, _, j_lo, j_hi = info(seq, b)
+            g = state[_BLOCK] if live is not None else None
+            q0, nq, p0, _, j_lo, j_hi = info(seq, b, g)
             q_slot = state[_Q_SLOT]
             for cp in q_copies(q0, nq, q_slot):
                 cp.wait()
@@ -440,23 +494,29 @@ def _kernel(
                 row_end = local_count(
                     p0 + 1 + lax.broadcasted_iota(jnp.int32, (bq, bkv), 0)
                 )
+            if live is not None:
+                piece = div(col, page_size)
+                within = mod(col, page_size)
+                word_lane = lax.broadcasted_iota(jnp.int32, (bq, 128), 1)
 
             def kv_block(j, carry):
                 slot = state[_KV_SLOT]
                 last = j + 1 == j_hi
 
+                g_next = None if g is None else g + 1
+
                 @pl.when(jnp.logical_not(last))
                 def _():
-                    for cp in kv_copies(seq, j + 1, 1 - slot):
+                    for cp in kv_copies(seq, j + 1, 1 - slot, g):
                         cp.start()
 
                 @pl.when(last & (b + 1 < num_blocks(seq)))
                 def _():
-                    start_block(seq, b + 1, 1 - q_slot, 1 - slot)
+                    start_block(seq, b + 1, 1 - q_slot, 1 - slot, g_next)
 
                 @pl.when(last & (b + 1 == num_blocks(seq)) & (seq + 1 < end))
                 def _():
-                    start_block(seq + 1, 0, 1 - q_slot, 1 - slot)
+                    start_block(seq + 1, 0, 1 - q_slot, 1 - slot, g_next)
 
                 for cp in kv_waits(slot):
                     cp.wait()
@@ -474,13 +534,34 @@ def _kernel(
                 s *= sm_scale * k_scale * 2.0 ** (RAW_SHIFT - PRE_SHIFT)
 
                 limit = p0 - j * stride
-                if shards is not None:
+                if live is not None:
+                    # The listed pages' keys: their local indices for the
+                    # causal limit, their words for the selection.
+                    pages = [live_page(g, j, c) for c in range(pieces)]
+                    start = jnp.zeros_like(col)
+                    for c in range(pieces):
+                        start = jnp.where(piece == c, pages[c] * page_size, start)
+                    mask = start + within < row_end
+                    columns = []
+                    for c in range(pieces):
+                        lanes = pl.ds(
+                            pl.multiple_of(div(pages[c], 128) * 128, 128), 128
+                        )
+                        tile = w_buf[q_slot, :, 0, lanes]
+                        pick = word_lane == mod(pages[c], 128)
+                        column = jnp.sum(
+                            jnp.where(pick, tile, 0), axis=1, keepdims=True
+                        )
+                        listed = j * pieces + c < counts_ref[g]
+                        columns.append(jnp.where(listed, column, 0))
+                    mask &= (_key_words(columns, bkv) << group_shift) < 0
+                elif shards is not None:
                     mask = col < row_end - j * stride
                 else:
                     mask = delta <= limit
                 if window is not None:
                     mask &= delta > limit - window
-                if use_words:
+                if use_words and live is None:
                     first = j * (bkv // TOKENS_PER_WORD)
                     lanes = pl.ds(pl.multiple_of(div(first, 128) * 128, 128), 128)
                     words = _block_words(w_buf[q_slot, :, 0, lanes], first, bkv)
@@ -537,6 +618,9 @@ def _kernel(
             state[_O_Q0 + q_slot] = q0
             state[_O_NQ + q_slot] = nq
             state[_Q_SLOT] = 1 - q_slot
+            if live is not None:
+                assert g is not None
+                state[_BLOCK] = g + 1
             return carry
 
         lax.fori_loop(0, num_blocks(seq), q_block, None)
@@ -1533,27 +1617,27 @@ def _call(
     )
 
 
-def _sharded_kernel(
-    seq_lens_ref,
-    block_tables_ref,
-    cu_q_ref,
-    segment_ref,
-    q_nope_hbm,
-    q_pe_hbm,
-    nope_hbm,
-    rope_hbm,
-    words_hbm,
-    sinks_ref,
-    sink_col_ref,
-    out_in_hbm,
-    lse_in_hbm,
-    out_hbm,
-    lse_hbm,
-    *scratch,
-    **kwargs,
-):
+def _sharded_kernel(*refs, skip_pages: bool, **kwargs):
     """`_kernel` over this rank's share of the caches (`shards`), with the
-    rows' log-sum-exp as a second output."""
+    rows' log-sum-exp as a second output; with `skip_pages`, two more scalar
+    prefetch operands, the query blocks' page lists (`page_lists`)."""
+    prefetch = 6 if skip_pages else 4
+    seq_lens_ref, block_tables_ref, cu_q_ref, segment_ref = refs[:4]
+    live = tuple(refs[4:6]) if skip_pages else None
+    (
+        q_nope_hbm,
+        q_pe_hbm,
+        nope_hbm,
+        rope_hbm,
+        words_hbm,
+        sinks_ref,
+        sink_col_ref,
+        out_in_hbm,
+        lse_in_hbm,
+        out_hbm,
+        lse_hbm,
+        *scratch,
+    ) = refs[prefetch:]
     del lse_in_hbm
     *scratch, lse_buf, lse_sems = scratch
     _kernel(
@@ -1572,6 +1656,7 @@ def _sharded_kernel(
         out_hbm,
         *scratch,
         lse=(lse_hbm, lse_buf, lse_sems),
+        live=live,
         **kwargs,
     )
 
@@ -1588,6 +1673,7 @@ def _sharded_call(
     block_tables,
     cu_q,
     segment,
+    lists=None,
     *,
     shards: int,
     bq: int,
@@ -1598,7 +1684,9 @@ def _sharded_call(
     vmem_limit_bytes: int | None,
 ):
     """One `pallas_call` of `_sharded_kernel` over the requests of `segment`
-    (`[3]`: first, end request, rank); `out` and `lse` keep the other rows."""
+    (`[3]`: first, end request, rank); `out` and `lse` keep the other rows.
+    `lists`: the query blocks' `(page_lists, counts)`, to read only the pages
+    their rows select."""
     num_tokens, heads, _ = q_nope.shape
     num_seqs = seq_lens.shape[0]
     page_size = cache_nope.shape[1]
@@ -1628,6 +1716,7 @@ def _sharded_call(
         use_words=True,
         zero_tail=zero_tail,
         shards=shards,
+        skip_pages=lists is not None,
     )
     scratch = [
         pltpu.VMEM((2, bq, heads, LATENT), jnp.bfloat16),
@@ -1647,10 +1736,12 @@ def _sharded_call(
     ]
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    prefetch = () if lists is None else tuple(lists)
+    mode = "_skip" if prefetch else ""
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
+            num_scalar_prefetch=4 + len(prefetch),
             grid=(1,),
             in_specs=[hbm, hbm, hbm, hbm, hbm, smem, smem, hbm, hbm],
             out_specs=[hbm, hbm],
@@ -1660,18 +1751,19 @@ def _sharded_call(
             jax.ShapeDtypeStruct(out.shape, out.dtype),
             jax.ShapeDtypeStruct(lse.shape, lse.dtype),
         ],
-        input_output_aliases={11: 0, 12: 1},
+        input_output_aliases={11 + len(prefetch): 0, 12 + len(prefetch): 1},
         cost_estimate=cost,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,
         ),
-        name=f"hy4_flash_mla-dsa_shard-bq{bq}-bkv{bkv}-h{heads}",
+        name=f"hy4_flash_mla-dsa_shard{mode}-bq{bq}-bkv{bkv}-h{heads}",
     )(
         seq_lens,
         block_tables,
         cu_q,
         segment,
+        *prefetch,
         q_nope,
         q_pe,
         cache_nope,
@@ -1702,6 +1794,57 @@ def shard_words(mask_words: jax.Array, rank: jax.Array, shards: int) -> jax.Arra
     local = width // shards
     words = jnp.take(mask_words, rank + shards * jnp.arange(local), axis=2)
     return jnp.pad(words, ((0, 0), (0, 0), (0, -local % 128)))
+
+
+def page_lists(
+    words: jax.Array, cu_q: jax.Array, first, end, bq: int
+) -> tuple[jax.Array, jax.Array]:
+    """The local pages each query block of requests `first..end` reads.
+
+    A call of `_kernel` walks those requests' rows in blocks of `bq` from
+    each request's first row; block `g` (numbered across the requests) needs
+    the pages whose word is nonzero in any of its rows.
+
+    Args:
+        words: `[T, 1, W]` i32 this rank's words (`shard_words`), `W <= 256`.
+        cu_q: `[S + 1]` i32 query start of each request.
+        first, end: The call's requests.
+        bq: Query rows a block.
+
+    Returns:
+        `[G * W / 4]` i32 lists, block `g`'s live pages in ascending order
+        from entry `g * W` (then zeros), four 8-bit entries a word; `[G]` i32
+        their counts. `G = ceil(T / bq) + S` bounds the blocks.
+    """
+    num_tokens, _, width = words.shape
+    num_seqs = cu_q.shape[0] - 1
+    if width > 256 or width % 4:
+        raise ValueError(f"page lists take up to 256 local pages, not {width}")
+    blocks = _cdiv(num_tokens, bq) + num_seqs
+    seqs = jnp.arange(num_seqs, dtype=jnp.int32)
+    in_call = (seqs >= first) & (seqs < end)
+    per_seq = jnp.where(in_call, (cu_q[1:] - cu_q[:-1] + bq - 1) // bq, 0)
+    seq_start = jnp.cumsum(per_seq) - per_seq
+    rows = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq = jnp.clip(jnp.searchsorted(cu_q, rows, side="right") - 1, 0, num_seqs - 1)
+    block = seq_start[seq] + (rows - cu_q[seq]) // bq
+    rows_in_call = (rows >= cu_q[first]) & (rows < cu_q[end])
+    block = jnp.where(rows_in_call, block, blocks)
+    # A block's pages from its rows' words through a one-hot matmul, and
+    # each live page's place in the list from a running count: no sort or
+    # scatter, which cost XLA far more on these sizes.
+    one_hot = (block[:, None] == jnp.arange(blocks)[None, :]).astype(jnp.bfloat16)
+    nonzero = (words[:, 0, :] != 0).astype(jnp.bfloat16)
+    hits = jnp.einsum("tg,tw->gw", one_hot, nonzero, preferred_element_type=jnp.float32)
+    live = hits > 0
+    counts = live.sum(axis=1).astype(jnp.int32)
+    place = jnp.cumsum(live.astype(jnp.int32), axis=1) - 1
+    pages = jnp.arange(width, dtype=jnp.int32)
+    at = live[:, :, None] & (place[:, :, None] == pages[None, None, :])
+    entries = jnp.sum(jnp.where(at, pages[None, :, None], 0), axis=1)
+    shifts = 8 * jnp.arange(4, dtype=jnp.int32)
+    packed = entries.reshape(blocks, width // 4, 4) << shifts
+    return packed.sum(axis=-1).reshape(-1).astype(jnp.int32), counts
 
 
 def write_kv_sharded(
@@ -1771,6 +1914,8 @@ def hy4_flash_mla_sharded(
     window_bq: int = 8,
     prefill_bq: int = 16,
     bkv: int = 1024,
+    skip_pages: bool = False,
+    skip_min_context: int = 8192,
 ) -> tuple[jax.Array, jax.Array]:
     """DSA latent attention over this rank's share of the caches.
 
@@ -1787,6 +1932,13 @@ def hy4_flash_mla_sharded(
         window_bq, prefill_bq: Query tokens per block for the requests before
             `distribution[1]` (decodes and verify windows) and after.
         bkv: Local keys per streamed block.
+        skip_pages: Each block of prefill rows reads only the local pages its
+            rows select (`page_lists`), `bkv` keys' worth at a time. A verify
+            window's time goes mostly to its fixed costs, so the windows read
+            every page.
+        skip_min_context: With `skip_pages`, a step skips pages only when a
+            prefill request reaches this many positions: building the lists
+            costs about 60 us, more than shorter prefills save.
 
     Returns:
         `[T, H, 512]` bf16 output over this rank's keys (zero for rows that
@@ -1813,19 +1965,33 @@ def hy4_flash_mla_sharded(
     bounds += ((distribution[1], distribution[2], prefill_bq, True),)
     for first, end, bq, zero_tail in bounds:
         segment = jnp.stack([jnp.int32(first), end, rank]).astype(jnp.int32)
-        out, lse = _sharded_call(
+        call = functools.partial(
+            _sharded_call,
             q_nope,
             q_pe,
             cache_nope,
             cache_rope,
             words,
-            out,
-            lse,
-            *meta,
-            segment,
             bq=bq,
             zero_tail=zero_tail,
             **common,
+        )
+        if not (skip_pages and zero_tail):  # page lists only for prefill rows
+            out, lse = call(out, lse, *meta, segment)
+            continue
+        seqs = jnp.arange(seq_lens.shape[0], dtype=jnp.int32)
+        in_call = (seqs >= first) & (seqs < end)
+        longest = jnp.max(jnp.where(in_call, seq_lens, 0))
+
+        def skipping(out, lse, segment=segment, first=first, end=end, bq=bq, call=call):
+            lists = page_lists(words, query_start_loc, first, end, bq)
+            return call(out, lse, *meta, segment, lists)
+
+        def reading_all(out, lse, segment=segment, call=call):
+            return call(out, lse, *meta, segment)
+
+        out, lse = lax.cond(
+            longest >= skip_min_context, skipping, reading_all, out, lse
         )
     return out, lse.reshape(num_tokens, heads, 128)[..., 0]
 

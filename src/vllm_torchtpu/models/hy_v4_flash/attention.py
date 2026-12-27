@@ -459,7 +459,9 @@ def _flash_mla_sharded_op(layer: HyFlashMLA):
         _, scale, _ = impl._get_kv_scales(layer)
         k_scale = float(scale) if scale is not None else 1.0
     shards = layer.kv_shards
+    skip_pages = envs.TPU_HY4_DSA_SHARD_SKIP
     key = f"shard{shards}_h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}"
+    key += "_skip" if skip_pages else ""
     if key in _OPS:
         return _OPS[key]
     mesh = get_vllm_model_wrapper_context().mesh
@@ -494,6 +496,7 @@ def _flash_mla_sharded_op(layer: HyFlashMLA):
             shards=shards,
             sm_scale=sm_scale,
             k_scale=k_scale,
+            skip_pages=skip_pages,
         )
         return nope, rope, out, lse
 

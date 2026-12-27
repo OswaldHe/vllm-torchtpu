@@ -126,12 +126,15 @@ class _Batch:
         )
 
 
-def _attend_sharded(batch, q_nope, q_pe, words):
+def _attend_sharded(batch, q_nope, q_pe, words, **options):
     """Every rank writes its share of the step and attends over it."""
     write = jax.jit(
         mla.write_kv_sharded, static_argnames=("shards",), donate_argnums=(0, 1)
     )
-    attend = jax.jit(mla.hy4_flash_mla_sharded, static_argnames=("shards", "sm_scale"))
+    attend = jax.jit(
+        mla.hy4_flash_mla_sharded,
+        static_argnames=("shards", "sm_scale", "bkv", "skip_pages", "skip_min_context"),
+    )
     outs, lses, caches = [], [], []
     for rank in range(SHARDS):
         nope, rope = write(
@@ -152,6 +155,7 @@ def _attend_sharded(batch, q_nope, q_pe, words):
             jnp.int32(rank),
             shards=SHARDS,
             sm_scale=SCALE,
+            **options,
         )
         outs.append(np.asarray(out, np.float32))
         lses.append(np.asarray(lse))
@@ -203,19 +207,50 @@ def _reference(batch, q_nope, q_pe, words, sinks):
     return out
 
 
-def test_sharded_caches_and_attention_match_the_whole_caches():
+def _paged_bits(rng, batch):
+    """Each request's rows select groups in two of four pieces the request
+    chose, so most of a rank's pages go unread by every row of a block."""
+    bits = np.zeros((NUM_TOKENS, 1, WORDS, 32), bool)
+    for i, (kv, q) in enumerate(REQUESTS):
+        chosen = rng.choice(_cdiv(kv, PIECE), min(4, _cdiv(kv, PIECE)), replace=False)
+        for t in range(batch.starts[i], batch.starts[i + 1]):
+            for w in rng.choice(chosen, min(2, len(chosen)), replace=False):
+                bits[t, 0, w] = rng.random(32) < 0.3
+    return bits
+
+
+def _cdiv(a, b):
+    return -(-a // b)
+
+
+@pytest.mark.parametrize(
+    "pattern, options",
+    [
+        ("scattered", {}),
+        ("scattered", {"skip_pages": True, "skip_min_context": 0}),
+        ("paged", {"skip_pages": True, "skip_min_context": 0}),
+        # Two blocks of four listed pages for the longer requests.
+        ("paged", {"skip_pages": True, "skip_min_context": 0, "bkv": 512}),
+        # No prefill reaches the threshold: every page is read.
+        ("paged", {"skip_pages": True}),
+    ],
+)
+def test_sharded_caches_and_attention_match_the_whole_caches(pattern, options):
     batch = _Batch(0)
     rng = batch.rng
     q_nope = jnp.asarray(rng.standard_normal((NUM_TOKENS, HEADS, 512)), jnp.bfloat16)
     q_pe = jnp.asarray(rng.standard_normal((NUM_TOKENS, HEADS, 64)), jnp.bfloat16)
-    # Few groups a row, so one key more or less moves the output past the
-    # tolerance; the short requests' rows see no key on most ranks.
-    bits = rng.random((NUM_TOKENS, 1, WORDS, 32)) < 0.01
+    if pattern == "scattered":
+        # Few groups a row, so one key more or less moves the output past the
+        # tolerance; the short requests' rows see no key on most ranks.
+        bits = rng.random((NUM_TOKENS, 1, WORDS, 32)) < 0.01
+    else:
+        bits = _paged_bits(rng, batch)
     words = (bits * (1 << np.arange(32, dtype=np.uint64))).sum(-1)
     words = jnp.asarray(words.astype(np.uint32).view(np.int32))
     sinks = rng.standard_normal(HEADS).astype(np.float32)
 
-    outs, lses, caches = _attend_sharded(batch, q_nope, q_pe, words)
+    outs, lses, caches = _attend_sharded(batch, q_nope, q_pe, words, **options)
     batch.store_step()
     # `write_kv` writes whole 4-token RoPE rows, so it may also write the
     # slots past a request's last position, which no query sees.
@@ -252,3 +287,25 @@ def test_local_kv_lens_count_each_ranks_positions():
         want = [(np.arange(n) // PIECE % SHARDS == r).sum() for n in lens]
         np.testing.assert_array_equal(count, want)
     np.testing.assert_array_equal(sum(counts), lens)
+
+
+def test_page_lists_hold_each_query_blocks_live_pages():
+    rng = np.random.default_rng(3)
+    # Request rows 0..2 (none), 2..13, 13..13 (empty), 13..40; rows 40.. idle.
+    cu_q = np.array([0, 2, 13, 13, 40, 40], np.int32)
+    first, end, bq, width = 1, 4, 8, 128
+    words = rng.integers(-(2**31), 2**31, (48, 1, width), dtype=np.int64)
+    words = np.where(rng.random(words.shape) < 0.05, words, 0).astype(np.int32)
+    lists, counts = mla.page_lists(
+        jnp.asarray(words), jnp.asarray(cu_q), first, end, bq
+    )
+    lists = np.asarray(lists).view(np.uint8).reshape(-1, width)
+    counts = np.asarray(counts)
+    g = 0
+    for s in range(first, end):
+        for r0 in range(cu_q[s], cu_q[s + 1], bq):
+            live = np.flatnonzero(words[r0 : min(r0 + bq, cu_q[s + 1]), 0].any(axis=0))
+            assert counts[g] == len(live), (s, r0)
+            np.testing.assert_array_equal(lists[g, : len(live)], live)
+            g += 1
+    assert not counts[g:].any()

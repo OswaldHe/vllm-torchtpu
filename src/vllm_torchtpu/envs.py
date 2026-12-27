@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_TREE: bool = False
     TPU_HY4_WINDOW_KV: bool = False
     TPU_HY4_DSA_KV_SHARDS: int = 0
+    TPU_HY4_DSA_SHARD_SKIP: bool = True
     TPU_HY4_DFLY_TREE_CUT: float = 0.05
     TPU_HY4_DFLY_TREE_COST: float = 0.0
     TPU_HY4_DFLY_TREE_COST_PER_1K: float = 0.0
@@ -1066,6 +1067,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens of its DSA layers. Needs TPU_HY4_WINDOW_KV; the window layers then
     # take 128-token blocks. n must be the TP size.
     "TPU_HY4_DSA_KV_SHARDS": env_nonnegative_int("TPU_HY4_DSA_KV_SHARDS", 0),
+    # With TPU_HY4_DSA_KV_SHARDS: in a step whose prefill reaches 8,192
+    # positions, each block of prefill rows reads only the 128-position pages
+    # of the rank's share that its rows select.
+    "TPU_HY4_DSA_SHARD_SKIP": env_bool("TPU_HY4_DSA_SHARD_SKIP", True),
     # The survival (the drafter's estimate) a second path's drafts keep
     # above; the rest are skipped. A device value: a new one compiles nothing.
     "TPU_HY4_DFLY_TREE_CUT": env_nonnegative_float("TPU_HY4_DFLY_TREE_CUT", 0.05),
