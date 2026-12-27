@@ -106,17 +106,20 @@ def _reference(x, positions, inv_freq, q_norm, kv_norm, w_kv_a, w_q_a, w_q_b, w_
 
 
 @pytest.mark.parametrize(
-    "num_tokens, heads",
+    "num_tokens, heads, block_tokens",
     [
-        (16, 8),  # decode, sliding-window layer heads
-        (16, 4),  # decode, DSA layer heads
-        (600, 4),  # a partial last token block
-        (1024, 8),  # two whole token blocks
+        (16, 8, 512),  # decode, sliding-window layer heads
+        (16, 4, 512),  # decode, DSA layer heads
+        (600, 4, 512),  # a partial last token block
+        (1024, 8, 512),  # two whole token blocks
+        # Every head on each rank (TPU_HY4_DSA_KV_SHARDS), in the smaller
+        # blocks that fit VMEM next to the 32 heads' weights.
+        (1024, 32, 128),
     ],
 )
-def test_mla_prologue_matches_unfused_math(num_tokens, heads):
+def test_mla_prologue_matches_unfused_math(num_tokens, heads, block_tokens):
     args, entries = _inputs(num_tokens, heads)
-    got = prologue.mla_prologue(*args, eps=EPS)
+    got = prologue.mla_prologue(*args, eps=EPS, block_tokens=block_tokens)
     want = _reference(*entries)
     names = ("q_c", "ql_nope", "q_pe", "kv_c", "k_pe")
     for name, a, b in zip(names, got, want, strict=True):

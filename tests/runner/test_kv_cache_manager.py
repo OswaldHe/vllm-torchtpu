@@ -47,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -3760,7 +3761,7 @@ def test_initialize_kv_cache_allocates_owned_shape(
     assert cache.dtype == torch.uint8
 
 
-def _pad_owned_regions(groups, owned_block_shapes):
+def _pad_owned_regions(groups, owned_block_shapes, sparse_mla_layers=None):
     """`_pad_native_attention_regions` on `groups` ((layer names, spec) pairs)
     with the pool unshareable, so every group's native geometry is budgeted."""
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
@@ -3780,8 +3781,46 @@ def _pad_owned_regions(groups, owned_block_shapes):
         ),
     ):
         return manager._pad_native_attention_regions(
-            specs, PallasAttentionBackend, owned_block_shapes
+            specs, PallasAttentionBackend, owned_block_shapes, sparse_mla_layers
         )
+
+
+def test_sparse_mla_groups_budget_their_published_page():
+    """Sparse MLA layers whose caches the ranks split by token (1,024-token
+    DSA blocks, 128-token window blocks, one 81,920-byte page each) share one
+    page per block, not a native page per group block size (the backend's
+    1,024-token MLA page alone is 9x larger)."""
+    page = 128 * 640
+    # Published as the manager does: one head slot, the page's bytes over
+    # the block's tokens a cell.
+    dsa = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 1024,
+    )
+    window = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 128,
+        sliding_window=512,
+    )
+    groups = [(["layer.0.attn", "layer.1.attn"], dsa), (["layer.2.attn"], window)]
+    names = {"layer.0.attn", "layer.1.attn", "layer.2.attn"}
+
+    out = _pad_owned_regions(groups, {}, names)
+    assert {spec.page_size_padded for spec in out.values()} == {page}
+    # Without the layers named, each group's block size is budgeted through
+    # the MLA backend's shape: the test discriminates.
+    unnamed = _pad_owned_regions(groups, {})
+    assert min(spec.page_size_padded for spec in unnamed.values()) > 8 * page
 
 
 def test_owned_cache_shape_is_budgeted_as_allocated():

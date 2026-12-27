@@ -1383,6 +1383,10 @@ class HYV4FlashModel(nn.Module):
         # The iHC streams start as `hc_mult` copies of the embeddings; the
         # first layer's iHC kernels read the one stream for all of them.
         num_tokens = positions.shape[0]
+        if input_ids is not None:
+            # One size for both inputs: the shape-variant traces then read
+            # the same inputs (`compilation/shape_variants.py`).
+            torch._check(input_ids.shape[0] == num_tokens)
         split = seqpar.enabled(num_tokens, self.config.hidden_size)
         engram_rows, live = self._engram_inputs(input_ids, num_tokens)
         rows: list[list[torch.Tensor]] = []

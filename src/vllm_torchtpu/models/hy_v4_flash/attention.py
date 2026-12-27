@@ -42,6 +42,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -110,9 +111,12 @@ def rope_interleaved(
     vLLM's rotary cache, the rotation runs in f32.
     """
     freqs = positions.to(torch.float32)[:, None] * inv_freq[None, :]
-    shape = (x.shape[0],) + (1,) * (x.dim() - 2) + (inv_freq.shape[0],)
-    cos = freqs.cos().to(x.dtype).to(torch.float32).view(shape)
-    sin = freqs.sin().to(x.dtype).to(torch.float32).view(shape)
+    cos = freqs.cos().to(x.dtype).to(torch.float32)
+    sin = freqs.sin().to(x.dtype).to(torch.float32)
+    # Broadcast over the middle dims without reading the token count, which
+    # the shape-variant traces must not do (`compilation/shape_variants.py`).
+    for _ in range(x.dim() - 2):
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
     x = x.to(torch.float32)
     even, odd = x[..., 0::2], x[..., 1::2]
     out = torch.stack((even * cos - odd * sin, odd * cos + even * sin), dim=-1)
@@ -162,13 +166,15 @@ def _indexer_projections_op(eps: float):
     return op
 
 
-def _mla_prologue_op(eps: float):
+def _mla_prologue_op(eps: float, block_tokens: int = 512):
     """The fused MLA prologue op (`kernels/mla/prologue.py`) for norms with
-    epsilon `eps`. It writes `q_pe` in the MLA kernel's 128 lanes, zeros past
-    the RoPE dims, so the MLA call pads nothing. It takes the stacks of the
-    layers' RoPE frequencies and norm weights and the layer's indices in
-    them (`param_bank.stacked_entries`)."""
+    epsilon `eps`, `block_tokens` tokens a grid step. It writes `q_pe` in the
+    MLA kernel's 128 lanes, zeros past the RoPE dims, so the MLA call pads
+    nothing. It takes the stacks of the layers' RoPE frequencies and norm
+    weights and the layer's indices in them (`param_bank.stacked_entries`)."""
     key = f"pallas::mla_prologue_e{eps:.3g}".replace(".", "p").replace("-", "m")
+    if block_tokens != 512:
+        key += f"_b{block_tokens}"
     if key in _OPS:
         return _OPS[key]
 
@@ -196,6 +202,7 @@ def _mla_prologue_op(eps: float):
             w_uk_t,
             indices,
             eps=eps,
+            block_tokens=block_tokens,
             q_pe_lanes=flash_mla.ROPE_LANES,
         )
 
@@ -442,6 +449,132 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     return op
 
 
+def _flash_mla_sharded_op(layer: HyFlashMLA):
+    """The cache write and DSA attention over this rank's share of the caches
+    (`TPU_HY4_DSA_KV_SHARDS`), shared by the layers with the same head count
+    and scales: the output over the rank's keys and its log-sum-exp."""
+    impl = cast(PallasMLAttentionBackendImpl, layer.impl)
+    k_scale = 1.0
+    if layer.kv_cache_quantized_dtype is not None:
+        _, scale, _ = impl._get_kv_scales(layer)
+        k_scale = float(scale) if scale is not None else 1.0
+    shards = layer.kv_shards
+    key = f"shard{shards}_h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}"
+    if key in _OPS:
+        return _OPS[key]
+    mesh = get_vllm_model_wrapper_context().mesh
+    sm_scale = layer.scale
+
+    def run(nope, rope, ql_nope, q_pe, kv_c, k_pe, seq_lens, tables, qsl, dist, *rest):
+        words, rank = rest
+        nope, rope = flash_mla.write_kv_sharded(
+            nope,
+            rope,
+            kv_c,
+            k_pe,
+            seq_lens,
+            tables,
+            qsl,
+            dist,
+            rank[0],
+            shards=shards,
+            k_scale=k_scale,
+        )
+        out, lse = flash_mla.hy4_flash_mla_sharded(
+            ql_nope,
+            q_pe,
+            nope,
+            rope,
+            seq_lens,
+            tables,
+            qsl,
+            dist,
+            words,
+            rank[0],
+            shards=shards,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
+        return nope, rope, out, lse
+
+    def core(
+        nope: jax.Array,
+        rope: jax.Array,
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        kv_c: jax.Array,
+        k_pe: jax.Array,
+        seq_lens: jax.Array,
+        tables: jax.Array,
+        qsl: jax.Array,
+        dist: jax.Array,
+        words: jax.Array,
+        rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        args = (nope, rope, ql_nope, q_pe, kv_c, k_pe, seq_lens, tables, qsl, dist)
+        args += (words, rank)
+        return jax.jit(
+            shard_map.shard_map(
+                run,
+                mesh=mesh,
+                in_specs=tuple(P() for _ in args),
+                out_specs=(P(), P(), P(), P()),
+                check_rep=False,
+            )
+        )(*args)
+
+    op = pallas.jax_op(
+        f"pallas::hy_v4_flash_mla_shard_{len(_OPS)}", core, donate_argnums=(0, 1)
+    )
+
+    def fake(nope, rope, ql_nope, *args, **kwargs):
+        lse = ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32)
+        return (
+            torch.empty_like(nope),
+            torch.empty_like(rope),
+            torch.empty_like(ql_nope),
+            lse,
+        )
+
+    op.register_fake(fake)
+    _OPS[key] = op
+    return op
+
+
+def merge_rank_outputs(
+    out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, w_uv: torch.Tensor
+) -> torch.Tensor:
+    """This rank's heads of the up-projected attention output, from every
+    rank's output over its keys (`TPU_HY4_DSA_KV_SHARDS`).
+
+    Each rank up-projects all heads before the reduce-scatter, which then
+    moves `v_head_dim` (128) values a head instead of the 512 latents, in
+    head-major order.
+
+    Args:
+        out: `[T, H, 512]` output over this rank's keys.
+        lse: `[T, H]` f32, its log-sum-exp.
+        sinks: `[H]` the sink logits, which count once in the denominator.
+        w_uv: `[H, 512, V]` bf16 value up-projection of every head.
+
+    Returns:
+        `[T, H / n, V]`: the sum over the ranks of each up-projected output
+        weighed by its share of the denominator, this rank's heads.
+    """
+    group = get_tp_group()
+    lses = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+    # The log of the ranks' sums and the sink's term, by broadcasting: the
+    # shape-variant traces must read no token count (`shape_variants`).
+    sink = sinks.float()[None, :]
+    top = torch.maximum(lses.amax(dim=0), sink)
+    total = top + torch.log(torch.exp(lses - top).sum(dim=0) + torch.exp(sink - top))
+    weight = torch.exp(lse - total).transpose(0, 1).unsqueeze(-1)
+    up = torch.bmm(out.transpose(0, 1), w_uv.to(out.dtype))
+    weighted = (up.float() * weight).to(out.dtype)
+    local = group.reduce_scatter(weighted.contiguous(), dim=0)
+    return local.transpose(0, 1).contiguous()
+
+
 class HyFlashMLA(VllmTPUMLAAttention):
     """TPU MLA layer whose forward is the Hy4-Flash masked MLA kernel."""
 
@@ -451,9 +584,31 @@ class HyFlashMLA(VllmTPUMLAAttention):
     kv_sliding_window: int | None = None
     # A DFly draft layer: its verify windows are the drafter's `1 + K` blocks.
     draft: bool = False
+    # TPU_HY4_DSA_KV_SHARDS: the ranks that split this DSA layer's cache (0:
+    # every rank keeps all of it). The layer then attends all `num_heads`
+    # heads; `W_UV` keeps this rank's, for the output after the merge.
+    kv_shards: int = 0
+    # TPU_HY4_DSA_KV_SHARDS: every layer's page holds 1/n of a block, which
+    # a window layer's group takes as its block (0: pages of whole blocks).
+    kv_token_shards: int = 0
 
     def process_weights_after_loading(self, *args, **kwargs) -> None:
         super().process_weights_after_loading(*args, **kwargs)
+        if self.kv_shards:
+            if hasattr(self, "W_UV_scale") or self.W_UV.dtype != torch.bfloat16:
+                raise NotImplementedError(
+                    "TPU_HY4_DSA_KV_SHARDS needs a bf16 value up-projection"
+                )
+            # The merge up-projects every head (`merge_rank_outputs`); the
+            # output then reads this rank's values through an identity.
+            local = self.num_heads // self.kv_shards
+            v_dim = self.W_UV.shape[2]
+            eye = torch.eye(v_dim, dtype=torch.bfloat16, device=self.W_UV.device)
+            self.W_UV_out = nn.Parameter(
+                eye.expand(local, v_dim, v_dim).contiguous(), requires_grad=False
+            )
+            object.__setattr__(self, "_flash_op", _flash_mla_sharded_op(self))
+            return
         # Build the op outside the compiled forward (Dynamo cannot trace
         # `pallas.jax_op`).
         object.__setattr__(self, "_flash_op", _flash_mla_op(self, self.window))
@@ -475,8 +630,11 @@ class HyFlashMLA(VllmTPUMLAAttention):
         mask_words: torch.Tensor | None,
         sinks: torch.Tensor,
         sink_col: torch.Tensor,
+        kv_rank: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """`[T, heads, kv_lora_rank]` latent attention output.
+        """`[T, heads, kv_lora_rank]` latent attention output, or with
+        `kv_shards` this rank's heads up-projected `[T, heads / n, v_head_dim]`
+        (`merge_rank_outputs`); `out_w_uv` takes either to the values.
 
         Args:
             ql_nope: `[T, heads, kv_lora_rank]` absorbed queries.
@@ -488,13 +646,37 @@ class HyFlashMLA(VllmTPUMLAAttention):
             sinks: `[heads, L]` f32 stack of the layers' sink logits
                 (`param_bank.stacked`).
             sink_col: `[1]` int32: this layer's column of `sinks`.
+            kv_rank: `[1]` int32 TP rank, with `kv_shards`.
         """
         attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
             # Memory probe before the cache is bound.
-            return torch.ones_like(ql_nope)
+            out = torch.ones_like(ql_nope)
+            if self.kv_shards:
+                return out[:, : self.out_w_uv.shape[0], : self.out_w_uv.shape[1]]
+            return out
         op = self.__dict__["_flash_op"]
         nope_cache, rope_cache = kv_cache
+        if self.kv_shards:
+            assert mask_words is not None and kv_rank is not None
+            new_nope, new_rope, out, lse = op(
+                nope_cache,
+                rope_cache,
+                ql_nope.contiguous(),
+                q_pe.contiguous(),
+                kv_c_normed.contiguous(),
+                k_pe.contiguous(),
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+                mask_words,
+                kv_rank,
+            )
+            nope_cache.copy_(new_nope)
+            rope_cache.copy_(new_rope)
+            layer_sinks = torch.index_select(sinks, 1, sink_col)[:, 0]
+            return merge_rank_outputs(out, lse, layer_sinks, self.W_UV)
         args = [
             nope_cache,
             rope_cache,
@@ -516,20 +698,27 @@ class HyFlashMLA(VllmTPUMLAAttention):
         rope_cache.copy_(new_rope)
         return out
 
+    @property
+    def out_w_uv(self) -> torch.Tensor:
+        """The up-projection of `forward_with_sinks`'s output: `W_UV`, or the
+        identity on the values it already holds with `kv_shards`."""
+        return self.W_UV_out if self.kv_shards else self.W_UV
+
     def up_project(self, out: torch.Tensor) -> torch.Tensor:
         """`[T, heads * v_head_dim]` from the latent `[T, heads, kv_lora_rank]`
-        attention output."""
+        attention output (the values, with `kv_shards`)."""
         input_dtype = out.dtype
-        out = torch.bmm(out.transpose(0, 1), self.W_UV.to(input_dtype))
+        out = torch.bmm(out.transpose(0, 1), self.out_w_uv.to(input_dtype))
         if hasattr(self, "W_UV_scale"):
             out = out * self.W_UV_scale
         return out.transpose(0, 1).to(input_dtype).flatten(1)
 
 
 def _load_sink(param: torch.Tensor, loaded: torch.Tensor) -> None:
-    """Keep this rank's heads of the per-head sink logits."""
+    """Keep this rank's heads of the per-head sink logits (all of them in a
+    layer that attends every head, `HyFlashMLA.kv_shards`)."""
     local = param.shape[0]
-    start = get_tensor_model_parallel_rank() * local
+    start = 0 if local == loaded.shape[0] else get_tensor_model_parallel_rank() * local
     param.data.copy_(loaded[start : start + local].to(param.dtype))
 
 
@@ -909,6 +1098,8 @@ class HyFlashAttention(nn.Module):
     # `[rows, 1, W]` int32 buffer that keeps the selection of every token of
     # the last forward (`keep_selections`), or None.
     selection_snapshot: torch.Tensor | None
+    # `[1]` int32 TP rank (`HyFlashMLA.kv_shards`), or None.
+    kv_rank: torch.Tensor | None
 
     def __init__(
         self,
@@ -938,6 +1129,16 @@ class HyFlashAttention(nn.Module):
         if config.kv_lora_rank != 512 or rope != 64:
             raise ValueError("The TPU sparse MLA kernel needs latent 512 + RoPE 64")
         self.num_local_heads = heads // tp
+        # A DSA layer whose cache the TP ranks split by token attends every
+        # head on every rank (`HyFlashMLA.kv_shards`).
+        shards = envs.TPU_HY4_DSA_KV_SHARDS if envs.TPU_HY4_DSA_KV_SHARDS > 1 else 0
+        if shards and (shards != tp or not envs.TPU_HY4_WINDOW_KV):
+            raise ValueError(
+                "TPU_HY4_DSA_KV_SHARDS must be the TP size and needs TPU_HY4_WINDOW_KV"
+            )
+        self.kv_shards = 0 if self.is_window else shards
+        attn_heads = heads if self.kv_shards else self.num_local_heads
+        head_linear = ReplicatedLinear if self.kv_shards else ColumnParallelLinear
         self.nope, self.rope, self.v_dim = nope, rope, v_dim
         self.qk_head_dim = nope + rope
         self.q_lora_rank = config.q_lora_rank
@@ -962,14 +1163,14 @@ class HyFlashAttention(nn.Module):
         )
         self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps)
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps)
-        self.q_b_proj = ColumnParallelLinear(
+        self.q_b_proj = head_linear(
             self.q_lora_rank,
             heads * self.qk_head_dim,
             bias=False,
             quant_config=quant_for(f"{prefix_attn}.q_b_proj"),
             prefix=f"{prefix_attn}.q_b_proj",
         )
-        self.kv_b_proj = ColumnParallelLinear(
+        self.kv_b_proj = head_linear(
             self.kv_lora_rank,
             heads * (nope + v_dim),
             bias=False,
@@ -993,7 +1194,7 @@ class HyFlashAttention(nn.Module):
         )
         self.post_proj_norm = RMSNorm(hidden, eps)
         self.learnable_sink_param = nn.Parameter(
-            torch.zeros(self.num_local_heads, dtype=torch.float32),
+            torch.zeros(attn_heads, dtype=torch.float32),
             requires_grad=False,
         )
         set_weight_attrs(self.learnable_sink_param, {"weight_loader": _load_sink})
@@ -1012,7 +1213,7 @@ class HyFlashAttention(nn.Module):
         )
         self.register_buffer("selection_snapshot", None, persistent=False)
         self.mla_attn = HyFlashMLA(
-            num_heads=self.num_local_heads,
+            num_heads=attn_heads,
             scale=self.qk_head_dim**-0.5,
             qk_nope_head_dim=nope,
             qk_rope_head_dim=rope,
@@ -1029,6 +1230,19 @@ class HyFlashAttention(nn.Module):
         if self.is_window and not draft and envs.TPU_HY4_WINDOW_KV:
             self.mla_attn.kv_sliding_window = self.window
         self.mla_attn.draft = draft
+        # `[1]` int32 TP rank of a DSA layer whose cache the ranks split.
+        self.register_buffer("kv_rank", None, persistent=False)
+        if shards:
+            # Every layer's pages hold this rank's 1/n of a block
+            # (`kv_token_shards`); the DSA layers attend over theirs.
+            self.mla_attn.kv_token_shards = shards
+            if not self.is_window:
+                self.mla_attn.kv_shards = shards
+                self.register_buffer(
+                    "kv_rank",
+                    torch.tensor([get_tensor_model_parallel_rank()], dtype=torch.int32),
+                    persistent=False,
+                )
         # One Pallas kernel runs the projections up to the MLA kernel's inputs
         # when they are bf16 (chips without an FP8 MXU); it reads the weights
         # in vLLM's [out, in] layout.
@@ -1038,7 +1252,9 @@ class HyFlashAttention(nn.Module):
         if self.fused_prologue:
             for linear in dense:
                 setattr(linear, KEEP_VLLM_LAYOUT_ATTR, True)
-            self._prologue_op = _mla_prologue_op(eps)
+            # With every head on each rank (`kv_shards`), 512-token blocks of
+            # the 32 heads' outputs don't fit VMEM next to the weights.
+            self._prologue_op = _mla_prologue_op(eps, 128 if self.kv_shards else 512)
         # Likewise one kernel runs the output stage (W_UV, the sigmoid gate and
         # o_proj) up to the all-reduce.
         gated_output = (self.linear_gate, self.o_proj)
@@ -1057,14 +1273,13 @@ class HyFlashAttention(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """The MLA kernel's inputs (`q_c` too, for the indexer) from the layer's
         linears and norms."""
-        num_tokens = hidden_states.shape[0]
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
         kv_c = self.kv_a_layernorm(kv[:, : self.kv_lora_rank].contiguous())
         k_pe = rope_interleaved(
             kv[:, self.kv_lora_rank :], positions, self.inv_freq
         ).to(hidden_states.dtype)
-        q = self.q_b_proj(q_c)[0].view(num_tokens, self.num_local_heads, -1)
+        q = self.q_b_proj(q_c)[0].unflatten(1, (self.mla_attn.num_heads, -1))
         ql_nope = self.mla_attn.absorb(q[..., : self.nope])
         q_pe = rope_interleaved(q[..., self.nope :], positions, self.inv_freq).to(
             hidden_states.dtype
@@ -1132,7 +1347,7 @@ class HyFlashAttention(nn.Module):
             hidden_states.device, (self, "learnable_sink_param")
         )
         out = self.mla_attn.forward_with_sinks(
-            ql_nope, q_pe, kv_c, k_pe, words, sinks, sink_col
+            ql_nope, q_pe, kv_c, k_pe, words, sinks, sink_col, self.kv_rank
         )
         if self.fused_output:
             out = self._fused_gated_output(out, hidden_states)
@@ -1155,7 +1370,7 @@ class HyFlashAttention(nn.Module):
         Pallas all-reduce's two-shot would reduce it, or, with split streams
         (`sequence_parallel`), reduce-scattered by the ring in the same kernel
         in steps large enough for that to pay."""
-        weights = (self.mla_attn.W_UV, self.linear_gate.weight, self.o_proj.weight)
+        weights = (self.mla_attn.out_w_uv, self.linear_gate.weight, self.o_proj.weight)
         if not (self.o_proj.reduce_results and self.o_proj.tp_size > 1):
             return self._output_op(out, hidden_states, *weights)
         if seqpar.active():

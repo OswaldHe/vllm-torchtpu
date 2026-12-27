@@ -189,8 +189,10 @@ class HYV4FlashHooks(ModelHooks):
             return available
         config = backbone.config
         block_size = runner.cache_config.block_size
+        # With TPU_HY4_DSA_KV_SHARDS a page holds a rank's 1/n of a block.
+        shards = max(envs.TPU_HY4_DSA_KV_SHARDS, 1)
         mla_block = PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
-            block_size,
+            block_size // shards,
             config.kv_lora_rank + config.qk_rope_head_dim,
             runner.cache_config.cache_dtype,
         ) * kv_cache_tensor_count(config)

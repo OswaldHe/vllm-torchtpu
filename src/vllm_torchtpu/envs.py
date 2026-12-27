@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_MEMORY_SC: bool = True
     TPU_HY4_DFLY_TREE: bool = False
     TPU_HY4_WINDOW_KV: bool = False
+    TPU_HY4_DSA_KV_SHARDS: int = 0
     TPU_HY4_DFLY_TREE_CUT: float = 0.05
     TPU_HY4_DFLY_TREE_COST: float = 0.0
     TPU_HY4_DFLY_TREE_COST_PER_1K: float = 0.0
@@ -1058,6 +1059,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # blocks hold the context. About 3.2 times the tokens at long contexts.
     # Not with TPU_HY4_DFLY_TREE.
     "TPU_HY4_WINDOW_KV": env_bool("TPU_HY4_WINDOW_KV", default=False),
+    # Split each DSA layer's KV cache over this many TP ranks by token (0 or 1:
+    # every rank keeps all of it): position `p` is on rank `p // 128 % n`, a
+    # rank attends every query over its keys, and the ranks merge by the
+    # log-sum-exp. Each rank holds a 1/n share, so the cache holds n times the
+    # tokens of its DSA layers. Needs TPU_HY4_WINDOW_KV; the window layers then
+    # take 128-token blocks. n must be the TP size.
+    "TPU_HY4_DSA_KV_SHARDS": env_nonnegative_int("TPU_HY4_DSA_KV_SHARDS", 0),
     # The survival (the drafter's estimate) a second path's drafts keep
     # above; the rest are skipped. A device value: a new one compiles nothing.
     "TPU_HY4_DFLY_TREE_CUT": env_nonnegative_float("TPU_HY4_DFLY_TREE_CUT", 0.05),
