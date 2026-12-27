@@ -637,15 +637,16 @@ mix took 34.5 µs in a 1,024-token step. The 84 mixes of a forward pass took 2.9
 ms of its 37.8 ms.
 
 ```mermaid
-flowchart LR
-  subgraph before["Every chip holds every token's streams"]
+flowchart TB
+  subgraph before["Before the split: every chip holds every token's streams"]
     direction LR
     b1["attention or MoE<br/>partial sum"] --> b2["all-reduce<br/>all rows to all chips"] --> b3["iHC mix<br/>all rows, 4 streams"]
   end
-  subgraph after["Each chip holds the streams of an eighth of the tokens"]
+  subgraph after["After the split: each chip holds the streams of an eighth of the tokens"]
     direction LR
     a1["attention or MoE<br/>partial sum"] --> a2["reduce-scatter<br/>each chip keeps its rows"] --> a3["iHC mix<br/>1/8 of the rows"] --> a4["all-gather<br/>mixed rows, 1 stream"]
   end
+  before ~~~ after
   style b3 fill:#e65100,color:#fff
   style a3 fill:#2e7d32,color:#fff
   style b2 fill:#1565c0,color:#fff
@@ -653,9 +654,12 @@ flowchart LR
   style a4 fill:#1565c0,color:#fff
 ```
 
-*Figure 10. The ring all-reduce already runs as a reduce-scatter phase and an
-all-gather phase. The split runs the two phases as separate kernels and puts
-the mix between them.*
+*Figure 10. One block's output in a step of 512 tokens or more, before the
+split (top box) and after it (bottom box). Blue boxes are collectives. The
+orange box is the mix of all rows on every chip, and the green box is the
+mix of an eighth of the rows. The ring all-reduce already runs as a
+reduce-scatter phase and an all-gather phase. The split runs the two phases
+as separate kernels and puts the mix between them.*
 
 - In steps of 512 tokens or more, each chip keeps the four streams of its
   own eighth of the tokens. The mix fell from 34.5 µs to 5.5 µs per call.
