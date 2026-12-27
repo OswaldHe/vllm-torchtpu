@@ -125,6 +125,8 @@ if TYPE_CHECKING:
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_HY4_INDEXPOOL_SC_SHARE: int = 10
+    TPU_HY4_INDEXPOOL_VERIFY_PAGES: int = 1
+    TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER: bool = False
     TPU_HY4_DSA_SC_COMPACT: str = "2"
     TPU_HY4_DSA_SC_COMPACT_MIN_TOKENS: int = 16
     TPU_HY4_DFLY_INT8_HEAD: bool = True
@@ -989,6 +991,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduler flag that lets them overlap (models/hy_v4_flash/entry.py);
     # zero keeps the selection on the TensorCore.
     "TPU_HY4_INDEXPOOL_SC_SHARE": env_nonnegative_int("TPU_HY4_INDEXPOOL_SC_SHARE", 10),
+    # Pages of a request's IndexPool that a Hy4-Flash verify block fetches and
+    # scores per loop step (kernels/hy_v4_flash/indexpool.py `select_groups`
+    # `verify_pages`): the same scores in fewer steps.
+    "TPU_HY4_INDEXPOOL_VERIFY_PAGES": env_nonnegative_int(
+        "TPU_HY4_INDEXPOOL_VERIFY_PAGES", 1
+    ),
+    # Past about 125k tokens of max context (where two rows of keys per vector
+    # subcore don't fit), the SparseCores still select their share of the
+    # IndexPool blocks, holding one row of keys at a time.
+    "TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER": env_bool(
+        "TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER", False
+    ),
     # Runs (1 or 2) in which the SparseCores copy Hy4-Flash's DSA verify
     # windows' selected KV groups into compact pages for the verify call
     # (kernels/hy_v4_flash/dsa_compact_sc.py), on the steps where that saves

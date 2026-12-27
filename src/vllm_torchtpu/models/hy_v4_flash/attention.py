@@ -816,10 +816,13 @@ class HyFlashIndexer(nn.Module):
         verify_q_len = static_verify_q_len(get_current_vllm_config())
         plan = verify_window_plan(get_current_vllm_config())
         sc_share = sparse_core_select_share()
+        pages = envs.TPU_HY4_INDEXPOOL_VERIFY_PAGES
         return (
             (
                 f"pallas::hy_v4_flash_indexpool{kind}_t{self.theta:.6g}_e{self.eps:.3g}"
                 f"_g{self.group_topk}_v{verify_q_len}_sc{sc_share}_p{plan_key(plan)}"
+                + (f"_vp{pages}" if pages > 1 else "")
+                + ("_sc1" if envs.TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER else "")
             )
             .replace(".", "p")
             .replace("+", "")
@@ -838,6 +841,8 @@ class HyFlashIndexer(nn.Module):
         if op is not None:
             return op
         theta, eps, group_topk = self.theta, self.eps, self.group_topk
+        verify_pages = max(1, envs.TPU_HY4_INDEXPOOL_VERIFY_PAGES)
+        sc_single = envs.TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER
 
         def run(
             query: jax.Array,
@@ -877,7 +882,9 @@ class HyFlashIndexer(nn.Module):
                 theta=theta,
                 group_topk=group_topk,
                 verify_q_len=program_verify_q_len(verify_q_len, plan, query.shape[0]),
+                verify_pages=verify_pages,
                 sparse_core_share=sc_share,
+                sparse_core_single_buffer=sc_single,
             )
             return words, tail_cache, pool_cache
 
@@ -921,6 +928,8 @@ class HyFlashIndexer(nn.Module):
         if update_op is not None and select_op is not None:
             return update_op, select_op
         theta, eps, group_topk = self.theta, self.eps, self.group_topk
+        verify_pages = max(1, envs.TPU_HY4_INDEXPOOL_VERIFY_PAGES)
+        sc_single = envs.TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER
 
         def update(
             token_keys: jax.Array,
@@ -974,7 +983,9 @@ class HyFlashIndexer(nn.Module):
                 theta=theta,
                 group_topk=group_topk,
                 verify_q_len=program_verify_q_len(verify_q_len, plan, query.shape[0]),
+                verify_pages=verify_pages,
                 sparse_core_share=sc_share,
+                sparse_core_single_buffer=sc_single,
                 row_ranges=row_ranges,
             )
 

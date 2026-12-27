@@ -773,6 +773,7 @@ def _select_kernel(
     part: str = "all",
     aliased: bool = False,
     split: int | None = None,
+    pages: int = 1,
 ):
     """Score and select a block of `rows` tokens.
 
@@ -828,6 +829,7 @@ def _select_kernel(
     groups_per_page = pool_hbm.shape[1]
     heads = q_hbm.shape[1]
     num_bufs = key_buf.shape[0]
+    gpp = groups_per_page
     first_req, end_req = segment_ref[0], segment_ref[1]
     sub = DECODE_ROWS * heads  # query rows per RoPE/quantization pass
 
@@ -883,30 +885,51 @@ def _select_kernel(
 
         lax.fori_loop(0, num_parts, part, None)
 
-    def stream(req_of, num_items, score):
-        """Run `score(k, slot)` over `num_items` pages, `num_bufs` in flight;
-        item `k` is page `items[1, k]` of request `req_of(k)`."""
+    def stream(req_of, num_items, score, per_item=1):
+        """Run `score(k, slot)` over `num_items` items, `num_bufs` in flight;
+        item `k` is pages `items[1, k]` to `items[1, k] + per_item - 1` of
+        request `req_of(k)` (those past its last scored page read the last
+        one again)."""
 
-        def copy(k, slot):
-            page = tables_ref[req_of(k) * pages_per_seq + items[1, k]]
-            return pltpu.make_async_copy(
-                pool_hbm.at[page], key_buf.at[slot], sems.at[2 + slot]
-            )
+        def copies(k, slot):
+            if per_item == 1:
+                page = tables_ref[req_of(k) * pages_per_seq + items[1, k]]
+                return [
+                    pltpu.make_async_copy(
+                        pool_hbm.at[page], key_buf.at[slot], sems.at[2 + slot]
+                    )
+                ]
+            req = req_of(k)
+            last = div(div(seq_lens_ref[req] - 1, GROUP) + gpp - 1, gpp) - 1
+            out = []
+            for p in range(per_item):
+                j = jnp.minimum(items[1, k] + p, jnp.maximum(last, 0))
+                out.append(
+                    pltpu.make_async_copy(
+                        pool_hbm.at[tables_ref[req * pages_per_seq + j]],
+                        key_buf.at[slot, pl.ds(p * gpp, gpp)],
+                        sems.at[2 + slot],
+                    )
+                )
+            return out
 
         def start(k, carry):
-            copy(k, k).start()
+            for cp in copies(k, k):
+                cp.start()
             return carry
 
         lax.fori_loop(0, jnp.minimum(num_items, num_bufs), start, None)
 
         def body(k, carry):
             slot = mod(k, num_bufs)
-            copy(k, slot).wait()
+            for cp in copies(k, slot):
+                cp.wait()
             score(k, slot)
 
             @pl.when(k + num_bufs < num_items)
             def _():
-                copy(k + num_bufs, slot).start()
+                for cp in copies(k + num_bufs, slot):
+                    cp.start()
 
             return carry
 
@@ -1061,10 +1084,13 @@ def _select_kernel(
 
                 def add(j, count):
                     items[0, count] = i
-                    items[1, count] = j
+                    items[1, count] = j if pages == 1 else j * pages
                     return count + 1
 
-                count = lax.fori_loop(0, num_pages, add, count)
+                num_items = (
+                    num_pages if pages == 1 else div(num_pages + pages - 1, pages)
+                )
+                count = lax.fori_loop(0, num_items, add, count)
                 j = out_row - i * win
                 live = (j >= 0) & (j < verify_q)
                 upper = jnp.where(live, div(first_pos(i) + j, GROUP), upper)
@@ -1088,10 +1114,11 @@ def _select_kernel(
                     preferred_element_type=jnp.float32,
                 )
                 s = jnp.maximum(s, 0.0) * w_buf[pl.ds(at, win_sub), :]
-                s = jnp.sum(s.reshape(win, heads, groups_per_page), axis=1)
+                width = pages * groups_per_page
+                s = jnp.sum(s.reshape(win, heads, width), axis=1)
                 col = pl.multiple_of(items[1, k] * groups_per_page, groups_per_page)
                 row = pl.multiple_of(i * win, DECODE_ROWS)
-                scores[pl.ds(row, win), pl.ds(col, groups_per_page)] = s
+                scores[pl.ds(row, win), pl.ds(col, width)] = s
 
             # Within the budget every visible group is kept: no scores.
             @pl.when(upper_max > budget)
@@ -1108,7 +1135,7 @@ def _select_kernel(
                     + mod(b, parts) * DECODE_ROWS,
                     load=load,
                 )
-                stream(lambda k: r0 + items[0, k], count, score)
+                stream(lambda k: r0 + items[0, k], count, score, pages)
 
             if part == "sc_keys":
                 # Their keys, for the SparseCores' selection: `win` rows a
@@ -1322,7 +1349,9 @@ def select_groups(
     prefill_rows: int | None = None,
     verify_q_len: int | None = None,
     verify_rows: int | None = None,
+    verify_pages: int = 1,
     sparse_core_share: int = 0,
+    sparse_core_single_buffer: bool = False,
     sparse_core_min_tokens: int = 256,
     num_bufs: int = 4,
     interpret: bool = False,
@@ -1355,6 +1384,9 @@ def select_groups(
             selection costs nearly as much for its idle rows as for its
             windows' (one window at 32k context on a v6e: 64 rows 41 us,
             16 rows 33 us).
+        verify_pages: Pages a verify block's stream fetches and scores at a
+            time: fewer loop steps for the same scores. At most a divisor of
+            the pages per request.
         sparse_core_share: Sixteenths of the prefill tokens whose blocks the
             SparseCores select, where the chip has them and the step has
             `sparse_core_min_tokens` tokens: a first call scores those blocks,
@@ -1362,6 +1394,9 @@ def select_groups(
             other words. They overlap only with
             `--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment`.
         sparse_core_min_tokens: The fewest tokens of a step that splits.
+        sparse_core_single_buffer: Past the contexts where a subcore holds
+            two rows of keys, let it hold one (`indexpool_sc.select_words`)
+            instead of leaving every block to the TensorCore.
         row_ranges: `[4]` int32 `lo, hi` of two token ranges: the prefill
             tokens outside them are left unwritten (another chip selects
             them), and the TensorCore selects the rest (the SparseCores take
@@ -1379,6 +1414,10 @@ def select_groups(
         raise ValueError(f"{heads} indexer heads; need a multiple of 16")
     num_groups = pages_per_seq * groups_per_page
     width = mask_words(num_groups)
+    # Verify items of `item_pages` pages end within the scores' columns.
+    item_pages = max(1, verify_pages)
+    while pages_per_seq % item_pages:
+        item_pages //= 2
     budget = min(group_topk - 1, num_groups)
     columns = -(-num_groups // 128) * 128 + 128
     if prefill_rows is None:
@@ -1445,11 +1484,13 @@ def select_groups(
         sc_info = None
     if sc_info is not None:
         lane_keys = 32 * sc_info.num_lanes
+        buffers = 1 if sparse_core_single_buffer else 2
         if not indexpool_sc.fits(
-            -(-columns // lane_keys) * lane_keys, width, tokens, sc_info
+            -(-columns // lane_keys) * lane_keys, width, tokens, sc_info, buffers
         ):
-            # Past about 125k tokens of context the subcores' key rows don't
-            # fit: the TensorCore selects every block.
+            # Past about 125k tokens of context two rows of keys per subcore
+            # don't fit (one does up to about 240k): the TensorCore selects
+            # every block.
             sc_info = None
     sc_table = None
     verify_segment = jnp.stack([decode_end, distribution[1]])
@@ -1525,6 +1566,7 @@ def select_groups(
                 part=part,
                 aliased=bool(aliased),
                 split=split if mode == "prefill" else None,
+                pages=item_pages if mode == "verify" else 1,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
@@ -1535,7 +1577,14 @@ def select_groups(
                     pltpu.VMEM((rows, heads, DIM), jnp.bfloat16),
                     pltpu.VMEM((rows * heads, DIM), jnp.bfloat16),
                     pltpu.VMEM((rows * heads, 1), jnp.float32),
-                    pltpu.VMEM((num_bufs, groups_per_page, DIM), jnp.bfloat16),
+                    pltpu.VMEM(
+                        (
+                            num_bufs,
+                            (item_pages if mode == "verify" else 1) * groups_per_page,
+                            DIM,
+                        ),
+                        jnp.bfloat16,
+                    ),
                     pltpu.VMEM((rows, columns), jnp.float32),
                     pltpu.VMEM((rows, 1, width), jnp.int32),
                     pltpu.SMEM((2, max_items), jnp.int32),

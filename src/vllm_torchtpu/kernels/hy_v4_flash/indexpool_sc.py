@@ -60,11 +60,11 @@ META_HEAD = 8
 SPMEM_WORDS = 1 << 20
 
 
-def fits(gk: int, width: int, tokens: int, sc_info) -> bool:
-    """Whether `select_words`'s scratch for rows of `gk` keys, `width` words
-    and `tokens` tokens fits in the SparseCore's shared SPMEM, once per
-    subcore."""
-    words = 2 * gk + 2 * _BUCKETS + width + META_HEAD + tokens
+def fits(gk: int, width: int, tokens: int, sc_info, buffers: int = 2) -> bool:
+    """Whether `select_words`'s scratch for rows of `gk` keys (`buffers` rows
+    of them), `width` words and `tokens` tokens fits in the SparseCore's
+    shared SPMEM, once per subcore (every subcore's, whatever the mesh)."""
+    words = buffers * gk + 2 * _BUCKETS + width + META_HEAD + tokens
     return sc_info.num_subcores * words < SPMEM_WORDS
 
 
@@ -72,7 +72,7 @@ def _select_kernel(
     keys_hbm,  # [T + pad, 1, Gk] f32 bits of int32 sort keys
     meta_hbm,  # [META_HEAD + T] int32
     out_hbm,  # [T, 1, W] int32
-    keys_v,  # [2 * Gk] f32: two rows' keys
+    keys_v,  # [2 * Gk] f32: two rows' keys, or [Gk]: one row's
     hist,  # [_BUCKETS]
     suffix,  # [_BUCKETS]: count(digit >= b)
     words,  # [W]
@@ -254,20 +254,32 @@ def _select_kernel(
     def _():
         fetch(first + wid, 0, False)
 
+    # With one row's buffer (long contexts), the next row's keys come after
+    # the row instead of during it.
+    single = keys_v.shape[0] == gk
+
     @pl.loop(0, mine)
     def _(it):
         r = first + wid + it * workers
-        slot = it & 1
+        slot = 0 if single else it & 1
 
-        @pl.when(it + 1 < mine)
-        def _():
-            fetch(r + workers, 1 - slot, False)
+        if not single:
+
+            @pl.when(it + 1 < mine)
+            def _():
+                fetch(r + workers, 1 - slot, False)
 
         fetch(r, slot, True)
 
         @pl.when(upper_of(r) >= 0)
         def _():
             row(r, slot)
+
+        if single:
+
+            @pl.when(it + 1 < mine)
+            def _():
+                fetch(r + workers, 0, False)
 
 
 def select_words(
@@ -277,6 +289,7 @@ def select_words(
     width: int,
     budget: int,
     sc_info,
+    buffers: int | None = None,
 ) -> jax.Array:
     """The best `budget` groups and the own group of the tokens `meta` names,
     as group bits.
@@ -293,6 +306,9 @@ def select_words(
         width: Words per row, a multiple of the lanes.
         budget: Groups kept besides the own group.
         sc_info: The chip's `SparseCoreInfo`.
+        buffers: Rows of keys a subcore holds: 2 (the next row's arrive during
+            a row) where they fit (`fits`), else 1. By default the most that
+            fit.
 
     Returns:
         `[T, 1, width]` int32, the rows' words written, others left
@@ -306,6 +322,9 @@ def select_words(
     assert gk % (32 * lanes) == 0 and width % lanes == 0, (gk, width, lanes)
     assert lanes <= META_HEAD, lanes
     workers = sc_info.num_cores * sc_info.num_subcores
+    if buffers is None:
+        buffers = 2 if fits(gk, width, tokens, sc_info) else 1
+    assert buffers in (1, 2), buffers
     return core_map_helper.kernel(
         lambda *refs: _select_kernel(
             *refs,
@@ -321,7 +340,7 @@ def select_words(
             num_cores=sc_info.num_cores,
         ),
         scratch_types=[
-            pltpu.VMEM((2 * gk,), jnp.float32),
+            pltpu.VMEM((buffers * gk,), jnp.float32),
             pltpu.VMEM((_BUCKETS,), jnp.int32),
             pltpu.VMEM((_BUCKETS,), jnp.int32),
             pltpu.VMEM((width,), jnp.int32),

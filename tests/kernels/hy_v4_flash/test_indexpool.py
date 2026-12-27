@@ -284,6 +284,25 @@ def test_indexpool_splits_prefill_rows_between_chips(plans, verify_q_len):
     _check_steps(plans, 6, verify_q_len=verify_q_len, split=True)
 
 
+@pytest.mark.parametrize(
+    ("plans", "group_topk", "verify_q_len"),
+    [(SPEC_PLANS, 6, 6), (LONG_SPEC_PLANS, 64, 14)],
+)
+@pytest.mark.parametrize("verify_rows", [16, None])
+def test_indexpool_scores_three_pages_per_verify_item(
+    plans, group_topk, verify_q_len, verify_rows
+):
+    # Items of all 3 pages of a request: a request with fewer reads its last
+    # page again, past its visible groups.
+    _check_steps(
+        plans,
+        group_topk,
+        verify_q_len=verify_q_len,
+        verify_rows=verify_rows,
+        verify_pages=3,
+    )
+
+
 def _check_steps(
     plans,
     group_topk,
@@ -292,6 +311,7 @@ def _check_steps(
     sparse_core_share=0,
     tied=False,
     split=False,
+    verify_pages=1,
 ):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
@@ -388,6 +408,7 @@ def _check_steps(
             prefill_rows=16,
             verify_q_len=verify_q_len,
             verify_rows=verify_rows,
+            verify_pages=verify_pages,
             sparse_core_share=sparse_core_share,
             sparse_core_min_tokens=0,
             interpret=interpret,
