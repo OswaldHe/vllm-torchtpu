@@ -879,7 +879,7 @@ layers before the Engram layer. The counter gives the time in µs in which
 the TensorCore isn't computing. The numbers are from the build of Dec 20
 that first included this change.*
 
-**Three details decide the gain:**
+**Four details decide the gain:**
 
 ![TensorCore time on Engram reads for five variants](../assets/hy4_flash/report/engram_wait.png)
 
@@ -898,12 +898,22 @@ of each bar gives the time in ms of the chunk's forward pass.*
    still made the TensorCore wait about 200 µs each. Each read now starts
    two layers before its Engram layer. Two layers took about 1.6 ms at 1,024
    tokens on that build, five times the 296 µs of copies. The first Engram
-   layer has only one decoder layer before it ("In the final build" below).
+   layer has only one decoder layer before it (detail 4).
 3. **Only for chunks of 256 tokens or more.** A decode step of 64 tokens
    copies its rows in about 20 µs per Engram layer. Moving them would save
    less than the SparseCore costs: 8 to 14 µs at the program's start and
    about 5 µs for each of the four calls. Decode programs hold no
    SparseCore call and copy with the TensorCore.
+4. **The first read in two halves.** The first Engram layer sits between
+   decoder layers 0 and 1. Layer 0 later got SparseCore calls of its own
+   (uses 2 and 3), and SparseCore calls run one at a time. As one call
+   after layer 0's attention, the first read made the TensorCore wait
+   156 µs. The read now comes in two halves, one per hash head of the chip.
+   The first half (148 µs) starts when layer 0's selection call has ended,
+   and the TensorCore waits 106 µs for it. The second half (149 µs) starts
+   after layer 0's attention output. It runs behind the mix, an all-gather,
+   layer 0's dense MLP and a reduce-scatter, and the TensorCore waits 6 µs
+   for it.
 
 **Gain.** The forward pass of a 1,024-token prefill chunk fell 3.0 %, from
 33.09 ms to 32.10 ms. TTFT fell 2.2 to 6.9 % on the 1k / 1k workload at
@@ -911,6 +921,12 @@ concurrency 1 to 64 and on the 8k / 1k workload at concurrency 1 to 32.
 TPOT didn't change. The
 scores of MMLU-Pro, ARC-Challenge and U-MATH stayed in their run-to-run
 range, as the same bytes are copied.
+
+In the final build, the reads of a full 1,024-token step at concurrency 96
+copy for 1,185 µs on the scalar subcores, about 296 µs per Engram layer
+(Section 8). The TensorCore waits 112 µs for the first layer's rows and
+nothing measurable for the other three layers. That hides 91 % of the copy
+time.
 
 ### Use 2: a share of the IndexPool selection
 
@@ -949,7 +965,9 @@ lengths of the parts inside the split bars are schematic.*
 
 A share of 11/16 of the blocks makes the SparseCores the slower side. The
 split runs in steps of 256 tokens or more. TTFT fell 1.7 to 4.3 % for
-inputs of 8k tokens and more.
+inputs of 8k tokens and more. In the final build, the 12 selection calls of
+a full 1,024-token step at concurrency 96 take 161 µs on the vector
+subcores, and the TensorCore waits 0.7 µs for all of them (Section 8).
 
 **A second split, between chips.** Since Dec 25 the chips also divide a
 long prefill's rows among themselves (Section 4). In such a step each
@@ -1094,31 +1112,6 @@ tokens, 30.0 % with 16k input tokens and 14.8 % with 32k input tokens.
 - **Small gathers queue.** XLA offloads its own small gathers to the
   SparseCores, where they wait behind a long custom call. A select and a sum
   on the TensorCore replaced them.
-
-### In the final build
-
-In a full 1,024-token step at concurrency 96 (Section 8), the Engram reads
-copy for 1,185 µs on the scalar subcores. That is about 296 µs for each of
-the four Engram layers. The TensorCore waits 112 µs for the first layer's
-rows and nothing measurable for the other three layers, so 91 % of the copy
-time is hidden. On Dec 20 the wait was 0.7 µs (Figures 12 and 13).
-
-The first Engram layer sits between decoder layers 0 and 1, and layer 0 has
-SparseCore calls of its own, which run one at a time with the read. On
-Dec 24 the read started after layer 0's attention, and the TensorCore
-waited 156 µs for it. Since Dec 25 the read comes in two halves, one per
-hash head of the chip:
-
-- The first half (148 µs) starts when layer 0's selection call has ended.
-  It must end before layer 0's verify attention, because XLA finishes a
-  SparseCore call in flight before a conditional that holds SparseCore
-  calls. The TensorCore waits 106 µs there.
-- The second half (149 µs) starts after layer 0's attention output and runs
-  behind the mix, an all-gather, layer 0's dense MLP and a reduce-scatter.
-  The TensorCore waits 6 µs for it.
-
-The 12 selection calls take 161 µs on the vector subcores, and the
-TensorCore waits 0.7 µs for all of them.
 
 ## 6. Speculative decoding: changes to the algorithm
 
