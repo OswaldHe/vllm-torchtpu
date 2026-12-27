@@ -150,7 +150,7 @@ What the curves show:
   doubling of the concurrency lowers the interactivity by a fifth to a
   third and raises the output throughput by 23 to 69 %. At concurrency 32 a
   user still receives 209 tok/s. The highest median output throughput per
-  request of a hosted provider on OpenRouter is 204 tok/s (DeepInfra,
+  request of a hosted provider on OpenRouter is 119 tok/s (Fireworks Spot,
   Section 7).
 - **Concurrency 96 and above: the step is full.** Every step then holds
   1,024 tokens, the most the server batches. A request with 7 draft tokens
@@ -367,12 +367,21 @@ One v6e-8 VM (`ct6e-standard-8t`) has 8 chips in a 2x4 mesh, 180 vCPUs and
 
 ![Diagram of a v6e host](../assets/hy4_flash/report/v6e_tpu_host.png)
 
-*Figure 6. One v6e host, from Google Cloud's
+![Diagram of a SparseCore and the TensorCore inside a TPU chip](../assets/hy4_flash/report/tpu_chip_cores.png)
+
+*Figure 6. Top: one v6e host, from Google Cloud's
 [TPU v6e page](https://docs.cloud.google.com/tpu/docs/v6e) (© Google,
 CC BY 4.0, unchanged). The green lines are the ICI links between the 8
 chips. Each of the two CPUs connects to 4 chips by PCIe and forms one NUMA
 node with them. The dashed boxes mark the 1-chip and 4-chip VM types. The
-v6e-8 VM of this report holds all 8 chips.*
+v6e-8 VM of this report holds all 8 chips. Bottom: inside one chip, from
+the JAX documentation's
+[SparseCore page](https://docs.jax.dev/en/latest/pallas/tpu/sparsecore.html)
+(© The JAX Authors, Apache 2.0, unchanged). The TensorCore and every
+subcore of a SparseCore have their own VMEM. The orange arrows are DMAs to
+and from HBM. The diagram draws one SparseCore. A v6e chip has one
+TensorCore and two SparseCores, and each SparseCore has 16 vector subcores
+and one scalar subcore.*
 
 A Pallas kernel runs on a chip's TensorCore or on its SparseCores. It moves
 data with DMAs between HBM, VMEM, host memory (over PCIe) and other chips
@@ -470,11 +479,9 @@ measured on the served model unless the text says microbenchmark.
 ### One Pallas kernel per block
 
 The baseline build ran IndexPool and the iHC mix as XLA ops and moved MoE
-rows with gathers. The build of Dec 19 22:25 (commit `a88219a5`) replaced
-them with Pallas kernels, and this report calls it the Pallas build. In the
-Pallas build, each block
-is one kernel that keeps its weights in VMEM and writes only its result to
-HBM:
+rows with gathers. The Pallas build (commit `a88219a5`) replaced them with
+Pallas kernels. In that build, each block is one kernel that keeps its
+weights in VMEM and writes only its result to HBM:
 
 | Kernel | What it does in one call |
 | :--- | :--- |
@@ -505,11 +512,18 @@ The MoE kernel carries most of a step, so it got the most work:
 - A padding row routes to no expert, so a decode step loads only the experts
   its real tokens use.
 
+![Three VMEM buffers hold the weights of the expert that computes and of the next two](../assets/hy4_flash/report/moe_expert_pipeline.png)
+
+*Figure 7. The MoE kernel's three VMEM buffers. A hatched bar is the DMA
+of one expert's 7.1 MB of FP8 weights from HBM into a buffer. A solid bar
+is that expert's matmuls. While one expert computes, the copies of the next
+two experts are in flight, so the matmuls don't wait for HBM. The x axis is
+time and isn't to scale.*
+
 ### Fewer and fuller kernel calls
 
 Once every block was a kernel, the next gains came from calls that did too
-little each. These changes are from Dec 25 and 26. All but the first are
-bit-exact.
+little each. All but the first of these changes are bit-exact.
 
 - **One attention call per layer.** A layer ran up to three attention calls:
   decode rows, verify windows and prefill rows. Each call costs a launch and
@@ -572,6 +586,16 @@ from 7.9 ms to 5.1 ms at concurrency 1 and from 22.7 ms to 18.4 ms at
 concurrency 64. TTFT for 8k input tokens at concurrency 1 fell from 451 ms
 to 354 ms.
 
+![Decode steps at concurrency 1 with the Engram hash on the host and on the device](../assets/hy4_flash/report/engram_host_round_trip.png)
+
+*Figure 8. Decode steps at concurrency 1 on the 1k / 1k workload, without
+speculative decoding. The x axis is time in ms. Top: the host hashes the
+newest token, so the chips are idle between two forward passes while the
+sampled token goes to the host and the Engram rows come back. Bottom: a
+kernel hashes the token and a kernel reads the rows by DMA inside the
+forward pass. The length of one step is the measured TPOT, 7.9 ms before
+and 5.1 ms after. The idle part is drawn as the difference of the two.*
+
 Stacking the small per-layer tensors (norm weights, gates, sinks, biases)
 into one buffer per name cut the compiled forward pass's inputs from 1,587 to
 939. That shortened each launch by 0.2 ms.
@@ -579,6 +603,18 @@ into one buffer per name cut the compiled forward pass's inputs from 1,587 to
 ### Collectives
 
 Each layer sums two tensors across the 8 chips. Four changes cut that cost:
+
+![The two rounds of a two-shot all-reduce on 8 chips and the time of each phase](../assets/hy4_flash/report/two_shot_all_reduce.png)
+
+*Figure 9. A two-shot all-reduce on 8 chips. Top: each column is one chip
+and each row is one of 8 slices of the tensor. A pale cell is a chip's own
+partial sum, and a dark cell is the sum over all chips. In round 1
+(reduce-scatter), every chip sends each other chip one slice, so chip i
+ends with the full sum of slice i. In round 2 (all-gather), every chip
+sends its summed slice to all other chips. Bottom: the measured time in µs
+of each phase, for a tensor of 16 rows x 3,072 values when the all-reduce
+is a kernel of its own. Inside the kernel that computes the tensor, the
+call takes 2.2 to 3.4 µs less.*
 
 - **A kernel per size.** Every bf16 all-reduce runs a Pallas kernel that
   moves data chip to chip with remote DMAs. For a tensor of up to 768 KiB
@@ -590,7 +626,7 @@ Each layer sums two tensors across the 8 chips. Four changes cut that cost:
   ring along the chips' links in both directions. In a microbenchmark of a
   decode step's tensor, the two-shot all-reduce took 9.6 µs and XLA's own
   all-reduce took 13.2 µs.
-- **All-reduce inside the producer.** In the build of Dec 20, a two-shot
+- **All-reduce inside the producer.** As a kernel of its own, a two-shot
   all-reduce of a tensor of 16 rows x 3,072 values took 10.8 µs. A barrier
   that makes sure every chip's kernel has started took 3.3 µs of that. The
   reduce-scatter round took 3.3 µs, the all-gather round took 3.7 µs, and
@@ -645,20 +681,20 @@ flowchart LR
   style a4 fill:#1565c0,color:#fff
 ```
 
-*Figure 7. The ring all-reduce already runs as a reduce-scatter phase and an
+*Figure 10. The ring all-reduce already runs as a reduce-scatter phase and an
 all-gather phase. The split runs the two phases as separate kernels and puts
 the mix between them.*
 
 - In steps of 512 tokens or more, each chip keeps the four streams of its
   own eighth of the tokens. The mix fell from 34.5 µs to 5.5 µs per call.
   The two collective phases together cost 0.5 ms more per step than the
-  all-reduces did, and the small ops around the mix took 0.6 ms less. On
-  Dec 24 a full forward pass at concurrency 96 fell from 37.8 ms to 35.2 ms.
+  all-reduces did, and the small ops around the mix took 0.6 ms less. A
+  full forward pass at concurrency 96 fell from 37.8 ms to 35.2 ms.
 - Each MoE layer also routes its own rows before the all-gather. The
   gather carries the routing (16 expert ids and 16 weights per row) in the
   same ring steps. The routing kernel fell from 0.75 ms to 0.22 ms per
-  step, and the router's matmul fell by 0.15 ms. The forward pass at concurrency
-  96 fell to 34.5 ms on Dec 25.
+  step, and the router's matmul fell by 0.15 ms. The forward pass at
+  concurrency 96 fell to 34.5 ms.
 - With the split alone, output throughput on the 1k / 1k workload rose at
   three concurrencies. It rose from 7,297 tok/s to 7,547 tok/s at
   concurrency 64. It rose from 7,939 tok/s to 8,278 tok/s at concurrency
@@ -672,8 +708,8 @@ the mix between them.*
   Accuracy on the first 2,000 MMLU-Pro questions changed by +0.95
   percentage points (95 % confidence interval ±1.23 percentage points).
 
-Four later changes (Dec 25 and 26) cut what the split's two ring phases
-carry and what runs between them:
+Four later changes cut what the split's two ring phases carry and what runs
+between them:
 
 - **The attention output and its reduce-scatter in one kernel.** The gated
   output ran as one kernel and its reduce-scatter as the next kernel. One
@@ -692,9 +728,10 @@ carry and what runs between them:
   projection and the shared expert then run on each chip's own rows. For
   that, every chip keeps the shared experts' full weights (1.1 GiB). The
   KV cache therefore holds 260,096 tokens instead of 302,080 tokens, both
-  with at most 256 running requests (`--max-num-seqs 256`). The sweep of
-  Dec 24 ran with at most 128 running requests and a KV cache of 303,104
-  tokens. At concurrency 96, forward passes that mix
+  with at most 256 running requests (`--max-num-seqs 256`). The sweep
+  before this change (commit `4b1e5712`) ran with at most 128 running
+  requests and a KV cache of 303,104 tokens. At concurrency 96, forward
+  passes that mix
   decode and prefill rows took 30.5 to 30.9 ms instead of 31.4 to 31.9 ms.
   A prefill chunk at 32k tokens of context took 1.4 ms less. Forward passes of
   1,024 decode tokens got about 0.8 ms longer. Output throughput rose from
@@ -746,7 +783,8 @@ carry and what runs between them:
   blocks of query rows. It gave every verify window its own block of 128
   rows. A window had 6 rows at the time: one token and 5 drafts. Eight
   windows now share a block of 64 rows. For 64 windows at 8k tokens of
-  context, the selection fell from 1,847 µs to 283 µs per sparse layer.
+  context, the selection fell from 1,847 µs to 283 µs per sparse layer
+  (Figure 11).
 - **Early exit in the radix select.** The top-511 select stops once every
   row's selection is fixed, which real scores reach a few bits below the
   exponent. For one window at 32k tokens of context, the select fell from
@@ -764,6 +802,14 @@ carry and what runs between them:
   and cache hits end on page boundaries. The prefix cache therefore needed
   no new state. The host offload moves IndexPool's caches with their KV blocks.
   Section 1 has the results.
+
+![Eight verify windows in eight blocks of 128 rows and in one block of 64 rows](../assets/hy4_flash/report/verify_row_blocks.png)
+
+*Figure 11. Query rows of the selection kernel for 8 verify windows of 6
+rows each (one token and 5 drafts). Each bar is one block of query rows,
+drawn to scale. A colored band is one window's 6 rows. Left: every window
+has its own block of 128 rows. Right: the 8 windows share one block of 64
+rows.*
 
 The SparseCore parts of the long-context work are in the next section.
 
@@ -849,7 +895,7 @@ start.
 
 ![Timeline of a prefill chunk with and without the SparseCore copies](../assets/hy4_flash/report/engram_overlap.gif)
 
-*Figure 8. Timeline of one 1,024-token prefill chunk, with the x axis in
+*Figure 12. Timeline of one 1,024-token prefill chunk, with the x axis in
 µs. Top: the TensorCore issues the copies of the Engram rows. Bottom: the
 SparseCore's scalar subcores issue them. The copies take the same time on
 either processor. On the scalar subcores they run during the two decoder
@@ -861,7 +907,7 @@ that first included this change.*
 
 ![TensorCore time on Engram reads for five variants](../assets/hy4_flash/report/engram_wait.png)
 
-*Figure 9. TensorCore time in µs on Engram reads in one 1,024-token prefill
+*Figure 13. TensorCore time in µs on Engram reads in one 1,024-token prefill
 chunk, for the five variants built on Dec 20. The gray label on the right
 of each bar gives the time in ms of the chunk's forward pass.*
 
@@ -944,7 +990,7 @@ subsection are from that build.
 
 ![Streaming all 64 KV blocks against attending 8 compact blocks](../assets/hy4_flash/report/dsa_compaction.gif)
 
-*Figure 10. KV compaction for the verify window of one request at 32k
+*Figure 14. KV compaction for the verify window of one request at 32k
 tokens of context. The positions of the selected groups are schematic. The
 block counts are measured. The times are in µs per sparse layer for a step
 of 8 such requests. Top: the attention streams all 64 KV blocks. Bottom:
@@ -1010,7 +1056,7 @@ the default configuration leaves it off.
 
 ![Latency change of each SparseCore setting by input length and concurrency](../assets/hy4_flash/report/sparsecore_ablation.png)
 
-*Figure 11. Change of the median inter-token latency in percent when one
+*Figure 15. Change of the median inter-token latency in percent when one
 SparseCore setting is turned on alone. Each row is one setting. Each column
 is one input length in tokens and one concurrency in requests. Negative is
 faster. Each cell prints the change in percent. A blue cell is faster and a
@@ -1019,7 +1065,7 @@ tokens per step, random prompts, greedy). The inter-token latency is the
 time of one step, because each streamed chunk is one step. At concurrency 1,
 a change within ±3 % is inside the noise between server starts (Section 7).
 The Engram reads have no row, because they were measured on the earlier
-build (Figure 9).*
+build (Figure 13).*
 
 | SparseCore use | Runs when | Gain where it helps | Cost where it doesn't |
 | :--- | :--- | :--- | :--- |
@@ -1072,7 +1118,7 @@ In a full 1,024-token step at concurrency 96 (Section 8), the Engram reads
 copy for 1,185 µs on the scalar subcores. That is about 296 µs for each of
 the four Engram layers. The TensorCore waits 112 µs for the first layer's
 rows and nothing measurable for the other three layers, so 91 % of the copy
-time is hidden. On Dec 20 the wait was 0.7 µs (Figures 8 and 9).
+time is hidden. On Dec 20 the wait was 0.7 µs (Figures 12 and 13).
 
 The first Engram layer sits between decoder layers 0 and 1, and layer 0 has
 SparseCore calls of its own, which run one at a time with the read. On
@@ -1110,7 +1156,7 @@ flowchart LR
   style h fill:#6a1b9a,color:#fff
 ```
 
-*Figure 12. One speculative step. Both forward passes are compiled programs
+*Figure 16. One speculative step. Both forward passes are compiled programs
 on the 8 chips. The next step's target forward pass starts before the host
 has seen this step's result.*
 
@@ -1158,7 +1204,7 @@ verifying, and make the drafts better.
 
 ![One speculative step with skipping and a second path](../assets/hy4_flash/report/dfly_step.gif)
 
-*Figure 13. One decode step of one request with the changes below. The
+*Figure 17. One decode step of one request with the changes below. The
 tokens, the survival values and the threshold are examples. The survival of
 a draft token is the estimated probability, from 0 to 1, that it and all
 draft tokens before it are accepted. A draft token whose survival is below
@@ -1329,7 +1375,7 @@ concurrency 1.
 
 ![Acceptance by draft position for five tasks](../assets/hy4_flash/report/acceptance_by_position.png)
 
-*Figure 14. Share of decode steps that accept the draft token at each draft
+*Figure 18. Share of decode steps that accept the draft token at each draft
 position, at concurrency 1. The x axis is the position of the draft token
 in the step (1 is the first draft token). The y axis is the share of steps
 in percent. Each panel is one task: Python code instructions, MMLU-Pro
@@ -1340,7 +1386,7 @@ Both are measured at commit `e3af5ecc`.*
 
 ![Median TPOT per task at concurrency 1, checkpoint drafter and final drafter](../assets/hy4_flash/report/tasks_tpot_c1.png)
 
-*Figure 15. Median TPOT in ms at concurrency 1 for seven tasks, at commit
+*Figure 19. Median TPOT in ms at concurrency 1 for seven tasks, at commit
 `e3af5ecc`. Orange squares are the checkpoint's drafter and blue circles
 are the final drafter configuration. The label of each row gives the final
 drafter's interactivity in tok/s per user, the change of TPOT in percent
@@ -1470,7 +1516,7 @@ passphrase from 8k tokens back.
 
 ### Interactivity by task
 
-Figure 15 gives the TPOT and the interactivity at concurrency 1 for seven
+Figure 19 gives the TPOT and the interactivity at concurrency 1 for seven
 tasks, measured at commit `e3af5ecc`. The tokens per step decide the
 interactivity. JSON output averages 5.9 tokens per step and reaches 943
 tok/s per user. Creative writing (no_robots Generation) averages 2.3 tokens
@@ -1495,26 +1541,25 @@ with an interactivity of 282 and 281 tok/s per user.
 
 ### Against hosted providers
 
-OpenRouter publishes each provider's median output throughput per request over
-its last 30 minutes of traffic. These rows were read at 02:39 UTC on
-2026-12-24:
+OpenRouter publishes each provider's median output throughput per request
+over its last 30 minutes of traffic. For the three fastest providers it
+also charts that median over one week and prints the average. These rows
+were read at 01:04 UTC on 2026-12-27:
 
-| Provider | Median output throughput per request (tok/s) | Price per million input tokens / per million output tokens |
-| :--- | ---: | ---: |
-| DeepInfra | 204 | $0.07 / $0.281 |
-| Fireworks | 96.5 | $0.07 / $0.281 |
-| Featherless | 93 | $0.039 / $0.1435 |
-| Fireworks Spot | 90 | $0.035 / $0.1405 |
-| Pearl Research | 67 | $0.04 / $0.16 |
-| Tencent | 49 | $0.07 / $0.281 |
+| Provider | Share of OpenRouter's requests for the model (%) | Median output throughput per request, last 30 minutes (tok/s) | Average of that median over one week (tok/s) | Price per million input tokens / per million output tokens |
+| :--- | ---: | ---: | ---: | ---: |
+| Fireworks Spot | 97.3 | 119 | 111 | $0.035 / $0.1405 |
+| Fireworks | 0.6 | 117 | 110 | $0.07 / $0.281 |
+| Featherless | 1.5 | 95 | not shown | $0.039 / $0.1435 |
+| DeepInfra | 0.3 | 87 | 94 | $0.07 / $0.281 |
+| Pearl Research | 0.4 | 62 | not shown | $0.05 / $0.20 |
 
-Up to concurrency 32, the v6e server's interactivity (209 tok/s per user at
-concurrency 32) is above every provider's median. Up to concurrency 256
-(137 tok/s per user) it is above every provider's median except
-DeepInfra's. The two sides aren't measured the same way. The providers'
-figures come from live traffic with each user's prompts and sampling,
-measured by OpenRouter. Our figures come from one benchmark measured on the
-VM.
+The fastest provider's median is 119 tok/s. At every concurrency of the
+1k / 1k sweep, up to concurrency 256 (137 tok/s per user), the v6e server's
+interactivity is above it. The two sides aren't measured the same way. The
+providers' figures come from live traffic with each user's prompts and
+sampling, measured by OpenRouter. Our figures come from one benchmark
+measured on the VM.
 
 ### Limits of these results
 
@@ -1551,7 +1596,7 @@ programs around them. The scripts in
 
 ![Device time of one forward pass by kernel family for four builds](../assets/hy4_flash/report/step_breakdown_c96.png)
 
-*Figure 16. Device time in ms of one target forward pass of a 1,024-token
+*Figure 20. Device time in ms of one target forward pass of a 1,024-token
 step at concurrency 96, on one chip (rank 0), by kernel family. The four
 bars are
 the build before the split streams (`32d15cb5`, Dec 24), the build with the
@@ -1603,7 +1648,7 @@ inside the kernels and between the chips:
 
 ![Device trace of one forward pass: whole run and first 1.5 ms](../assets/hy4_flash/report/device_trace_c96.png)
 
-*Figure 17. One target forward pass of a 1,024-token step at concurrency
+*Figure 21. One target forward pass of a 1,024-token step at concurrency
 96, as the device ran it (the step of median length). The x axis is the
 time since the start of the forward pass, in ms in the top panel and in µs
 in the bottom panel. Top: all 30.5 ms of the forward pass colored by kernel
@@ -1676,7 +1721,7 @@ kernel copies the 7.1 MB of every routed expert once per layer.
 
 - **Revenue.** Every measured token is sold at OpenRouter's price for
   `tencent/hy4-flash`. The list price is $0.07 per million input tokens and
-  $0.281 per million output tokens (DeepInfra, Fireworks and Tencent). The
+  $0.281 per million output tokens (DeepInfra and Fireworks). The
   lowest price is $0.035 per million input tokens and $0.1405 per million
   output tokens (Fireworks Spot).
 - **Cost.** Only the TPU VM is counted, at Google Cloud's list price for
@@ -1700,7 +1745,7 @@ kernel copies the 7.1 MB of every routed expert once per layer.
 
 ![Revenue per server-hour against server cost by price basis](../assets/hy4_flash/report/profit.png)
 
-*Figure 18. Revenue in USD per server-hour at each concurrency on the
+*Figure 22. Revenue in USD per server-hour at each concurrency on the
 1k / 1k workload, against the server's cost in USD per hour on each price
 basis (dashed lines). The three solid lines are revenue with DFly at the
 list price, revenue with DFly at the lowest OpenRouter price, and revenue
@@ -1896,7 +1941,7 @@ Read on 2026-12-25, except the last row.
 | GPU server prices | [Accelerator-optimized pricing](https://cloud.google.com/products/compute/pricing/accelerator-optimized), Iowa (us-central1) | "a3-highgpu-8g \| Nvidia H100 \| ... \| $88.490000119 / 1 hour \| ... \| $38.864383195 / 1 hour"; "a4-highgpu-8g \| Nvidia B200 \| ... \| N/A \| ... \| $56.7072 / 1 hour" |
 | Model facts, GPU throughput claim | [Hy4-flash-FP8 model card](https://huggingface.co/tencent/Hy4-flash-FP8), "Model Introduction" and "Optimization Approach" | "220B total parameters (including 64B Engram parameters) with just 12B active parameters per token"; "pushes decoding speed past **150 tokens/s**" |
 | Engram on GPU servers | [vLLM recipe](https://recipes.vllm.ai/tencent/Hy4-flash), "Prerequisites" | "Engram tables are offloaded to host RAM by default" |
-| Provider output throughput and prices | OpenRouter providers page for `tencent/hy4-flash`, read at 02:39 UTC on 2026-12-24 | "Throughput is how fast the model writes (tokens per second — higher is better)." |
+| Provider output throughput and prices | OpenRouter providers page for `tencent/hy4-flash`, "Providers" table and "Performance" section, read at 01:04 UTC on 2026-12-27 | "Throughput is how fast the model writes (tokens per second — higher is better)."; "Throughput 119tok/s P50, best across providers"; "Fireworks Spot \| 97.3% \| $0.035 \| $0.1405 \| $0.0015 \| 0.41s \| 119 tok/s"; "1 week Throughput Fireworks Spot Avg 111 tok/s Fireworks Avg 110 tok/s DeepInfra Avg 94 tok/s" |
 
 ### F. Reproducing the measurements
 
@@ -1929,6 +1974,7 @@ The figures of this report:
 ```bash
 python report/collect.py KIT EVALS report/measured.json   # needs xprof
 python report/figures.py ../../docs/assets/hy4_flash/report
+python report/diagrams.py ../../docs/assets/hy4_flash/report   # Section 4
 python report/animations.py ../../docs/assets/hy4_flash/report
 python plot_pareto.py bench_hy4/pareto_RPT.csv \
   ../../docs/assets/hy4_flash/report/sonnet_pareto "TITLE" "upper right" \
@@ -1989,7 +2035,7 @@ All rows use the 1k / 1k workload.
 | Dec 25 23:31 | `5dee8664` | Co-activation expert placement; MoE rows in the latent width | not run | not run | 8,319 | 9,366 |
 | Dec 26 18:27 | `b2890a2e` | Selection words keep their layout; final sweep | 715 | 1.21 | 8,231 | 9,298 |
 
-### I. Revenue and margin by concurrency: the points of Figure 18
+### I. Revenue and margin by concurrency: the points of Figure 22
 
 The workload is 1k / 1k with sonnet prompts, at OpenRouter's list price.
 The margin is the revenue minus the server cost on that price basis.
