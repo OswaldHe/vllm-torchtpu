@@ -520,57 +520,29 @@ is that expert's matmuls. While one expert computes, the copies of the next
 two experts are in flight, so the matmuls don't wait for HBM. The x axis is
 time and isn't to scale.*
 
-### Fewer and fuller kernel calls
+### Kernel tuning
 
-Once every block was a kernel, the next gains came from calls that did too
-little each. All but the first of these changes are bit-exact.
+Once every block was a kernel, five smaller changes merged calls or removed
+work inside them. Only the first one changes outputs.
 
-- **One attention call per layer.** A layer ran up to three attention calls:
-  decode rows, verify windows and prefill rows. Each call costs a launch and
-  a copy of the page table into scalar memory, about 2 µs even with no
-  requests. One call now runs the three as phases. A window layer's verify
-  or prefill block now reads its window as one item of 64-key pieces,
-  starting at the piece that holds its first key. A verify window of 8
-  rows reads 640 keys. It read two page-aligned blocks of 512 keys
-  before. At
+- **One attention call per layer.** A layer ran up to three attention
+  calls: decode rows, verify windows and prefill rows. One call now runs
+  them as phases, and a verify window reads 640 keys instead of 1,024. At
   concurrency 96 the attention kernels took 5.1 to 5.6 ms of a forward pass
-  instead of 5.9 to 6.9 ms. The pieces change the order of the softmax
-  sums, so greedy outputs differ. ARC-Challenge accuracy was 97.18 % after
-  the change and 96.93 % before it. Accuracy on the first 2,000 MMLU-Pro
-  questions was 76.7 % both before and after.
+  instead of 5.9 to 6.9 ms. The softmax sums run in another order, so greedy
+  outputs differ. Accuracy held (Section 7).
 - **The KV write inside the attention call.** In steps of up to 256 tokens,
-  the attention call writes the step's keys into the FP8 caches as its
-  first phase. At concurrency 1, a decode step with its drafter pass fell
-  from 7.54 ms to 7.36 ms (64 prompts, two server starts). In steps of
-  1,024 tokens the merged call was slower: a forward pass took 33.87 ms against
-  33.78 ms. Steps of more than 256 tokens keep the separate write.
-- **Eight IndexPool tiles per pass.** The pooled-key update built each
-  16-group tile with its own two 64-row projections. A 64-row matmul costs
-  little less than a 512-row one, so the update now stacks eight tiles into
-  one 512-row projection. In a microbenchmark of 96 verify windows it takes
-  48 µs instead of 110 µs. In serving at concurrency 96, the 12 sparse
-  layers of a forward pass spent 329 µs on the update instead of 814 µs. That
-  was 68 µs per layer before the change, and it is 28 µs per layer in the
-  final profile of Section 8.
-- **Less vector work per attention block.** The prefill kernel stored each
-  row's running softmax maximum and sum over all 128 lanes after every KV
-  block, and every reader took lane 0. It built a sparse block's mask with
-  four passes over the row's selection words, and it zeroed every masked
-  score with a compare and a select. Three changes removed that work. The
-  kernel now stores lane 0 only. It reads the mask from one aligned tile of
-  the words. It drops the select, because a masked term is 0 once the row
-  has seen one real key. For a block of 128 queries and 512 keys in a
-  context of 25,000 tokens, the time fell from 2.55 µs to 2.02 µs, then to
-  1.84 µs, then to 1.76 µs. In serving, the first two changes took a
-  1,024-token prefill chunk at 24,500 tokens of context from 46.6 ms to
-  42.7 ms. The third change cut 0.44 to 0.52 ms from a prefill chunk at
-  32k tokens of context.
-- **Engram rows spread by a kernel.** XLA turned the rows' u32 words into
-  bf16 values with relayout copies. At concurrency 96 those copies took
-  116 µs per forward pass of decode rows only and 231 µs per forward pass
-  that mixes decode and prefill rows. A small kernel now builds the rows
-  with one-hot matmuls. It takes 21 µs instead of 96 µs for 1,024 tokens
-  of 2 hash heads.
+  the attention call also writes the step's keys into the caches. A decode
+  step at concurrency 1 fell from 7.54 ms to 7.36 ms.
+- **Eight IndexPool tiles per matmul.** The pooled-key update stacks eight
+  tiles into one 512-row projection. At concurrency 96 it takes 28 µs per
+  sparse layer instead of 68 µs.
+- **Less vector work per attention block.** The prefill kernel stores one
+  lane of softmax state instead of 128, and it reads each block's mask in
+  one pass instead of four. A 1,024-token prefill chunk at 24,500 tokens of
+  context fell from 46.6 ms to 42.7 ms.
+- **Engram rows built by a kernel.** A kernel replaced XLA's relayout copies
+  of the Engram rows. For 1,024 tokens it takes 21 µs instead of 96 µs.
 
 ### Removing the host from the step
 
