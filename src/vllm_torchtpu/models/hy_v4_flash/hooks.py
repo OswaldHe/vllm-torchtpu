@@ -81,6 +81,21 @@ def _backbone(runner: Any):
     raise RuntimeError("Hy4-Flash hooks found no HYV4FlashModel")
 
 
+def kv_cache_tensor_count(config: Any) -> int:
+    """The KV cache arrays a block spans: one per layer, or with
+    TPU_HY4_WINDOW_KV the layers of one vLLM KV cache group (vLLM's
+    `_get_kv_cache_groups_uniform_page_size` rule: the smallest layer count
+    of the two attention types, or the largest when it is under 1.5 times
+    the smallest), as the sliding-window groups share the DSA layers' arrays.
+    """
+    layers = len(config.layer_types)
+    if not envs.TPU_HY4_WINDOW_KV:
+        return layers
+    window = sum(config.is_window_layer(i) for i in range(layers))
+    small, large = sorted((window, layers - window))
+    return large if large < small * 1.5 else small
+
+
 class HYV4FlashHooks(ModelHooks):
     def __init__(self) -> None:
         # Host copy of the backbone's `engram_inputs`.
@@ -161,6 +176,11 @@ class HYV4FlashHooks(ModelHooks):
     def kv_cache_budget(self, runner: Any, available: int) -> int:
         """Leave room for the IndexPool caches, which hold per-block state
         outside the MLA KV cache spec (see `on_kv_cache_config`)."""
+        if envs.TPU_HY4_WINDOW_KV and envs.TPU_HY4_DFLY_TREE:
+            raise NotImplementedError(
+                "TPU_HY4_WINDOW_KV doesn't run with TPU_HY4_DFLY_TREE: the draft "
+                "tree's pages assume one block table for every layer"
+            )
         from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
 
         backbone = _backbone(runner)
@@ -173,7 +193,7 @@ class HYV4FlashHooks(ModelHooks):
             block_size,
             config.kv_lora_rank + config.qk_rope_head_dim,
             runner.cache_config.cache_dtype,
-        ) * len(backbone.layers)
+        ) * kv_cache_tensor_count(config)
         index_block = len(indexers) * indexpool_bytes_per_block(
             block_size, indexers[0].ratio, runner.vllm_config
         )

@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -254,9 +255,12 @@ def check_kv_caches_cover_block_ids(
             kv_cache = kv_caches.get(layer_name)
             if kv_cache is None:
                 raise ValueError(f"Missing KV cache for attention layer {layer_name}")
-            if kv_cache.shape[0] < num_blocks:
+            # A sparse sliding-window MLA layer keeps (nope, rope) arrays.
+            arrays = kv_cache if isinstance(kv_cache, (tuple, list)) else (kv_cache,)
+            held = min(array.shape[0] for array in arrays)
+            if held < num_blocks:
                 raise ValueError(
-                    f"KV cache for {layer_name} holds {kv_cache.shape[0]} "
+                    f"KV cache for {layer_name} holds {held} "
                     f"blocks, but the scheduler can issue block IDs through "
                     f"{num_blocks - 1} ({num_blocks} blocks; "
                     f"{len(kv_cache_tensor.layers)} layer(s) in this "
@@ -676,8 +680,14 @@ class KVCacheManager:
                 )
                 if sparse_page_size is not None:
                     # Published as `customize_spec` would, but from the
-                    # (nope, rope) arrays actually allocated.
-                    kv_cache_spec[layer_name] = MLAAttentionSpec(
+                    # (nope, rope) arrays actually allocated. A layer with a
+                    # `kv_sliding_window` keeps only that window: vLLM gives
+                    # it a sliding-window group of the same page size.
+                    window = getattr(attn_module, "kv_sliding_window", None)
+                    sparse_spec_cls = (
+                        SlidingWindowMLASpec if window else MLAAttentionSpec
+                    )
+                    kv_cache_spec[layer_name] = sparse_spec_cls(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=attn_module.head_size,
@@ -686,6 +696,7 @@ class KVCacheManager:
                         page_size_padded=sparse_page_size,
                         num_head_slots=1,
                         state_content_bytes=sparse_page_size // block_size,
+                        **({"sliding_window": window} if window else {}),
                     )
                     sparse_mla_layers.add(layer_name)
                     continue
@@ -2366,7 +2377,7 @@ class KVCacheManager:
                     (name, spec)
                     for name, spec in layer_specs
                     if isinstance(spec, AttentionSpec)
-                    and not isinstance(spec, MLAAttentionSpec)
+                    and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                 ]
                 replicated = any(
                     dcp_replicated_page_tokens(
@@ -2440,7 +2451,9 @@ class KVCacheManager:
                         )
                     device_caches.extend(mamba_states)
                     kv_caches[layer_name] = tuple(mamba_states)
-                elif isinstance(kv_cache_spec, MLAAttentionSpec):
+                elif isinstance(
+                    kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                ):
                     attn_module = self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                         layer_name
                     )

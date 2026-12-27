@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     TPU_HY4_DFLY_MEMORY: bool = False
     TPU_HY4_DFLY_MEMORY_SC: bool = True
     TPU_HY4_DFLY_TREE: bool = False
+    TPU_HY4_WINDOW_KV: bool = False
     TPU_HY4_DFLY_TREE_CUT: float = 0.05
     TPU_HY4_DFLY_TREE_COST: float = 0.0
     TPU_HY4_DFLY_TREE_COST_PER_1K: float = 0.0
@@ -1051,6 +1052,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # branch at the depth where its runner-up is likeliest to take over
     # (models/hy_v4_flash/hooks.py).
     "TPU_HY4_DFLY_TREE": env_bool("TPU_HY4_DFLY_TREE", default=False),
+    # Hy4-Flash's 30 sliding-window layers keep only their window in the KV
+    # cache: the runner declares them vLLM sliding-window MLA groups, so their
+    # blocks before the window go back to the pool and the 12 DSA layers'
+    # blocks hold the context. About 3.2 times the tokens at long contexts.
+    # Not with TPU_HY4_DFLY_TREE.
+    "TPU_HY4_WINDOW_KV": env_bool("TPU_HY4_WINDOW_KV", default=False),
     # The survival (the drafter's estimate) a second path's drafts keep
     # above; the rest are skipped. A device value: a new one compiles nothing.
     "TPU_HY4_DFLY_TREE_CUT": env_nonnegative_float("TPU_HY4_DFLY_TREE_CUT", 0.05),

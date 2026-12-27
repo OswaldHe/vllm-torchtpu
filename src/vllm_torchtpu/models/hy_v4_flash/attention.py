@@ -446,6 +446,9 @@ class HyFlashMLA(VllmTPUMLAAttention):
     """TPU MLA layer whose forward is the Hy4-Flash masked MLA kernel."""
 
     window: int | None = None
+    # The window the runner declares for this layer's KV group
+    # (TPU_HY4_WINDOW_KV), or None for a cache over the whole context.
+    kv_sliding_window: int | None = None
     # A DFly draft layer: its verify windows are the drafter's `1 + K` blocks.
     draft: bool = False
 
@@ -1023,6 +1026,8 @@ class HyFlashAttention(nn.Module):
             use_sparse=True,
         )
         self.mla_attn.window = self.window if self.is_window else None
+        if self.is_window and not draft and envs.TPU_HY4_WINDOW_KV:
+            self.mla_attn.kv_sliding_window = self.window
         self.mla_attn.draft = draft
         # One Pallas kernel runs the projections up to the MLA kernel's inputs
         # when they are bf16 (chips without an FP8 MXU); it reads the weights

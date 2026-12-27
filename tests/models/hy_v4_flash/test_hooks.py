@@ -20,9 +20,14 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.kernels.hy_v4_flash.engram_hash import EngramStaging
-from vllm_torchtpu.models.hy_v4_flash.hooks import engram_sources, register_cache_key
+from vllm_torchtpu.models.hy_v4_flash.hooks import (
+    engram_sources,
+    kv_cache_tensor_count,
+    register_cache_key,
+)
 
 LAYOUT = EngramStaging(max_tokens=8, max_reqs=4, orders=2)
 
@@ -201,3 +206,23 @@ def test_verify_windows_carry_the_ids_before_the_next_chunk(accepted):
 
     want = {0: [t[5], t[4]], 1: [d1, t[5]], 2: [d2, d1]}[accepted]
     assert got[:3].tolist() == [want, [51, 50], [63, 62]]
+
+
+def _layers(types):
+    return SimpleNamespace(
+        layer_types=types, is_window_layer=lambda i: types[i] == "sliding_attention"
+    )
+
+
+@pytest.mark.parametrize(
+    ("window", "sparse", "arrays"),
+    # The checkpoint's 30 window and 12 DSA layers: vLLM groups them by 12.
+    # 13 and 12 differ by less than 1.5 times, so the group takes 13.
+    [(30, 12, 12), (12, 13, 13), (4, 4, 4)],
+)
+def test_window_kv_blocks_span_one_group(monkeypatch, window, sparse, arrays):
+    config = _layers(["sliding_attention"] * window + ["sparse"] * sparse)
+    monkeypatch.setattr(envs, "TPU_HY4_WINDOW_KV", True)
+    assert kv_cache_tensor_count(config) == arrays
+    monkeypatch.setattr(envs, "TPU_HY4_WINDOW_KV", False)
+    assert kv_cache_tensor_count(config) == window + sparse
