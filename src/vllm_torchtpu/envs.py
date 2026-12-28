@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     TPU_HY4_DSA_SHARD_COMPACT_TOKENS: int = 262144
     TPU_HY4_DSA_SHARD_COMPACT_WINDOWS: int = 0
     TPU_HY4_INDEXPOOL_SPLIT_VERIFY: int = 0
+    TPU_HY4_INDEXPOOL_FP8: bool = False
     TPU_HY4_DFLY_SHARD_COMPACT: int = 0
     TPU_HY4_DFLY_SHARD_COMPACT_WINDOWS: int = 0
     TPU_HY4_DSA_SHARD_COMPACT_WINDOW_TOKENS: int = 65536
@@ -1123,6 +1124,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HY4_INDEXPOOL_SPLIT_VERIFY": env_nonnegative_int(
         "TPU_HY4_INDEXPOOL_SPLIT_VERIFY", 0
     ),
+    # Keep the IndexPool's pooled keys as their e4m3 bytes and a power-of-two
+    # scale per key, and its rings in bf16: the same keys and selections in
+    # 40 of the 72 KiB a block and DSA layer take, so more KV blocks fit.
+    "TPU_HY4_INDEXPOOL_FP8": env_bool("TPU_HY4_INDEXPOOL_FP8"),
     # TPU_HY4_DSA_SHARD_COMPACT and _WINDOWS for the DFly drafter's DSA
     # layers only: the target's layers keep those two flags. Compaction
     # sums the same terms in another order, so it changes the drafter's

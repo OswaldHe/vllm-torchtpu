@@ -449,6 +449,11 @@ def _flash_mla_op(layer: HyFlashMLA, window: int | None):
     return op
 
 
+def _pool_groups(pool_cache: torch.Tensor) -> int:
+    """Groups a page of an IndexPool cache holds (`indexpool.pool_groups`)."""
+    return indexpool.pool_groups(pool_cache.shape[1], pool_cache.element_size())
+
+
 def _flash_mla_sharded_op(layer: HyFlashMLA):
     """The cache write and DSA attention over this rank's share of the caches
     (`TPU_HY4_DSA_KV_SHARDS`), shared by the layers with the same head count
@@ -838,19 +843,21 @@ class HyFlashIndexer(nn.Module):
         self.pool_cache: torch.Tensor | None = None
 
     def allocate_caches(self, num_blocks: int, block_size: int, device) -> None:
-        if block_size % indexpool.TILE_TOKENS:
+        fp8 = envs.TPU_HY4_INDEXPOOL_FP8
+        tile = indexpool.FP8_TILE_GROUPS if fp8 else indexpool.TILE_GROUPS
+        if block_size % (tile * indexpool.GROUP):
             raise ValueError(
-                f"The KV block size must be a multiple of {indexpool.TILE_TOKENS}"
+                f"The KV block size must be a multiple of {tile * indexpool.GROUP}"
             )
         ring = indexpool.ring_rows(static_verify_q_len(get_current_vllm_config()))
         self.tail_cache = torch.zeros(
             (num_blocks, ring, indexpool.DIM),
-            dtype=torch.float32,
+            dtype=torch.bfloat16 if fp8 else torch.float32,
             device=device,
         )
         self.pool_cache = torch.zeros(
-            (num_blocks, block_size // self.ratio, indexpool.DIM),
-            dtype=torch.bfloat16,
+            (num_blocks, *indexpool.pool_page_shape(block_size // self.ratio, fp8)),
+            dtype=torch.int8 if fp8 else torch.bfloat16,
             device=device,
         )
 
@@ -870,6 +877,7 @@ class HyFlashIndexer(nn.Module):
                     if envs.TPU_HY4_INDEXPOOL_SPLIT_VERIFY and kind == "_select"
                     else ""
                 )
+                + ("_fp8" if envs.TPU_HY4_INDEXPOOL_FP8 else "")
             )
             .replace(".", "p")
             .replace("+", "")
@@ -950,7 +958,7 @@ class HyFlashIndexer(nn.Module):
             *args,
         ):
             pages_per_seq = block_tables.shape[0] // seq_lens.shape[0]
-            words = indexpool.mask_words(pages_per_seq * pool_cache.shape[1])
+            words = indexpool.mask_words(pages_per_seq * _pool_groups(pool_cache))
             return (
                 torch.empty(
                     (query.shape[0], 1, words), dtype=torch.int32, device=query.device
@@ -1046,7 +1054,7 @@ class HyFlashIndexer(nn.Module):
 
         def select_fake(query, head_weights, pool_cache, seq_lens, block_tables, *args):
             pages_per_seq = block_tables.shape[0] // seq_lens.shape[0]
-            words = indexpool.mask_words(pages_per_seq * pool_cache.shape[1])
+            words = indexpool.mask_words(pages_per_seq * _pool_groups(pool_cache))
             return torch.empty(
                 (query.shape[0], 1, words), dtype=torch.int32, device=query.device
             )

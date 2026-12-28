@@ -69,6 +69,15 @@ MAX_SHORTENED_STEP = 6
 # With a 16-row ring: a start at most 13 positions before the end.
 MAX_SHORTENED_STEP_16 = 14
 DECODE_ROWS = 8
+# An FP8 pool (int8 caches, `pool_groups`): a page's pooled keys as their
+# e4m3 bytes, then one (32, 128) byte tile whose rows `g // 128` hold, in
+# lane `g % 128`, the f32 exponent field of group `g`'s power-of-two scale
+# minus 128. Each key is its e4m3 value times its scale, as the bf16 pool
+# holds it, in 9/16 of the bytes. Its pool tiles are whole (32, 128) byte
+# tiles, and its rings bf16 (the token keys are bf16).
+SCALE_ROWS = 32
+FP8_TILE_GROUPS = 32
+FP8_TILES_PER_STEP = 4
 _PAD = TILE_TOKENS
 _INT_MIN = np.int32(-(2**31))
 _TWO_PI_HI = np.float32(6.28125)
@@ -77,8 +86,8 @@ _INV_TWO_PI = np.float32(1 / (2 * np.pi))
 _HIGHEST = lax.Precision.HIGHEST
 # Per-request metadata rows (SMEM).
 _Q_START, _P0, _KV, _TAIL_OLD, _TAIL_NEW, _TAIL_LOW = range(6)
-# Per-tile metadata rows (SMEM).
-_T_REQ, _T_GROUP, _T_PAGE, _T_ROW, _T_FULL = range(5)
+# Per-tile metadata rows (SMEM); the last, its scale tile's (FP8 pools).
+_T_REQ, _T_GROUP, _T_PAGE, _T_ROW, _T_FULL, _T_SCALE = range(6)
 
 
 def ring_rows(verify_q_len: int | None) -> int:
@@ -104,6 +113,28 @@ def window_rows(verify_q_len: int) -> int:
 def mask_words(num_groups: int) -> int:
     """Words per token for `num_groups` groups, padded to a lane multiple."""
     return -(-num_groups // (32 * 128)) * 128
+
+
+def pool_groups(rows: int, itemsize: int) -> int:
+    """Groups a pool page of `rows` rows of `itemsize`-byte entries holds:
+    all its rows, or for an FP8 pool (1-byte entries) all but the scale
+    tile's."""
+    return rows - SCALE_ROWS if itemsize == 1 else rows
+
+
+def pool_page_shape(groups: int, fp8: bool) -> tuple[int, int]:
+    """A pool page's rows and lanes for `groups` groups."""
+    return (groups + (SCALE_ROWS if fp8 else 0), DIM)
+
+
+def _scale_bytes(scale: jax.Array) -> jax.Array:
+    """int32 stored bytes of power-of-two f32 scales."""
+    return ((pltpu.bitcast(scale, jnp.int32) >> 23) & 0xFF) - 128
+
+
+def _byte_scales(stored: jax.Array) -> jax.Array:
+    """f32 scales of int32 stored bytes (`_scale_bytes`)."""
+    return pltpu.bitcast((stored + 128) << 23, jnp.float32)
 
 
 def hadamard_signs() -> np.ndarray:
@@ -185,35 +216,45 @@ def _pool_kernel(
     signs_ref,  # [128, 128] bf16
     tail_in,  # aliased
     pool_in,  # aliased
-    tail_hbm,  # [pages, 8, 128] f32
-    pool_hbm,  # [pages, page_size // 4, 128] bf16
-    stage,  # [T + 2 * _PAD, 128] f32
-    old_tails,  # [S, 8, 128] f32
-    new_tails,  # [S, 8, 128] f32
-    tiles,  # [max_tiles, 16, 128] bf16
-    value_buf,  # [TILES_PER_STEP * 64, 128] f32
-    gate_buf,  # [TILES_PER_STEP * 64, 128] f32
+    tail_hbm,  # [pages, ring, 128] f32, or bf16 with `fp8`
+    pool_hbm,  # [pages, page_size // 4, 128] bf16, or with `fp8` int8 pages
+    stage,  # [T + 2 * pad, 128] f32
+    old_tails,  # [S, ring, 128], as the rings
+    new_tails,  # [S, ring, 128], as the rings
+    tiles,  # [max_tiles, tile_groups, 128], as the pool
+    value_buf,  # [tiles_per_step * tile_tokens, 128] f32
+    gate_buf,  # [tiles_per_step * tile_tokens, 128] f32
     req_meta,  # SMEM [6, S]
-    tile_meta,  # SMEM [5, max_tiles]
-    sems,  # DMA [4]
-    *,
+    tile_meta,  # SMEM [6, max_tiles]
+    sems,  # DMA [4], or [6] with `fp8`
+    *fp8_scratch,  # with `fp8`: scale tiles [max_pages, 32, 128] int8 and
+    # SMEM [1, max_pages] their pages
     eps: float,
+    fp8: bool = False,
 ):
     del tail_in, pool_in
+    tile_groups = FP8_TILE_GROUPS if fp8 else TILE_GROUPS
+    tile_tokens = tile_groups * GROUP
+    tiles_per_step = FP8_TILES_PER_STEP if fp8 else TILES_PER_STEP
+    pad = tile_tokens
     ring = tail_hbm.shape[1]
     num_slots = seq_lens_ref.shape[0]
     pages_per_seq = tables_ref.shape[0] // num_slots
-    groups_per_page = pool_hbm.shape[1]
+    groups_per_page = pool_groups(pool_hbm.shape[1], pool_hbm.dtype.itemsize)
     page_size = groups_per_page * GROUP
     tokens = keys_ref.shape[0]
     num_seqs = num_seqs_ref[0]
+    if fp8:
+        scale_tiles, scale_pages = fp8_scratch
 
     def page_of(r, pos):
         index = jnp.minimum(div(pos, page_size), pages_per_seq - 1)
         return tables_ref[r * pages_per_seq + index]
 
-    # 1. Metadata: requests and the pool tiles their completed groups touch.
-    def per_request(r, count):
+    # 1. Metadata: requests, the pool tiles their completed groups touch and
+    # (FP8) the pages of those tiles, each once: a request's tiles come in
+    # order, and its pages are its own.
+    def per_request(r, carry):
         q_start = cu_ref[r]
         q_len = cu_ref[r + 1] - q_start
         kv = seq_lens_ref[r]
@@ -228,22 +269,35 @@ def _pool_kernel(
         req_meta[_TAIL_LOW, r] = page_of(r, jnp.maximum(p0, kv - ring))
         g_lo = div(p0, GROUP)
         g_hi = jnp.where(q_len > 0, div(kv, GROUP), g_lo)
+        k_lo = div(g_lo, tile_groups)
+        k_hi = jnp.where(g_hi > g_lo, div(g_hi - 1, tile_groups) + 1, k_lo)
 
-        def per_tile(k, count):
-            first = k * TILE_GROUPS
+        def per_tile(k, carry):
+            count, num_pages = carry
+            first = k * tile_groups
+            page = page_of(r, first * GROUP)
             tile_meta[_T_REQ, count] = r
             tile_meta[_T_GROUP, count] = first
-            tile_meta[_T_PAGE, count] = page_of(r, first * GROUP)
+            tile_meta[_T_PAGE, count] = page
             tile_meta[_T_ROW, count] = mod(first, groups_per_page)
-            full = (first >= g_lo) & (first + TILE_GROUPS <= g_hi)
+            full = (first >= g_lo) & (first + tile_groups <= g_hi)
             tile_meta[_T_FULL, count] = full.astype(jnp.int32)
-            return count + 1
+            if fp8:
+                new_page = (k == k_lo) | (mod(first, groups_per_page) == 0)
 
-        k_lo = div(g_lo, TILE_GROUPS)
-        k_hi = jnp.where(g_hi > g_lo, div(g_hi - 1, TILE_GROUPS) + 1, k_lo)
-        return lax.fori_loop(k_lo, k_hi, per_tile, count)
+                @pl.when(new_page)
+                def _():
+                    scale_pages[0, num_pages] = page
 
-    num_tiles = lax.fori_loop(0, num_seqs, per_request, jnp.int32(0))
+                num_pages = num_pages + new_page.astype(jnp.int32)
+                tile_meta[_T_SCALE, count] = num_pages - 1
+            return count + 1, num_pages
+
+        return lax.fori_loop(k_lo, k_hi, per_tile, carry)
+
+    num_tiles, num_scale_pages = lax.fori_loop(
+        0, num_seqs, per_request, (jnp.int32(0), jnp.int32(0))
+    )
 
     def each(n, body):
         def run(i, carry):
@@ -273,8 +327,8 @@ def _pool_kernel(
         )
 
     def tile_slice(i):
-        row = pl.multiple_of(tile_meta[_T_ROW, i], TILE_GROUPS)
-        return pool_hbm.at[tile_meta[_T_PAGE, i], pl.ds(row, TILE_GROUPS)]
+        row = pl.multiple_of(tile_meta[_T_ROW, i], tile_groups)
+        return pool_hbm.at[tile_meta[_T_PAGE, i], pl.ds(row, tile_groups)]
 
     def tile_read(i):
         return pltpu.make_async_copy(tile_slice(i), tiles.at[i], sems.at[1])
@@ -282,7 +336,15 @@ def _pool_kernel(
     def tile_write(i):
         return pltpu.make_async_copy(tiles.at[i], tile_slice(i), sems.at[3])
 
-    # 2. Reads: the old tails and the partly-covered pool tiles.
+    def scale_copy(j, write=False):
+        """FP8: scale tile `j`'s copy from its page, or back to it."""
+        page = pool_hbm.at[scale_pages[0, j], pl.ds(groups_per_page, SCALE_ROWS)]
+        if write:
+            return pltpu.make_async_copy(scale_tiles.at[j], page, sems.at[5])
+        return pltpu.make_async_copy(page, scale_tiles.at[j], sems.at[4])
+
+    # 2. Reads: the old tails, the partly-covered pool tiles and (FP8) the
+    # scale tiles of their pages.
     def start_tail(r):
         @pl.when(has_tail(r))
         def _():
@@ -295,11 +357,13 @@ def _pool_kernel(
 
     each(num_seqs, start_tail)
     each(num_tiles, start_tile)
+    if fp8:
+        each(num_scale_pages, lambda j: scale_copy(j).start())
 
-    zeros = jnp.zeros((_PAD, DIM), jnp.float32)
-    stage[pl.ds(0, _PAD), :] = zeros
-    stage[pl.ds(_PAD + tokens, _PAD), :] = zeros
-    stage[pl.ds(_PAD, tokens), :] = keys_ref[...].astype(jnp.float32)
+    zeros = jnp.zeros((pad, DIM), jnp.float32)
+    stage[pl.ds(0, pad), :] = zeros
+    stage[pl.ds(pad + tokens, pad), :] = zeros
+    stage[pl.ds(pad, tokens), :] = keys_ref[...].astype(jnp.float32)
 
     def wait_tail(r):
         @pl.when(has_tail(r))
@@ -313,12 +377,14 @@ def _pool_kernel(
 
     each(num_seqs, wait_tail)
     each(num_tiles, wait_tile)
+    if fp8:
+        each(num_scale_pages, lambda j: scale_copy(j).wait())
 
     # 3. Pool each tile's completed groups.
-    rows = lax.broadcasted_iota(jnp.int32, (TILE_TOKENS, DIM), 0)
-    group_row = lax.broadcasted_iota(jnp.int32, (TILE_GROUPS, DIM), 0)
+    rows = lax.broadcasted_iota(jnp.int32, (tile_tokens, DIM), 0)
+    group_row = lax.broadcasted_iota(jnp.int32, (tile_groups, DIM), 0)
     # Row i of a tile takes member i % 4's position bias.
-    ape_rows = jnp.zeros((TILE_TOKENS, DIM), jnp.float32)
+    ape_rows = jnp.zeros((tile_tokens, DIM), jnp.float32)
     for m in range(GROUP):
         ape_rows = jnp.where(mod(rows, GROUP) == m, ape_ref[m : m + 1, :], ape_rows)
     key_norm = pick_row(norm_ref[...], idx_ref[3])
@@ -326,7 +392,7 @@ def _pool_kernel(
     def tail_rows(r, n):
         """`[n, 128]` rows, row `i` holding member `i % 4` of p0's group
         (ring rows `4s .. 4s + 3` for the group's slot `s` of the ring)."""
-        old = old_tails[r]
+        old = old_tails[r].astype(jnp.float32)
         slot = mod(div(req_meta[_P0, r], GROUP), ring // GROUP)
         row = mod(lax.broadcasted_iota(jnp.int32, (n, DIM), 0), GROUP)
         out = jnp.zeros((n, DIM), jnp.float32)
@@ -338,24 +404,24 @@ def _pool_kernel(
             out = jnp.where(row == m, member, out)
         return out
 
-    ape_stack = jnp.concatenate([ape_rows] * TILES_PER_STEP, axis=0)
+    ape_stack = jnp.concatenate([ape_rows] * tiles_per_step, axis=0)
 
     def members_of(i):
-        """Tile `i`'s `[TILE_TOKENS, 128]` member keys: this step's, or
+        """Tile `i`'s `[tile_tokens, 128]` member keys: this step's, or
         before p0 the old ring's."""
         r = tile_meta[_T_REQ, i]
         q_start, p0 = req_meta[_Q_START, r], req_meta[_P0, r]
         start = tile_meta[_T_GROUP, i] * GROUP
-        window = stage[pl.ds(_PAD + q_start - p0 + start, TILE_TOKENS), :]
-        return jnp.where(start + rows < p0, tail_rows(r, TILE_TOKENS), window)
+        window = stage[pl.ds(pad + q_start - p0 + start, tile_tokens), :]
+        return jnp.where(start + rows < p0, tail_rows(r, tile_tokens), window)
 
     def build_tiles(step):
-        """Tiles `TILES_PER_STEP * step ..` in one pass: their rows go
+        """Tiles `tiles_per_step * step ..` in one pass: their rows go
         through the projections and the quantization together (each row's
         values as alone), and the tiles past the last are not written."""
         index = [
-            jnp.minimum(TILES_PER_STEP * step + u, num_tiles - 1)
-            for u in range(TILES_PER_STEP)
+            jnp.minimum(tiles_per_step * step + u, num_tiles - 1)
+            for u in range(tiles_per_step)
         ]
         members = jnp.concatenate([members_of(i) for i in index], axis=0)
 
@@ -371,13 +437,13 @@ def _pool_kernel(
         value_buf[...] = project(value_w_ref)
         gate_buf[...] = project(gate_w_ref) + ape_stack
         parts = []
-        for u in range(TILES_PER_STEP):
-            at = u * TILE_TOKENS
+        for u in range(tiles_per_step):
+            at = u * tile_tokens
             gates = [
-                gate_buf[pl.ds(at + m, TILE_GROUPS, stride=GROUP), :] for m in range(4)
+                gate_buf[pl.ds(at + m, tile_groups, stride=GROUP), :] for m in range(4)
             ]
             values = [
-                value_buf[pl.ds(at + m, TILE_GROUPS, stride=GROUP), :] for m in range(4)
+                value_buf[pl.ds(at + m, tile_groups, stride=GROUP), :] for m in range(4)
             ]
             top = jnp.maximum(
                 jnp.maximum(gates[0], gates[1]), jnp.maximum(gates[2], gates[3])
@@ -397,9 +463,11 @@ def _pool_kernel(
         q, scale = _rope_hadamard_quant(
             pooled, position * GROUP, inv_ref[...], signs_ref[...]
         )
-        key = (q * scale).astype(jnp.bfloat16)
-        for u in range(TILES_PER_STEP):
-            i = TILES_PER_STEP * step + u
+        key = None if fp8 else (q * scale).astype(jnp.bfloat16)
+        lane = lax.broadcasted_iota(jnp.int32, (tile_groups, DIM), 1)
+        scale_row = lax.broadcasted_iota(jnp.int32, (SCALE_ROWS, DIM), 0)
+        for u in range(tiles_per_step):
+            i = tiles_per_step * step + u
 
             @pl.when(i < num_tiles)
             def _(i=i, u=u):
@@ -407,10 +475,29 @@ def _pool_kernel(
                 p0, kv = req_meta[_P0, r], req_meta[_KV, r]
                 group = firsts[u] + group_row
                 done = (group >= div(p0, GROUP)) & (group < div(kv, GROUP))
-                rows_u = key[u * TILE_GROUPS : (u + 1) * TILE_GROUPS]
-                tiles[i] = jnp.where(done, rows_u, tiles[i])
+                lo, hi = u * tile_groups, (u + 1) * tile_groups
+                if key is not None:
+                    tiles[i] = jnp.where(done, key[lo:hi], tiles[i])
+                    return
+                # Bytes are kept as they are where no group completes: the
+                # select runs on their int32 widening, not on e4m3 values.
+                e4m3 = q[lo:hi].astype(jnp.float8_e4m3fn)
+                new = lax.bitcast_convert_type(e4m3, jnp.int8).astype(jnp.int32)
+                old = tiles[i].astype(jnp.int32)
+                tiles[i] = jnp.where(done, new, old).astype(jnp.int8)
+                # The completed groups' scale bytes, into lanes `g % 128` of
+                # row `g // 128` of the page's scale tile.
+                within = tile_meta[_T_ROW, i]
+                at_lane = lane == mod(within, DIM) + group_row
+                stored = _scale_bytes(scale[lo:hi])
+                value = jnp.sum(jnp.where(at_lane, stored, 0), axis=0, keepdims=True)
+                hit = jnp.sum(jnp.where(at_lane & done, 1, 0), axis=0, keepdims=True)
+                j = tile_meta[_T_SCALE, i]
+                tile = scale_tiles[j].astype(jnp.int32)
+                put = (scale_row == div(within, DIM)) & (hit > 0)
+                scale_tiles[j] = jnp.where(put, value, tile).astype(jnp.int8)
 
-    each(div(num_tiles + TILES_PER_STEP - 1, TILES_PER_STEP), build_tiles)
+    each(div(num_tiles + tiles_per_step - 1, tiles_per_step), build_tiles)
 
     # 4. Each request's new ring: row `x % ring` holds position `x` of
     # `[kv - ring, kv)`, from this step's keys or, before p0, the old ring.
@@ -423,7 +510,7 @@ def _pool_kernel(
         def _():
             q_start, p0, kv = req_meta[_Q_START, r], req_meta[_P0, r], req_meta[_KV, r]
             last = div(kv - 1, ring) * ring
-            base = _PAD + q_start - p0 + last
+            base = pad + q_start - p0 + last
             newer = last + tail_row < kv
             window = jnp.where(
                 newer,
@@ -431,7 +518,9 @@ def _pool_kernel(
                 stage[pl.ds(base - ring, ring), :],
             )
             position = jnp.where(newer, last, last - ring) + tail_row
-            new_tails[r] = jnp.where(position < p0, old_tails[r], window)
+            old = old_tails[r].astype(jnp.float32)
+            # The token keys are bf16: a bf16 ring holds them as they are.
+            new_tails[r] = jnp.where(position < p0, old, window).astype(new_tails.dtype)
 
     each(num_seqs, build_tail)
 
@@ -456,8 +545,12 @@ def _pool_kernel(
 
     each(num_seqs, start_write_tail)
     each(num_tiles, lambda i: tile_write(i).start())
+    if fp8:
+        each(num_scale_pages, lambda j: scale_copy(j, write=True).start())
     each(num_seqs, wait_write_tail)
     each(num_tiles, lambda i: tile_write(i).wait())
+    if fp8:
+        each(num_scale_pages, lambda j: scale_copy(j, write=True).wait())
 
 
 def update_pool(
@@ -483,9 +576,11 @@ def update_pool(
     Args:
         tail_cache: `[pages, ring, 128]` f32 rings (`ring_rows`): row `x %
             ring` of a page holds the key of position `x` among the last
-            `ring` positions that a step wrote in that page.
+            `ring` positions that a step wrote in that page. bf16 with an
+            FP8 pool.
         pool_cache: `[pages, page_size // 4, 128]` bf16 pooled keys
-            (dequantized FP8).
+            (dequantized FP8), or an FP8 pool: int8 `[pages, page_size // 4
+            + SCALE_ROWS, 128]` (`SCALE_ROWS`).
         token_keys: `[T, 128]` bf16 normalized token keys.
         seq_lens, block_tables, query_start_loc, distribution: the MLA
             layers' attention metadata.
@@ -502,10 +597,18 @@ def update_pool(
     """
     tokens = token_keys.shape[0]
     num_slots = seq_lens.shape[0]
-    page_size = pool_cache.shape[1] * GROUP
-    if page_size % TILE_TOKENS:
-        raise ValueError(f"page size {page_size} must be a multiple of {TILE_TOKENS}")
-    max_tiles = tokens // TILE_TOKENS + 2 * num_slots
+    fp8 = pool_cache.dtype == jnp.int8
+    if fp8 != (tail_cache.dtype == jnp.bfloat16):
+        raise ValueError("an FP8 pool takes bf16 rings, a bf16 pool f32 rings")
+    groups_per_page = pool_groups(pool_cache.shape[1], pool_cache.dtype.itemsize)
+    page_size = groups_per_page * GROUP
+    tile_groups = FP8_TILE_GROUPS if fp8 else TILE_GROUPS
+    tile_tokens = tile_groups * GROUP
+    tiles_per_step = FP8_TILES_PER_STEP if fp8 else TILES_PER_STEP
+    if page_size % tile_tokens:
+        raise ValueError(f"page size {page_size} must be a multiple of {tile_tokens}")
+    max_tiles = tokens // tile_tokens + 2 * num_slots
+    max_pages = tokens // page_size + 2 * num_slots
     for stack, entry in ((key_value, (DIM, DIM)), (key_gate, (DIM, DIM))):
         assert stack.shape[1:] == entry, stack.shape
     assert ape.shape[1:] == (GROUP, DIM) and key_norm.shape[1] == DIM
@@ -531,19 +634,30 @@ def update_pool(
     # matmul. Each tile of the pool is read and written back, each
     # request's tail rows too.
     requests = min(num_slots, tokens)
-    tiles = tokens // TILE_TOKENS + requests
-    rows, groups = tiles * TILE_TOKENS, tiles * TILE_GROUPS
+    tiles = tokens // tile_tokens + requests
+    rows, groups = tiles * tile_tokens, tiles * tile_groups
+    # FP8: and each page's scale tile.
+    scale_bytes = 2 * requests * SCALE_ROWS * DIM if fp8 else 0
     cost = estimate(
         flops=4 * rows * DIM * DIM + 2 * groups * DIM * DIM,
         transcendentals=rows * DIM + groups * (2 * DIM + 1),
         bytes_accessed=nbytes(*meta, token_keys, inv_freq, signs)
         + sum(entries)
         + row_block_bytes(key_norm.astype(jnp.float32))
-        + 2 * tiles * TILE_GROUPS * DIM * pool_cache.dtype.itemsize
-        + 2 * requests * tail_cache.shape[1] * DIM * tail_cache.dtype.itemsize,
+        + 2 * tiles * tile_groups * DIM * pool_cache.dtype.itemsize
+        + 2 * requests * tail_cache.shape[1] * DIM * tail_cache.dtype.itemsize
+        + scale_bytes,
+    )
+    fp8_scratch = (
+        [
+            pltpu.VMEM((max_pages, SCALE_ROWS, DIM), jnp.int8),
+            pltpu.SMEM((1, max_pages), jnp.int32),
+        ]
+        if fp8
+        else []
     )
     return pl.pallas_call(
-        functools.partial(_pool_kernel, eps=eps),
+        functools.partial(_pool_kernel, eps=eps, fp8=fp8),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
             grid=(1,),
@@ -560,15 +674,16 @@ def update_pool(
             ],
             out_specs=[hbm, hbm],
             scratch_shapes=[
-                pltpu.VMEM((tokens + 2 * _PAD, DIM), jnp.float32),
-                pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), jnp.float32),
-                pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), jnp.float32),
-                pltpu.VMEM((max_tiles, TILE_GROUPS, DIM), jnp.bfloat16),
-                pltpu.VMEM((TILES_PER_STEP * TILE_TOKENS, DIM), jnp.float32),
-                pltpu.VMEM((TILES_PER_STEP * TILE_TOKENS, DIM), jnp.float32),
+                pltpu.VMEM((tokens + 2 * tile_tokens, DIM), jnp.float32),
+                pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), tail_cache.dtype),
+                pltpu.VMEM((num_slots, tail_cache.shape[1], DIM), tail_cache.dtype),
+                pltpu.VMEM((max_tiles, tile_groups, DIM), pool_cache.dtype),
+                pltpu.VMEM((tiles_per_step * tile_tokens, DIM), jnp.float32),
+                pltpu.VMEM((tiles_per_step * tile_tokens, DIM), jnp.float32),
                 pltpu.SMEM((6, num_slots), jnp.int32),
-                pltpu.SMEM((5, max_tiles), jnp.int32),
-                pltpu.SemaphoreType.DMA((4,)),
+                pltpu.SMEM((6 if fp8 else 5, max_tiles), jnp.int32),
+                pltpu.SemaphoreType.DMA((6 if fp8 else 4,)),
+                *fp8_scratch,
             ],
         ),
         # The caches stay in HBM: XLA would otherwise copy the whole caches
@@ -763,7 +878,7 @@ def _select_kernel(
     head_weights_ref,  # [T, H] bf16 or f32 (VMEM)
     inv_ref,  # [1, 128]
     signs_ref,  # [128, 128] bf16
-    pool_hbm,  # [pages, page_size // 4, 128] bf16
+    pool_hbm,  # [pages, page_size // 4, 128] bf16, or an FP8 pool's int8 pages
     *refs,
     mode: str,
     rows: int,
@@ -805,13 +920,16 @@ def _select_kernel(
         q_buf,  # [rows, H, 128] bf16
         q8_buf,  # [rows * H, 128] bf16
         w_buf,  # [rows * H, 1] f32
-        key_buf,  # [NBUF, groups_per_page, 128] bf16
+        key_buf,  # [NBUF, pages * groups_per_page, 128], as the pool
         scores,  # [rows, G] f32
         out_buf,  # [rows, 1, W] int32
         items,  # SMEM [2, max_items]: score row, page index within the request
         sems,  # DMA [2 + NBUF]
         weights_ref,  # [T + pad, H] f32: the head weights, zeros past T
-    ) = refs
+    ) = refs[:10]
+    # An FP8 pool: [NBUF, pages * SCALE_ROWS, 128] int8, the pages' scale tiles.
+    fp8 = pool_hbm.dtype == jnp.int8
+    scale_buf = refs[10] if fp8 else None
     num_tokens = head_weights_ref.shape[0]
 
     # Blocks read up to `pad` rows past the last token. The prefill grid
@@ -826,7 +944,7 @@ def _select_kernel(
 
     num_slots = seq_lens_ref.shape[0]
     pages_per_seq = tables_ref.shape[0] // num_slots
-    groups_per_page = pool_hbm.shape[1]
+    groups_per_page = pool_groups(pool_hbm.shape[1], pool_hbm.dtype.itemsize)
     heads = q_hbm.shape[1]
     num_bufs = key_buf.shape[0]
     gpp = groups_per_page
@@ -891,26 +1009,40 @@ def _select_kernel(
         request `req_of(k)` (those past its last scored page read the last
         one again)."""
 
+        def page_copies(page, slot, p):
+            """Page `page` into item slot `slot` as its page `p`."""
+            sem = sems.at[2 + slot]
+            if not fp8:
+                dst = (
+                    key_buf.at[slot]
+                    if per_item == 1
+                    else key_buf.at[slot, pl.ds(p * gpp, gpp)]
+                )
+                return [pltpu.make_async_copy(pool_hbm.at[page], dst, sem)]
+            assert scale_buf is not None
+            return [
+                pltpu.make_async_copy(
+                    pool_hbm.at[page, pl.ds(0, gpp)],
+                    key_buf.at[slot, pl.ds(p * gpp, gpp)],
+                    sem,
+                ),
+                pltpu.make_async_copy(
+                    pool_hbm.at[page, pl.ds(gpp, SCALE_ROWS)],
+                    scale_buf.at[slot, pl.ds(p * SCALE_ROWS, SCALE_ROWS)],
+                    sem,
+                ),
+            ]
+
         def copies(k, slot):
             if per_item == 1:
                 page = tables_ref[req_of(k) * pages_per_seq + items[1, k]]
-                return [
-                    pltpu.make_async_copy(
-                        pool_hbm.at[page], key_buf.at[slot], sems.at[2 + slot]
-                    )
-                ]
+                return page_copies(page, slot, 0)
             req = req_of(k)
             last = div(div(seq_lens_ref[req] - 1, GROUP) + gpp - 1, gpp) - 1
             out = []
             for p in range(per_item):
                 j = jnp.minimum(items[1, k] + p, jnp.maximum(last, 0))
-                out.append(
-                    pltpu.make_async_copy(
-                        pool_hbm.at[tables_ref[req * pages_per_seq + j]],
-                        key_buf.at[slot, pl.ds(p * gpp, gpp)],
-                        sems.at[2 + slot],
-                    )
-                )
+                out += page_copies(tables_ref[req * pages_per_seq + j], slot, p)
             return out
 
         def start(k, carry):
@@ -955,7 +1087,25 @@ def _select_kernel(
         cp.wait()
 
     def keys_t(slot):
-        return key_buf[slot]
+        if not fp8:
+            return key_buf[slot]
+        e4m3 = lax.bitcast_convert_type(key_buf[slot], jnp.float8_e4m3fn)
+        return e4m3.astype(jnp.bfloat16)
+
+    def scaled(s, slot, num_pages=1):
+        """FP8: `[r, num_pages * gpp]` group scores of the item in `slot`
+        times each group's power-of-two scale. Every term of a group's score
+        carries that factor: `sum_h w_h * relu(q_h . (s k))` with `s` a power
+        of two is `s` times the sum over the e4m3 key `k`, bit for bit."""
+        if not fp8:
+            return s
+        assert scale_buf is not None
+        parts = []
+        for p in range(num_pages):
+            tile = scale_buf[slot, pl.ds(p * SCALE_ROWS, SCALE_ROWS)]
+            stored = tile.astype(jnp.int32)
+            parts += [stored[r : r + 1] for r in range(gpp // DIM)]
+        return s * _byte_scales(jnp.concatenate(parts, axis=1))
 
     if decode:
         n = end_req - first_req
@@ -1016,7 +1166,7 @@ def _select_kernel(
                 window = (pl.ds(base, DECODE_ROWS), pl.ds(col, groups_per_page))
                 scores[window] = jnp.where(
                     tile_row == mod(r, DECODE_ROWS),
-                    jnp.sum(s, axis=0, keepdims=True),
+                    scaled(jnp.sum(s, axis=0, keepdims=True), slot),
                     scores[window],
                 )
 
@@ -1115,7 +1265,7 @@ def _select_kernel(
                 )
                 s = jnp.maximum(s, 0.0) * w_buf[pl.ds(at, win_sub), :]
                 width = pages * groups_per_page
-                s = jnp.sum(s.reshape(win, heads, width), axis=1)
+                s = scaled(jnp.sum(s.reshape(win, heads, width), axis=1), slot, pages)
                 col = pl.multiple_of(items[1, k] * groups_per_page, groups_per_page)
                 row = pl.multiple_of(i * win, DECODE_ROWS)
                 scores[pl.ds(row, win), pl.ds(col, width)] = s
@@ -1214,6 +1364,7 @@ def _select_kernel(
                     )
                     s = jnp.maximum(s, 0.0) * w_buf[...]
                     s = jnp.sum(s.reshape(rows, heads, groups_per_page), axis=1)
+                    s = scaled(s, slot)
                     col = pl.multiple_of(k * groups_per_page, groups_per_page)
                     scores[:, pl.ds(col, groups_per_page)] = s
 
@@ -1378,8 +1529,8 @@ def select_groups(
     Args:
         query: `[T, H, 128]` bf16 `query_projection(q_c)`.
         head_weights: `[T, H]` `head_weight_projection(hidden)`.
-        pool_cache: `[pages, page_size // 4, 128]` bf16, this step's groups
-            already pooled (`update_pool`).
+        pool_cache: `[pages, page_size // 4, 128]` bf16, or an FP8 pool
+            (`update_pool`), this step's groups already pooled.
         seq_lens, block_tables, query_start_loc, distribution: the MLA
             layers' attention metadata.
         theta: RoPE base.
@@ -1424,7 +1575,8 @@ def select_groups(
     tokens, heads, _ = query.shape
     num_slots = seq_lens.shape[0]
     pages_per_seq = block_tables.shape[0] // num_slots
-    groups_per_page = pool_cache.shape[1]
+    fp8 = pool_cache.dtype == jnp.int8
+    groups_per_page = pool_groups(pool_cache.shape[1], pool_cache.dtype.itemsize)
     if groups_per_page % 128:
         raise ValueError(
             f"page size {groups_per_page * GROUP} must be a multiple of 512"
@@ -1484,10 +1636,11 @@ def select_groups(
         through the Hadamard matmul."""
         per_query = heads * (2 * DIM * DIM + num_groups * (2 * DIM + 3))
         row_bytes = nbytes(query, head_weights) // tokens + width * 4  # and words
+        page_bytes = nbytes(pool_cache) // pool_cache.shape[0]
         return estimate(
             flops=queries * per_query,
             transcendentals=queries * heads * 2 * DIM,
-            bytes_accessed=pool_reads * num_groups * DIM * pool_cache.dtype.itemsize
+            bytes_accessed=pool_reads * pages_per_seq * page_bytes
             + queries * row_bytes
             + nbytes(seq_lens, block_tables, query_start_loc, *common[:2]),
         )
@@ -1611,13 +1764,28 @@ def select_groups(
                             (item_pages if mode == "verify" else 1) * groups_per_page,
                             DIM,
                         ),
-                        jnp.bfloat16,
+                        pool_cache.dtype,
                     ),
                     pltpu.VMEM((rows, columns), jnp.float32),
                     pltpu.VMEM((rows, 1, width), jnp.int32),
                     pltpu.SMEM((2, max_items), jnp.int32),
                     pltpu.SemaphoreType.DMA((2 + num_bufs,)),
                     pltpu.VMEM((tokens + pad, heads), jnp.float32),
+                    *(
+                        [
+                            pltpu.VMEM(
+                                (
+                                    num_bufs,
+                                    (item_pages if mode == "verify" else 1)
+                                    * SCALE_ROWS,
+                                    DIM,
+                                ),
+                                jnp.int8,
+                            )
+                        ]
+                        if fp8
+                        else []
+                    ),
                 ],
             ),
             out_shape=out_shape,

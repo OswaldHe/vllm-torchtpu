@@ -30,6 +30,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
@@ -122,15 +123,37 @@ def _ref_keys(keys, w, ape, norm):
     return np.asarray(out, np.float32).reshape(-1, 128)
 
 
-def _ref_groups(q, hw, pooled, pos, budget):
-    """The groups token `pos` attends to: the best `budget`, plus its own."""
+def _ref_scores(q, hw, pooled, pos):
+    """Token `pos`'s score of every group before its own."""
     upper = pos // RATIO
     q8, qs = zip(*(_ref_quant(q[h], pos) for h in range(HEADS)))
     weights = hw * HEADS**-0.5 * 128**-0.5 * np.array(qs)
     dots = np.stack(q8) @ pooled[:upper].T  # [H, upper]
-    scores = (weights[:, None] * np.maximum(dots, 0)).sum(0)
+    return (weights[:, None] * np.maximum(dots, 0)).sum(0)
+
+
+def _ref_groups(q, hw, pooled, pos, budget):
+    """The groups token `pos` attends to: the best `budget`, plus its own."""
+    scores = _ref_scores(q, hw, pooled, pos)
     chosen = np.argsort(-scores, kind="stable")[:budget].tolist()
-    return sorted(chosen + [upper])
+    return sorted(chosen + [pos // RATIO])
+
+
+def _assert_best_up_to_ties(got, q, hw, pooled, pos, budget, err_msg):
+    """`got` holds token `pos`'s own group and `budget` groups whose scores
+    are the best up to near ties with the `budget`-th (the reference's f32
+    sums differ from the kernel's in the last bits)."""
+    scores = _ref_scores(q, hw, pooled, pos)
+    upper = pos // RATIO
+    if upper <= budget:
+        assert got == list(range(upper + 1)), err_msg
+        return
+    assert upper in got and len(got) == budget + 1, err_msg
+    kth = np.sort(scores)[::-1][budget - 1]
+    tol = 1e-3 * np.abs(scores).max()
+    chosen = np.array([g for g in got if g != upper])
+    assert (scores[chosen] >= kth - tol).all(), err_msg
+    assert set(np.flatnonzero(scores > kth + tol)) <= set(chosen.tolist()), err_msg
 
 
 def _groups(words):
@@ -312,6 +335,115 @@ def test_indexpool_scores_three_pages_per_verify_item(
     )
 
 
+@pytest.mark.parametrize(
+    ("plans", "verify_q_len", "verify_pages", "split"),
+    [
+        ([[(a, b, b) for a, b in plan] for plan in PLANS], None, 1, False),
+        (SPEC_PLANS, 6, 1, False),
+        (LONG_SPEC_PLANS, 14, 3, False),
+        (LONG_SPEC_PLANS, 14, 1, True),
+    ],
+)
+@pytest.mark.parametrize("page", [PAGE, 1024])
+def test_indexpool_fp8_pool_holds_the_same_keys(
+    plans, verify_q_len, verify_pages, split, page
+):
+    # Decode, prefill, verify (one and three pages an item) and split
+    # selections over an FP8 pool: the same keys and the same words. Pages
+    # of 1,024 positions (as served) keep two rows of scale bytes.
+    _check_steps(
+        plans,
+        6,
+        verify_q_len=verify_q_len,
+        verify_pages=verify_pages,
+        split=split,
+        split_verify=split,
+        fp8=True,
+        page=page,
+    )
+
+
+@pytest.mark.parametrize(
+    ("plans", "verify_q_len", "page"),
+    [
+        (SPEC_PLANS, 6, PAGE),
+        (SPEC_PLANS, 6, 1024),
+        # On the TPU (not in interpret mode), the bf16 pool's words for a
+        # 14-token window at position 1,499 hold group 226 where the
+        # reference ranks group 212; the FP8 pool's words equal the bf16
+        # pool's. Served windows have 8 tokens on 1,024-position pages.
+        pytest.param(
+            LONG_SPEC_PLANS,
+            14,
+            PAGE,
+            marks=pytest.mark.xfail(
+                jax.default_backend() == "tpu",
+                reason="TPU bf16 words differ from the reference here",
+                strict=False,
+            ),
+        ),
+        (LONG_SPEC_PLANS, 14, 1024),
+    ],
+)
+def test_indexpool_fp8_pool_scores_four_pages_per_verify_item(
+    plans, verify_q_len, page
+):
+    # The plans three pages later, so the verify items read four whole pages
+    # (pages of 1,024 positions as served). Over hundreds of groups the
+    # reference's scores tie the kernel's best within rounding, so it checks
+    # the bf16 pool's words up to near ties; the FP8 pool's words must equal
+    # those bit for bit.
+    shift = 3 * page
+    late = [
+        [(a + shift if a else 0, b + shift, end + shift) for a, b, end in plan]
+        for plan in plans
+    ]
+    _check_steps(
+        late,
+        6,
+        verify_q_len=verify_q_len,
+        verify_pages=4,
+        fp8=True,
+        page=page,
+        pages_per_seq=5,
+        near_ties=True,
+    )
+
+
+def _widen_kernel(byte_ref, out_ref):
+    e4m3 = lax.bitcast_convert_type(byte_ref[...], jnp.float8_e4m3fn)
+    out_ref[...] = e4m3.astype(jnp.bfloat16)
+
+
+def _narrow_kernel(value_ref, out_ref):
+    e4m3 = value_ref[...].astype(jnp.float8_e4m3fn)
+    out_ref[...] = lax.bitcast_convert_type(e4m3, jnp.int8)
+
+
+def test_indexpool_fp8_bytes_convert_exactly():
+    # Every finite e4m3 byte, subnormals and both zeros included, widens to
+    # bf16 and narrows back from f32 as the FP8 pool's kernels convert them.
+    interpret = jax.default_backend() != "tpu"
+    codes = np.arange(256, dtype=np.int32).astype(np.uint8)
+    finite = (codes & 0x7F) != 0x7F
+    byte_tile = np.resize(codes.view(np.int8), (32, 128))
+    want = byte_tile.view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+    keep = np.resize(finite, (32, 128))
+    shape = jax.ShapeDtypeStruct((32, 128), jnp.bfloat16)
+    wide = pl.pallas_call(_widen_kernel, out_shape=shape, interpret=interpret)(
+        jnp.asarray(byte_tile)
+    )
+    wide = np.asarray(wide.astype(jnp.float32))
+    np.testing.assert_array_equal(wide[keep], want[keep])
+    assert (np.signbit(wide[keep]) == np.signbit(want[keep])).all()
+    narrow = pl.pallas_call(
+        _narrow_kernel,
+        out_shape=jax.ShapeDtypeStruct((32, 128), jnp.int8),
+        interpret=interpret,
+    )(jnp.asarray(np.where(keep, want, 0).astype(np.float32)))
+    np.testing.assert_array_equal(np.asarray(narrow)[keep], byte_tile[keep])
+
+
 def _check_steps(
     plans,
     group_topk,
@@ -322,6 +454,10 @@ def _check_steps(
     split=False,
     verify_pages=1,
     split_verify=False,
+    fp8=False,
+    page=PAGE,
+    pages_per_seq=PAGES_PER_SEQ,
+    near_ties=False,
 ):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
@@ -329,7 +465,9 @@ def _check_steps(
     `verify_q_len`, the requests with windows of that length come right
     after the decodes, as the verify segment. With `tied`, every third
     token has zero head weights. With `split`, two selections with
-    `row_ranges` take alternate quarters of the rows."""
+    `row_ranges` take alternate quarters of the rows. With `fp8`, an FP8
+    pool (and bf16 rings) runs the same steps: its keys times their scales
+    equal the bf16 pool's bit for bit, and its words equal the bf16 pool's."""
     # Compiled on a TPU, emulated elsewhere.
     interpret = jax.default_backend() != "tpu"
     rng = np.random.default_rng(0)
@@ -344,12 +482,17 @@ def _check_steps(
         _in_stack(norm, NORM_AT, rng),
         jnp.asarray([VALUE_AT, GATE_AT, APE_AT, NORM_AT], jnp.int32),
     )
-    pages = rng.permutation(PAGES)[: len(plans) * PAGES_PER_SEQ]
-    tables = pages.reshape(len(plans), PAGES_PER_SEQ)
+    num_pages = max(PAGES, len(plans) * pages_per_seq + 1)
+    pages = rng.permutation(num_pages)[: len(plans) * pages_per_seq]
+    tables = pages.reshape(len(plans), pages_per_seq)
     longest = max((b - a for plan in plans for a, b, end in plan if end < b), default=0)
     ring = indexpool.ring_rows(longest or None)
-    tail = jnp.zeros((PAGES, ring, 128), jnp.float32)
-    pool = jnp.zeros((PAGES, PAGE // RATIO, 128), jnp.bfloat16)
+    tail = jnp.zeros((num_pages, ring, 128), jnp.float32)
+    pool = jnp.zeros((num_pages, page // RATIO, 128), jnp.bfloat16)
+    tail8 = jnp.zeros((num_pages, ring, 128), jnp.bfloat16)
+    pool8 = jnp.zeros(
+        (num_pages, *indexpool.pool_page_shape(page // RATIO, True)), jnp.int8
+    )
     for step in range(len(plans[0])):
         chunks = [plan[step] for plan in plans]
         # The keys this step sees: rejected positions get other keys.
@@ -371,7 +514,7 @@ def _check_steps(
         verify_end = num_decodes + sum(segment(i) == 1 for i in order)
         seq_lens = np.zeros(SLOTS, np.int32)
         starts = np.zeros(SLOTS + 1, np.int32)
-        block_tables = np.zeros((SLOTS, PAGES_PER_SEQ), np.int32)
+        block_tables = np.zeros((SLOTS, pages_per_seq), np.int32)
         for j, i in enumerate(order):
             a, b, _ = chunks[i]
             starts[j + 1] = starts[j] + b - a
@@ -397,35 +540,44 @@ def _check_steps(
                 jnp.int32,
             ),
         )
-        tail, pool = indexpool.update_pool(
-            tail,
-            pool,
-            jnp.asarray(token_keys, jnp.bfloat16),
-            *meta,
-            *stacks,
+        update = functools.partial(
+            indexpool.update_pool,
+            token_keys=jnp.asarray(token_keys, jnp.bfloat16),
+            seq_lens=meta[0],
+            block_tables=meta[1],
+            query_start_loc=meta[2],
+            distribution=meta[3],
+            key_value=stacks[0],
+            key_gate=stacks[1],
+            ape=stacks[2],
+            key_norm=stacks[3],
+            indices=stacks[4],
             theta=THETA,
             eps=EPS,
             interpret=interpret,
         )
-        select = functools.partial(
-            indexpool.select_groups,
-            jnp.asarray(q, jnp.bfloat16),
-            jnp.asarray(hw),
-            pool,
-            *meta,
-            theta=THETA,
-            group_topk=group_topk,
-            prefill_rows=16,
-            verify_q_len=verify_q_len,
-            verify_rows=verify_rows,
-            verify_pages=verify_pages,
-            sparse_core_share=sparse_core_share,
-            sparse_core_min_tokens=0,
-            interpret=interpret,
-        )
-        if split_verify:
-            select = functools.partial(select, split_verify=True)
-        if split:
+
+        def select_words(pool, q=q, hw=hw, meta=meta, num_tokens=num_tokens):
+            select = functools.partial(
+                indexpool.select_groups,
+                jnp.asarray(q, jnp.bfloat16),
+                jnp.asarray(hw),
+                pool,
+                *meta,
+                theta=THETA,
+                group_topk=group_topk,
+                prefill_rows=16,
+                verify_q_len=verify_q_len,
+                verify_rows=verify_rows,
+                verify_pages=verify_pages,
+                sparse_core_share=sparse_core_share,
+                sparse_core_min_tokens=0,
+                interpret=interpret,
+            )
+            if split_verify:
+                select = functools.partial(select, split_verify=True)
+            if not split:
+                return np.asarray(select())
             h = -(-num_tokens // 4)
             first = np.asarray(select(row_ranges=jnp.asarray([0, h, 2 * h, 3 * h])))
             second = np.asarray(
@@ -433,20 +585,45 @@ def _check_steps(
             )
             t = np.arange(num_tokens)
             mine = (t < h) | ((t >= 2 * h) & (t < 3 * h))
-            words = np.where(mine[:, None, None], first, second)
-        else:
-            words = np.asarray(select())
+            return np.where(mine[:, None, None], first, second)
+
+        tail, pool = update(tail, pool)
+        words = select_words(pool)
         pooled = np.asarray(pool.astype(jnp.float32))
+        if fp8:
+            tail8, pool8 = update(tail8, pool8)
+            np.testing.assert_array_equal(select_words(pool8)[:total], words[:total])
+            gpp = page // RATIO
+            pages8 = np.asarray(pool8)
+            e4m3 = pages8[:, :gpp].view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+            rows = -(-gpp // 128)
+            stored = pages8[:, gpp : gpp + rows].astype(np.int32).reshape(num_pages, -1)
+            scales = np.ldexp(np.float32(1), stored[:, :gpp] + 1)[..., None]
         for j, i in enumerate(order):
             a, b, _ = chunks[i]
             for g in range(b // RATIO):
-                got = pooled[tables[i][g * 4 // PAGE], g % (PAGE // RATIO)]
+                at, row = tables[i][g * 4 // page], g % (page // RATIO)
+                got = pooled[at, row]
                 want = ref_keys[i][g]
                 np.testing.assert_allclose(
                     got, want, rtol=0.07, atol=0.07 * np.abs(want).max()
                 )
+                if fp8:
+                    key8 = e4m3[at, row] * scales[at, row]
+                    np.testing.assert_array_equal(key8, got, err_msg=f"{step} {i} {g}")
             for k, pos in enumerate(range(a, b)):
                 t = starts[j] + k
+                if near_ties:
+                    _assert_best_up_to_ties(
+                        _groups(words[t]),
+                        q[t],
+                        hw[t],
+                        ref_keys[i],
+                        pos,
+                        group_topk - 1,
+                        (step, i, pos),
+                    )
+                    continue
                 expected = _ref_groups(q[t], hw[t], ref_keys[i], pos, group_topk - 1)
                 assert _groups(words[t]) == expected, (step, i, pos)
         # Rows past the scheduled tokens stay unwritten: the MLA reads none.

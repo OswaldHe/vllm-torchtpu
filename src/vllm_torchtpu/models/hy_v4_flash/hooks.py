@@ -46,14 +46,18 @@ logger = init_logger(__name__)
 
 def indexpool_bytes_per_block(block_size: int, ratio: int, vllm_config: Any) -> int:
     """HBM bytes the IndexPool caches of one DSA layer take per KV block:
-    one bf16 pooled key per group plus the f32 ring of keys."""
+    one bf16 pooled key per group plus the f32 ring of keys, or with
+    TPU_HY4_INDEXPOOL_FP8 the FP8 pool page and the bf16 ring."""
     from vllm_torchtpu.kernels.hy_v4_flash import indexpool
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (  # noqa: E501
         static_verify_q_len,
     )
 
-    pool = block_size // ratio * indexpool.DIM * 2
     ring = indexpool.ring_rows(static_verify_q_len(vllm_config))
+    if envs.TPU_HY4_INDEXPOOL_FP8:
+        rows, lanes = indexpool.pool_page_shape(block_size // ratio, True)
+        return rows * lanes + ring * indexpool.DIM * 2
+    pool = block_size // ratio * indexpool.DIM * 2
     return pool + ring * indexpool.DIM * 4
 
 
