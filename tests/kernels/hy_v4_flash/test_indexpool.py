@@ -376,8 +376,10 @@ def test_indexpool_fp8_pool_holds_the_same_keys(
             LONG_SPEC_PLANS,
             14,
             PAGE,
+            # A string condition: pytest evaluates it at setup, after
+            # collection, which must not start a JAX backend.
             marks=pytest.mark.xfail(
-                jax.default_backend() == "tpu",
+                "jax.default_backend() == 'tpu'",
                 reason="TPU bf16 words differ from the reference here",
                 strict=False,
             ),
