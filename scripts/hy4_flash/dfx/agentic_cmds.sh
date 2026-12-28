@@ -31,5 +31,5 @@ if [ -z "$SKIP_CHECK" ]; then
 fi
 for c in $CONCS; do
   "${P[@]}" $RESET $REPLAY_ARGS --concurrency $c --duration ${DUR:-600} --out $R/c$c.json > $R/c$c.log 2>&1
-  echo "$(date +%H:%M) $TAG c$c: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in ('completed','failed','median_ttft_ms','median_tpot_ms','output_throughput','total_token_throughput','prefix_cache_hit_rate','external_hit_rate')})" $R/c$c.json 2>&1)" >> $RUN/agentic.log
+  echo "$(date +%H:%M) $TAG c$c: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in ('completed','failed','median_ttft_ms','median_tpot_ms','output_throughput','total_token_throughput','prefix_cache_hit_rate','external_hit_rate','first_turns_unwarmed','first_turns_missed') if k in d})" $R/c$c.json 2>&1)" >> $RUN/agentic.log
 done

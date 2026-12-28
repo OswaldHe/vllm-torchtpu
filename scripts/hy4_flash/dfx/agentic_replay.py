@@ -208,6 +208,15 @@ def summarize(args, recs, before, after, wall):
         "max_context": args.max_context, "seed": args.seed,
         "warm_start": getattr(args, "warm_start", 0),
         "own_replies": getattr(args, "own_replies", False),
+        "warm_new_tokens": getattr(args, "warm_new_tokens", 0),
+        # Sessions' first turns: those past the warmed sessions, and warmed
+        # ones with at least 2,048 stored tokens that found less than half of
+        # them (the KV connector's store evicted them).
+        "first_turns": len([r for r in ok if "warm_held" in r]),
+        "first_turns_unwarmed": sum(1 for r in ok if "warm_held" in r
+                                    and r["session"] >= getattr(args, "warm_start", 0)),
+        "first_turns_missed": sum(1 for r in ok if r.get("warm_held", 0) >= 2048
+                                  and (r["cached_tokens"] or 0) < r["warm_held"] // 2),
     }
 
 
@@ -310,6 +319,7 @@ def warm(args, sessions, pool, log):
         t.start()
     for t in threads:
         t.join()
+    args.warm_new_tokens = done[1]
     print(f"warmed {done[0]} histories ({done[1]:,} new tokens) in "
           f"{time.perf_counter() - t0:.0f} s", flush=True)
     time.sleep(10)
@@ -326,9 +336,13 @@ def sweep(args, sessions, pool, log):
     def lane(i):
         while time.perf_counter() < stop_at:
             with lock:
-                trace, turns, start, round_ = starts[nxt[0]]
+                session = nxt[0]
+                trace, turns, start, round_ = starts[session]
                 nxt[0] += 1
                 args.sessions_started += 1
+            # The history the warm-up stored for this session's first turn.
+            held = (warm_prompt(pool, trace, turns, start, round_) or []
+                    if session < args.warm_start else [])
             sent = []
             for k in range(start, len(turns)):
                 if time.perf_counter() >= stop_at:
@@ -338,8 +352,10 @@ def sweep(args, sessions, pool, log):
                 if args.own_replies:
                     prompt = own_reply_prompt(prompt, hash_ids, sent)
                 max_tokens = max(1, min(out, args.max_context - len(prompt)))
-                rec = stream(args.url, args.model, prompt, max_tokens, log,
-                             {"lane": i, "trace": trace, "turn": k, "pass": round_},
+                meta = {"lane": i, "trace": trace, "turn": k, "pass": round_}
+                if k == start:
+                    meta.update(session=session, warm_held=len(held))
+                rec = stream(args.url, args.model, prompt, max_tokens, log, meta,
                              want_ids=args.own_replies)
                 reply = rec.pop("token_ids", None) or []
                 if args.own_replies:
