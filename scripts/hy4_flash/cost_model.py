@@ -53,7 +53,7 @@ import sys
 # USD per chip-hour for TPU v6e (Trillium), read 2026-12-24 from
 # https://cloud.google.com/tpu/pricing (us-east1) and, for Spot, the
 # "Current Spot TPU Pricing" table of https://cloud.google.com/spot-vms/pricing
-# (the page didn't show which region that table is for).
+# (its us-east1 row, rechecked 2026-12-27; us-central1 has the same price).
 CHIP_HOUR = {
     "Spot": 0.573957,
     "3-year": 1.22,
@@ -243,14 +243,16 @@ def main():
     print(
         "| Concurrency | Revenue, list | Revenue, lowest | "
         + " | ".join(f"Margin at list, {k}" for k in cost)
-        + " |"
+        + " | Margin at lowest, Spot |"
     )
-    print("| ---: " * (3 + len(cost)) + "|")
+    print("| ---: " * (4 + len(cost)) + "|")
     for r in rows:
         rl = revenue(r, PRICES["list"], mix)
         rw = revenue(r, PRICES["lowest"], mix)
         margins = " | ".join(f"{rl - c:+.2f}" for c in cost.values())
-        print(f"| {r['conc']} | {rl:.2f} | {rw:.2f} | {margins} |")
+        print(
+            f"| {r['conc']} | {rl:.2f} | {rw:.2f} | {margins} | {rw - cost['Spot']:+.2f} |"
+        )
     best = max(rows, key=lambda x: x["out"])
     rl = revenue(best, PRICES["list"], mix)
     print(
