@@ -2,21 +2,20 @@
 
 This report covers serving Tencent's
 [Hy4-Flash](https://huggingface.co/tencent/Hy4-flash-FP8) with vLLM TPU on
-one Cloud TPU v6e-8 VM (8 Trillium chips). The work ran from 2026-12-18 to
-2026-12-28 on the branch `hy4-flash-v6e`. Every result is measured on that
-VM with `vllm bench serve` or with the replay client in
-`scripts/hy4_flash/`.
+one Cloud TPU v6e-8 VM (8 Trillium chips). The work is on the branch
+`hy4-flash-v6e`. Every result is measured on that VM with
+`vllm bench serve` or with the replay client in `scripts/hy4_flash/`.
 
 ## Summary
 
 - At concurrency 1, interactivity is 647 to 826 tok/s per user for inputs
-  of 1k to 32k tokens and outputs of 1,024 tokens. The baseline build of
-  Dec 18 had an interactivity of 73 tok/s per user on 1k-token inputs.
+  of 1k to 32k tokens and outputs of 1,024 tokens. The baseline build had
+  an interactivity of 73 tok/s per user on 1k-token inputs.
 - The final configuration reaches its peak output throughput of 9,843
   tok/s at concurrency 256, where each user still receives 137 tok/s. With
   five draft tokens per step in place of seven, the server reaches 10,060
   output tok/s at concurrency 128.
-- From the baseline build through the build of Dec 21, accuracy is 82.9 to
+- On the builds evaluated in full, accuracy is 82.9 to
   83.4 % on MMLU-Pro. It is 96.8 to 96.9 % on ARC-Challenge and 80.3 to
   81.7 % on U-MATH. Later builds were checked with ARC-Challenge and with a
   paired comparison on 2,000 MMLU-Pro questions.
@@ -29,7 +28,7 @@ VM with `vllm bench serve` or with the replay client in
   the tokens per step by 15 to 31 % against the checkpoint's drafter,
   across seven task prompt sets at concurrency 1. They
   cut TPOT at concurrency 1 by 3.7 to 16.3 % with identical greedy outputs
-  on all 280 test prompts (commit `e3af5ecc`, Dec 24).
+  on all 280 test prompts.
 - A server on a 3-year commitment costs $9.76 per hour. At OpenRouter's list
   price for Hy4-Flash, it earns $0.64 per hour more than it costs at
   concurrency 64 and $2.68 per hour more at concurrency 256, on the 1k / 1k
@@ -47,9 +46,9 @@ input tokens and 1,024 output tokens per request. Each line is one build,
 and each marker is one concurrency. Gray labels give the lowest and the
 highest concurrency of a line, in requests. Black labels give the
 concurrency, the output throughput and the interactivity of five points of
-the final configuration (the blue line). The y axis is a log scale. The two
-builds of Dec 18 and Dec 19 ran random prompts, and the other three ran
-sonnet prompts. Without speculative decoding the prompt text doesn't change
+the final configuration (the blue line). The y axis is a log scale. The
+baseline build and the Pallas build ran random prompts, and the other three
+ran sonnet prompts. Without speculative decoding the prompt text doesn't change
 the throughput.*
 
 ### Terms
@@ -67,14 +66,15 @@ the throughput.*
 | Interactivity (tok/s per user) | 1,000 / median TPOT in ms: the rate at which one user receives output tokens |
 | Output throughput (tok/s) | All output tokens of a run divided by its duration, for the whole 8-chip server. At concurrency 1 it is usually below the interactivity, because it counts the time to first token and follows the mean TPOT |
 | Total throughput (tok/s) | Input tokens plus output tokens of a run divided by its duration, for the whole server |
-| Baseline build | Commit `7fd6ddda` of Dec 18: the first build that generated correct text, before any of the optimizations of Section 4 |
-| Final configuration | The serving settings of the final sweep of Dec 26 (Section 7): 7 draft tokens per step with the changes of Section 6. The final build is its code, commit `b2890a2e` |
-| Pallas build | Commit `a88219a5` of Dec 19: the first build in which every block of a decoder layer is a Pallas kernel |
+| Baseline build | The first build that generated correct text, before any of the optimizations of Section 4 |
+| Final configuration | The serving settings of the final sweep (Section 7): 7 draft tokens per step with the changes of Section 6. The final build is its code |
+| Pallas build | The first build in which every block of a decoder layer is a Pallas kernel |
 | Prefill chunk | Up to 1,024 prompt tokens of one request that the server processes in one step |
 | Draft tree | The draft tokens of one step arranged as a tree, the usual name in tree-based speculative decoding. Here the tree is the chain of draft tokens plus one branch, which starts with the drafter's runner-up token at one draft position. The target verifies the whole tree in one step (Section 6) |
 | Tokens per step | The output tokens a request gains in one decode step with speculative decoding: its accepted draft tokens plus one. vLLM reports it as the acceptance length |
 | Sonnet prompts | Slices of vLLM's `sonnet.txt` benchmark text, cut to 1k, 8k, 16k or 32k tokens |
-| Random prompts | Prompts of random tokens from `vllm bench serve`'s `random` dataset. The builds up to Dec 21 were measured with them |
+| Random prompts | Prompts of random tokens from `vllm bench serve`'s `random` dataset. The early builds were measured with them (Appendix H) |
+| Previous sweep | The full concurrency sweep before the final sweep. Appendix H gives its build |
 | Step | One forward pass of the model over every running request. The server batches at most 1,024 tokens in a step |
 | Program | A compiled forward pass for one token count (16, 32, 64, ... 1,024). A step runs the smallest program that fits |
 | TensorCore | The chip's main processor: matrix units (MXU), a vector unit (VPU) and a scratch memory (VMEM) |
@@ -114,7 +114,7 @@ the left: more throughput and less interactivity.
 ### Fixed sequence lengths
 
 The final configuration (Section 7 lists its settings) was measured on one
-server start at commit `b2890a2e` on Dec 26. The 1k / 1k workload ran at
+server start. The 1k / 1k workload ran at
 concurrency 1, 2, 4, 8, 16, 32, 64, 96, 128, 192 and 256. The 8k / 1k,
 16k / 1k and 32k / 1k workloads ran at concurrency 1 to 128.
 
@@ -140,12 +140,12 @@ What the curves show:
 - **Concurrency 1: the highest interactivity.** One request in flight
   receives 647 to 826 output tok/s, depending on the input length. On the
   1k / 1k workload the output throughput is 715 tok/s at concurrency 1. It
-  was 581 tok/s in the sweep of Dec 24, so it rose by 23 %. Two things
+  was 581 tok/s in the previous sweep, so it rose by 23 %. Two things
   changed. First, a decode step now takes 7.20 ms where it took 7.66 ms
   (the mean TPOT times the tokens per step). Second, the drafter averaged
   5.30 tokens per step on this point's 16 prompts, against 4.57 tokens per
-  step on Dec 24. The second change comes from the generated text, which
-  differs between the two builds. Several changes of
+  step in the previous sweep. The second change comes from the generated
+  text, which differs between the two builds. Several changes of
   Section 4 add floating-point terms in another order. A few near-tied
   tokens then differ, and greedy decoding generates another continuation.
   Only the 6 % shorter decode step (7.66 ms to 7.20 ms) carries over to
@@ -175,8 +175,9 @@ What the curves show:
   24,150 tok/s for 8k / 1k at concurrency 96 and 26,211 tok/s for 32k / 1k
   at concurrency 64. That is the prefill
   rate. The server prefills one 1,024-token chunk per step, and such a step
-  takes about 41 ms (1,024 tokens / 25,000 tok/s). On Dec 24 the limit was
-  about 21,500 tok/s. The KV cache holds 260,096 tokens. That is room for
+  takes about 41 ms (1,024 tokens / 25,000 tok/s). In the previous sweep
+  the limit was about 21,500 tok/s. The KV cache holds 260,096 tokens.
+  That is room for
   28 requests of the 8k / 1k workload, 14 requests of 16k / 1k or 7
   requests of 32k / 1k. Further requests wait for cache space. Their TTFT
   grows, and no other metric changes.
@@ -189,7 +190,7 @@ Code traces (`semianalysisai/cc-traces-weka-062126`). The replay uses the 85
 sessions that fit a context of 131,072 tokens. Their mean input is 73,000
 to 83,000 tokens per turn. Each concurrency slot plays one session turn by
 turn without think time, so concurrency N means N sessions in flight. The
-replay ran on the builds of Dec 24 and wasn't repeated on the final build.
+replay ran on builds before the final build and wasn't repeated on it.
 Section 9 gives the revenue of a later replay with 64 sessions in flight.
 
 ![Total throughput against interactivity, Claude Code sessions](../assets/hy4_flash/report/agentic_pareto_total.png)
@@ -202,7 +203,7 @@ Each marker is one concurrency in sessions, and the labels give the
 concurrency at both ends of a line. A filled marker is on the Pareto
 frontier of its line. A hollow marker is a point that another concurrency
 of the same line beats on both axes. The y axis is a log scale and the x
-axis is linear. The replay ran 85 sessions on the builds of Dec 24.
+axis is linear. The replay ran 85 sessions on builds before the final build.
 Appendix G lists the points.*
 
 - Without prefix caching, every turn prefills its whole history. Total
@@ -244,8 +245,7 @@ Each TTFT is the median over the requests of its row. The task prompts and
 the Spec-Bench prompts are far shorter than 1k tokens, so their TTFT is
 below the 41 ms of the 1k sonnet prompts. The sonnet and Spec-Bench rows
 are from the final sweep. The rows marked
-"earlier build" are from the builds of Dec 24 (the task prompts at commit
-`e3af5ecc`) and weren't measured again.
+"earlier build" are from earlier builds and weren't measured again.
 
 The spread comes from the tokens per step. A decode step takes about
 the same time on every workload. It yields 5.9 tokens per step on JSON
@@ -262,34 +262,34 @@ where the prompt text doesn't change the throughput. The x axis lists the
 builds in date order with the change of each build. The orange point is the
 first build with the DFly drafter, on random prompts sampled at temperature
 0.9. Green points are builds with DFly on sonnet prompts with greedy
-decoding. The y axes are linear. The build of Dec 21 has no point, because
+decoding. The y axes are linear. One build has no point, because
 it was measured on other prompts. Appendix H lists every build with its
 commit and its numbers.*
 
 All builds were measured on the 1k / 1k workload. They fall into five
 phases:
 
-1. **Baseline (Dec 18).** The baseline build generated correct text at an
+1. **Baseline.** The baseline build generated correct text at an
    output throughput of 72 tok/s at concurrency 1. Most of its time went to
    operations that the v6e runs slowly: FP8 matmuls and gathers.
-2. **One kernel per block (Dec 19).** Each block of the model became one
+2. **One kernel per block.** Each block of the model became one
    Pallas kernel. Output throughput was 1.7 to 2.0 times higher at
    concurrency 1 to 64, and TTFT was 3.8 to 4.3 times lower.
-3. **No host round trip in the step (Dec 20).** The device stopped waiting
+3. **No host round trip in the step.** The device stopped waiting
    for the host between steps, and collectives moved into the kernels that
    produce their inputs. Output throughput at concurrency 1 rose from 126
    to 220 tok/s.
-4. **Speculative decoding, then a full step (Dec 20 to 24).** The drafter
+4. **Speculative decoding, then a full step.** The drafter
    raised the output throughput at concurrency 1 by 2.7 times, from 221 to
    587 tok/s. The later work raised its tokens per step and cut the time of
-   a full 1,024-token step. Output throughput at concurrency 96 rose on
-   Dec 24 alone from 6,936 tok/s, before that day's first change, to 8,366
-   tok/s in that day's sweep. At concurrency 1 the output throughput fell
-   from 638 tok/s on Dec 23 to 581 tok/s on Dec 24. The iHC streams were
-   split across the chips on Dec 24 (Section 4). That change alters the
+   a full 1,024-token step. Output throughput at concurrency 96 rose from
+   6,936 tok/s to 8,366 tok/s over the last three builds of this phase
+   (Appendix H). At concurrency 1 the output throughput fell from 638
+   tok/s to 581 tok/s over the same builds. One of them split the iHC
+   streams across the chips (Section 4). That change alters the
    text that this point's 16 prompts generate, and the new text yields
    fewer tokens per step.
-5. **Faster kernels for the full step (Dec 25 to 26).** Thirteen commits
+5. **Faster kernels for the full step.** Thirteen commits
    made four kinds of change (Section 4). They merged kernel calls. They
    moved collectives into the kernels around them. They halved the bytes of
    the MoE collectives. They placed the experts by co-activation. A forward
@@ -454,7 +454,8 @@ What the differences mean for this model:
 - **Links.** The v6e's 800 GB/s is the two-way total of a chip's four
   links. NVLink's figure is per GPU, so the figures in that row aren't on
   one basis. On this server, collectives took 22 % of a 1,024-token forward
-  pass at concurrency 96 on Dec 25. They take 15 % in the final build, plus
+  pass at concurrency 96 in an earlier build (the third bar of Figure 22).
+  They take 15 % in the final build, plus
   the reduce-scatter that now runs inside the attention output kernel. Much
   of Section 4 targets them.
 - **Software path.** The model card reports that megakernels, 4-bit
@@ -485,7 +486,7 @@ measured on the served model unless the text says microbenchmark.
 ### One Pallas kernel per block
 
 The baseline build ran IndexPool and the iHC mix as XLA ops and moved MoE
-rows with gathers. The Pallas build (commit `a88219a5`) replaced them with
+rows with gathers. The Pallas build replaced them with
 Pallas kernels. In that build, each block is one kernel that keeps its
 weights in VMEM and writes only its result to HBM:
 
@@ -710,8 +711,8 @@ between them:
   projection and the shared expert then run on each chip's own rows. For
   that, every chip keeps the shared experts' full weights (1.1 GiB). The
   KV cache therefore holds 260,096 tokens instead of 302,080 tokens, both
-  with at most 256 running requests (`--max-num-seqs 256`). The sweep
-  before this change (commit `4b1e5712`) ran with at most 128 running
+  with at most 256 running requests (`--max-num-seqs 256`). The previous
+  sweep ran with at most 128 running
   requests and a KV cache of 303,104 tokens. At concurrency 96, forward
   passes that mix
   decode and prefill rows took 30.5 to 30.9 ms instead of 31.4 to 31.9 ms.
@@ -882,15 +883,15 @@ start.
 SparseCore's scalar subcores issue them. The copies take the same time on
 either processor. On the scalar subcores they run during the two decoder
 layers before the Engram layer. The counter gives the time in µs in which
-the TensorCore isn't computing. The numbers are from the build of Dec 20
-that first included this change.*
+the TensorCore isn't computing. The numbers are from the build that first
+included this change.*
 
 **Four details decide the gain:**
 
 ![TensorCore time on Engram reads for five variants](../assets/hy4_flash/report/engram_wait.png)
 
 *Figure 13. TensorCore time in µs on Engram reads in one 1,024-token prefill
-chunk, for the five variants built on Dec 20. The gray label on the right
+chunk, for five variants of the read. The gray label on the right
 of each bar gives the time in ms of the chunk's forward pass.*
 
 1. **No cost estimate on the call.** With the scheduler flag, XLA reads a
@@ -975,7 +976,7 @@ inputs of 8k tokens and more. In the final build, the 12 selection calls of
 a full 1,024-token step at concurrency 96 take 161 µs on the vector
 subcores, and the TensorCore waits 0.7 µs for all of them (Section 8).
 
-**A second split, between chips.** Since Dec 25 the chips also divide a
+**A second split, between chips.** The chips also divide a
 long prefill's rows among themselves (Section 4). In such a step each
 chip's TensorCore selects only its own eighth of the prefill rows, and the
 SparseCores keep the verify windows' blocks. A 1,024-token prefill chunk at
@@ -991,7 +992,7 @@ of a verify window selects at most 2,048 tokens, and the selections of the
 window's queries together are about 8 blocks' worth of tokens. They are
 scattered over the whole context. At 32k tokens of context, a window
 therefore reads 64 KV blocks to use 8 of them. The call grows with the
-context. The next figures are from the build of Dec 21 (5 draft tokens per
+context. The next figures are from an earlier build (5 draft tokens per
 step), for the attention call of 8 verify windows. The call took 16.6 µs
 per layer at 1k tokens of context, 106.6 µs per layer at 8k tokens and
 about 418 µs per layer at 32k tokens. A step runs 17 such
@@ -1065,8 +1066,8 @@ followed it (green) come back as extra drafts (hatched). Bottom: the search
 runs on one vector subcore of a SparseCore while the TensorCore runs the
 drafter's layers. The x axis is time and isn't to scale.*
 
-The memory helps where the output repeats the prompt. On the build of
-Dec 22, TPOT on HumanEval prompts at concurrency 1 fell 24 to 25 % with
+The memory helps where the output repeats the prompt. On the build that
+added it, TPOT on HumanEval prompts at concurrency 1 fell 24 to 25 % with
 the memory, against 12 % for seven draft tokens alone. On prompts whose
 output doesn't repeat the prompt, the memory raises TPOT by 1 to 2 %, so
 the default configuration leaves it off.
@@ -1094,7 +1095,7 @@ build (Figure 13).*
 | Second compaction run | When the cost model picks it | Inter-token latency -4.2 % at concurrency 8 with 16k input tokens | The second call costs about 13 µs |
 | Token memory | Off by default | TPOT -24 to -25 % on HumanEval prompts at concurrency 1 | TPOT +1 to +2 % on text that doesn't repeat the prompt |
 
-The build of Dec 21 added the selection share and the compaction, together
+One build added the selection share and the compaction, together
 with the int8 head and the row-block changes of Section 4. End to end at
 concurrency 1, its median inter-token latency fell 2.6 % with 1k input
 tokens, 5.3 % with 8k input tokens, 8.1 % with 16k input tokens and 11.8 %
@@ -1210,10 +1211,9 @@ batches 1,024 tokens per step, and a request with `K` draft tokens takes
 `1 + K` of them. With fewer draft tokens, more requests fit in a step and
 the prefill of arriving requests gets more of the step. TTFT then falls
 and the interactivity of each request falls too. The table gives the
-trade on the 1k / 1k workload with sonnet prompts, measured on Dec 25 and
-26 with one server start per draft count. The rows for 7 and 5 draft
-tokens are at commit `5dee8664`, and the rows for 6 draft tokens are at
-commit `170c3bff`.
+trade on the 1k / 1k workload with sonnet prompts, measured with one server
+start per draft count. The rows for 6 draft tokens are from a later build
+than the rows for 7 and 5 draft tokens.
 
 | Draft tokens per step, hidden correction | Concurrency (requests) | TTFT (ms) | Interactivity (tok/s per user) | Output throughput (tok/s) | Tokens per step |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -1284,7 +1284,7 @@ B = requests in the step
 T = expected tokens of the step = sum over requests of (1 + s_1 + ... + s_K)
 ```
 
-The three constants were measured on this server on Dec 22: 50 µs per
+The three constants were measured on this server: 50 µs per
 verified draft token, 5,800 µs for a step and 800 µs more per request in
 the step. The threshold is a survival probability between 0 and 1. It is
 about 0.015 at concurrency 1 on prose. It rises with the number of requests
@@ -1346,7 +1346,7 @@ tree here has one branch:
 - **Exactness.** The chain and the branch are both scored against the
   target's greedy tokens, so the output is the same as without the branch.
 
-The draft tree was measured on the build of Dec 23 at concurrency 1, on
+The draft tree was measured at concurrency 1, on
 short prompt sets. It added 5.0 to 12.4 % tokens per step, and TPOT changed
 by -5.8 to +0.5 % (HumanEval is the one prompt set that got slower). A step
 with the branch took 0.5 to 0.6 ms longer at short contexts. The extra time
@@ -1373,12 +1373,12 @@ in percent. Each panel is one task: Python code instructions, MMLU-Pro
 answers with reasons, XSum summaries, json-mode-eval and creative writing.
 Orange squares are the checkpoint's DFly with 5 draft tokens per step. Blue
 circles are the final drafter configuration with 7 draft tokens per step.
-Both are measured at commit `e3af5ecc`.*
+Both are measured on one build.*
 
 ![Median TPOT per task at concurrency 1, checkpoint drafter and final drafter](../assets/hy4_flash/report/tasks_tpot_c1.png)
 
-*Figure 21. Median TPOT in ms at concurrency 1 for seven tasks, at commit
-`e3af5ecc`. Orange squares are the checkpoint's drafter and blue circles
+*Figure 21. Median TPOT in ms at concurrency 1 for seven tasks, on the
+build of Figure 20. Orange squares are the checkpoint's drafter and blue circles
 are the final drafter configuration. The label of each row gives the final
 drafter's interactivity in tok/s per user, the change of TPOT in percent
 (paired per request) and the tokens per step. No tuning or training used
@@ -1429,13 +1429,14 @@ Appendix C lists the methods that were measured and not used.
 All evaluations use `reasoning_effort=no_think`. Every score is an accuracy
 in percent, from the latest run of that benchmark.
 
-| Benchmark | Questions | Accuracy (%) | Build of the latest run | Model card, Base model (%) |
-| :--- | ---: | ---: | :--- | ---: |
-| MMLU-Pro, 5-shot chain-of-thought prompt (micro / macro average) | 12,032 | 83.1 / 82.6 | `04ac55fd` | 71.1 (one figure on the card) |
-| ARC-Challenge | 1,172 | 97.0 | `5dee8664` | 95.0 |
-| U-MATH, text problems, judged by the served model | 900 | 80.6 | `04ac55fd` | 69.8 |
+| Benchmark | Questions | Accuracy (%) | Model card, Base model (%) |
+| :--- | ---: | ---: | ---: |
+| MMLU-Pro, 5-shot chain-of-thought prompt (micro / macro average) | 12,032 | 83.1 / 82.6 | 71.1 (one figure on the card) |
+| ARC-Challenge | 1,172 | 97.0 | 95.0 |
+| U-MATH, text problems, judged by the served model | 900 | 80.6 | 69.8 |
 
-Four changes after commit `04ac55fd` alter the numerics. Each was checked
+The MMLU-Pro and U-MATH runs are from an earlier build than the
+ARC-Challenge run. Four changes after that build alter the numerics. Each was checked
 on ARC-Challenge and on the first 2,000 MMLU-Pro questions, with the change
 on against the change off. Appendix J has those checks and the scores of
 the earlier builds.
@@ -1448,7 +1449,7 @@ passphrase from 8k tokens back.
 ### Interactivity by task
 
 Figure 21 gives the TPOT and the interactivity at concurrency 1 for seven
-tasks, measured at commit `e3af5ecc`. The tokens per step decide the
+tasks. The tokens per step decide the
 interactivity. JSON output averages 5.9 tokens per step and reaches 943
 tok/s per user. Creative writing (no_robots Generation) averages 2.3 tokens
 per step
@@ -1467,15 +1468,15 @@ Natural chat prompts average fewer tokens per step than the sonnet text:
 
 The answers of the thinking run have very different lengths, and the last
 long answer runs alone. The output throughput at concurrency 8 depends on
-that tail. It was 1,528 tok/s in the final sweep and 1,922 tok/s on Dec 24,
-with an interactivity of 282 and 281 tok/s per user.
+that tail. It was 1,528 tok/s in the final sweep and 1,922 tok/s in the
+previous sweep, with an interactivity of 282 and 281 tok/s per user.
 
 ### Against API providers
 
 OpenRouter publishes each provider's median output throughput per request
 over its last 30 minutes of traffic. For the three fastest providers it
 also charts that median over one week and prints the average. These rows
-were read at 01:04 UTC on 2026-12-27:
+are one reading of that page (Appendix E gives its time):
 
 | Provider | Share of OpenRouter's requests for the model (%) | Median output throughput per request, last 30 minutes (tok/s) | Average of that median over one week (tok/s) | Price per million input tokens / per million output tokens |
 | :--- | ---: | ---: | ---: | ---: |
@@ -1511,9 +1512,8 @@ programs around them. The scripts in
 *Figure 22. Device time in ms of one target forward pass of a 1,024-token
 step at concurrency 96, on one chip (rank 0), by kernel family. The four
 bars are
-the build before the split streams (`32d15cb5`, Dec 24), the build with the
-split streams (`4b1e5712`, Dec 24), the build with routing before the
-all-gather (`c9146ac9`, Dec 25) and the final build (`b2890a2e`, Dec 26).
+the build before the split streams, the build with the split streams, the
+build with routing before the all-gather and the final build.
 Each bar gives the median of the 7 full steps of its capture. The table
 below is the last bar. In the last bar the attention projections include the
 reduce-scatter of the gated output, which the other bars count as a
@@ -1523,15 +1523,15 @@ collective.*
 | :--- | ---: | ---: | :--- |
 | MoE experts | 12.5 | 41 % | 305 µs per MoE layer. Reading 453 MB of expert weights at 1,638 GBps takes 277 µs, so the kernel runs at 91 % of the memory bound |
 | Attention projections | 5.0 | 16 % | The gated output with its reduce-scatter takes 80 µs in a window layer and 66 µs in a sparse layer, which is 3.2 ms per forward pass. The prologue takes 31 µs per layer and the KV write takes 13 µs per layer |
-| Collectives | 4.5 | 15 % | Per layer, 35 µs for the all-gather before attention, 22 µs for the all-gather of latent rows before the experts and 43 µs for the reduce-scatter after the experts, which waits for the slowest chip. The family took 7.6 ms on Dec 25 |
-| Window attention | 3.2 | 10 % | 105 µs per window layer for the verify windows and the prefill rows in one call. The family took 4.4 ms on Dec 25, in two calls per layer |
-| Sparse attention and IndexPool | 2.6 | 9 % | Per sparse layer, 132 µs for the verify windows and 28 µs for the IndexPool update. The update took 68 µs per sparse layer on Dec 25 |
+| Collectives | 4.5 | 15 % | Per layer, 35 µs for the all-gather before attention, 22 µs for the all-gather of latent rows before the experts and 43 µs for the reduce-scatter after the experts, which waits for the slowest chip. The family took 7.6 ms in the third bar |
+| Window attention | 3.2 | 10 % | 105 µs per window layer for the verify windows and the prefill rows in one call. The family took 4.4 ms in the third bar, in two calls per layer |
+| Sparse attention and IndexPool | 2.6 | 9 % | Per sparse layer, 132 µs for the verify windows and 28 µs for the IndexPool update. The update took 68 µs per sparse layer in the third bar |
 | Router and dense MLPs | 1.3 | 4 % | The family took 2.6 ms before routing moved ahead of the all-gather and 1.8 ms after it. The projection to the latent width now runs on each chip's own rows |
 | iHC mix | 0.5 | 2 % | The family took 2.9 ms before the streams were split |
 | Other | 0.9 | 3 % | Includes 0.11 ms of waiting for the first Engram rows and 0.09 ms in which the TensorCore runs nothing |
 
-The forward pass took 34.46 ms in the profile of Dec 25 (the third bar) and
-takes 30.53 ms now. The changes of Dec 25 and 26 therefore cut it by 3.9 ms, or
+The forward pass took 34.46 ms in the third bar and
+takes 30.53 ms now. The changes after that build therefore cut it by 3.9 ms, or
 11 %. The drafter's program adds 2.12 ms per step. Its largest parts are
 0.68 ms of sparse attention and 0.69 ms of collectives.
 
@@ -1542,7 +1542,7 @@ inside the kernels and between the chips:
   for 330 µs and the average chip's kernel for 308 µs. The reduce-scatter
   that follows waits for the slowest chip, so each layer loses 22 µs. Over
   41 MoE layers that is about 0.9 ms of a step. The loss was 28 µs per
-  layer on Dec 25, before the co-activation placement. What remains differs
+  layer before the co-activation placement. What remains differs
   from step to step.
 - **Weight prefetches during the gated output.** In the model, the gated
   output with its reduce-scatter takes 80 µs of device time for a window
@@ -1681,16 +1681,16 @@ price:
 - **The 3-year commitment.** At concurrency 96 the margin of $1.99 per hour
   is 20 % of the server cost. The server must run at that concurrency 83 %
   of the time to break even. At concurrency 256 it must do so 78 % of the
-  time. On Dec 24 the margin at concurrency 96 was $0.81 per hour, or 8 %
-  of the server cost.
+  time. In the previous sweep the margin at concurrency 96 was $0.81 per
+  hour, or 8 % of the server cost.
 - **Fewer draft tokens earn more at high concurrency.** With five draft
   tokens per step, the server reaches 10,060 output tok/s at concurrency
   128 (Section 6). That is $12.71 of revenue per hour and a margin of
   +$2.95 per hour on the 3-year commitment, at an interactivity of 117
   tok/s per user. Six draft tokens give $12.62 of revenue per hour and a
   margin of +$2.86 per hour at concurrency 128, at 130 tok/s per user.
-- **Speculative decoding decides the result.** Without the drafter, the
-  server of Dec 24 earned at most $6.27 per hour (4,960 output tok/s at
+- **Speculative decoding decides the result.** Without the drafter, an
+  earlier build earned at most $6.27 per hour (4,960 output tok/s at
   concurrency 256). That is below the server
   cost on every price basis except Spot.
 - **Cost per million tokens.** At concurrency 96 the server processes 66.9
@@ -1752,9 +1752,9 @@ price with the cost of a Spot server, $4.59 per hour for the 8 chips.
   host store) before the replay starts, so the first turn prefills only its
   new input. Each later prompt carries the server's own earlier replies. A
   turn has 82,271 input tokens and 852 output tokens on average.
-- **Server.** The build is commit `b55019d0` of Dec 28 with 7 draft tokens
-  per step. Its KV cache in HBM holds 3,016,301 tokens, against 260,096
-  tokens in the final configuration of Dec 26. Four changes give that room.
+- **Server.** The server runs 7 draft tokens per step. Its KV cache in HBM
+  holds 3,016,301 tokens, against 260,096 tokens in the final
+  configuration. Four changes give that room.
   The window layers keep only their last 512 tokens. The sparse layers' KV
   cache is split over the 8 chips. IndexPool stores its keys as 8-bit
   floats. The server uses 96 % of the HBM
@@ -1791,19 +1791,9 @@ first marker is low because few turns finish in the first 50 s.*
 | Output | 852 | 3,141 | $0.281 | $3.18 | 34.8 % |
 | All tokens | 83,123 | 306,614 | | $9.12 | 100 % |
 
-- **The margin on Spot is $4.53 per hour.** The revenue of $9.12 per hour
-  is 1.99 times the Spot server cost of $4.59 per hour. The server must
-  carry this load 50 % of the time to break even. Appendix K gives each
-  replay.
-- **Each token class earns about one third of the revenue.** The server
-  finishes 3.69 turns per second. Of a turn's input tokens, 96.4 % are
-  cache hits. They earn $3.16 per hour at 4 % of the price of new input.
-- **Service level.** The median TTFT is 3.1 s. The median TPOT is 17.1 ms,
-  which is an interactivity of 58 tok/s per user. A request gains 4.77
-  tokens per step.
-- **Cost per million tokens.** The server processes 1,104 million tokens
-  per hour (input plus output). On Spot that costs $0.0042 per million
-  tokens, against a blended revenue of $0.0083 per million tokens.
+The margin on Spot is $4.53 per hour. Appendix K gives each replay with its
+TTFT and its interactivity. Three things aren't in the figure or the table:
+
 - **Replies are computed again.** A cache hit ends at the last full
   1,024-token block of the previous prompt. The server computes the
   previous reply and the rest of that block again, and those tokens bill
@@ -1817,10 +1807,6 @@ first marker is low because few turns finish in the first 50 s.*
   1,740 s was $8.47 per hour, which is $3.88 per hour above the Spot cost.
 - **Spot preemption.** A preemption stops the server and empties the HBM
   cache and the host store. The cost of filling them again isn't counted.
-- **Against the final configuration of Dec 26.** That server ran the replay
-  from empty caches with 8 sessions in flight. Its KV cache in HBM held
-  about three sessions, and the median TTFT was 8.3 s. It earned $2.48 per
-  hour, which is $2.12 per hour below the Spot cost.
 
 ## Appendix
 
@@ -2051,7 +2037,7 @@ All rows use the 1k / 1k workload.
 | Dec 23 19:47 | `2c9d643a` | 7 draft tokens per step, draft skipping, retrained correction of the drafter (sonnet prompts from this row on) | 638 | 1.36 | 6,514 | not run |
 | Dec 24 19:40 | `32d15cb5` | Greedy tokens from the vocabulary shards; two-stage verify attention; every draft verified in steps of more than 64 verify rows | not run | not run | 7,172 | 7,935 |
 | Dec 24 21:00 | `95f6eae3` | Split iHC streams | not run | not run | 7,547 | 8,278 |
-| Dec 24 21:26 | `4b1e5712` | Sweep of Dec 24 | 581 | 1.63 | 7,707 | 8,366 |
+| Dec 24 21:26 | `4b1e5712` | Previous sweep | 581 | 1.63 | 7,707 | 8,366 |
 | Dec 25 00:43 | `c9146ac9` | Routing before the all-gather | 588 | 1.59 | 7,789 | 8,370 |
 | Dec 25 05:20 | `2187327d` | One attention call per layer; window keys in 64-key pieces; first Engram read in two parts | 667 | 1.37 | 8,121 | 8,654 |
 | Dec 25 11:37 | `4d64b231` | The KV write in the attention call for small steps; the gated attention output and its reduce-scatter in one kernel | not run | not run | 7,875 | 8,764 |
