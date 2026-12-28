@@ -14,9 +14,10 @@
 # limitations under the License.
 
 # Against this session's server: the output-comparison replay, then the concurrency sweep
-# (CONCS, 600 s a point). RESET=--reset-cache empties the prefix cache before each run,
-# CHECK_ARGS adds check-mode flags, COMPARE_WITH compares the check's outputs with a file,
-# and SKIP_CHECK=1 skips the check.
+# (CONCS, DUR seconds a point, default 600). RESET=--reset-cache empties the prefix cache
+# before each run, CHECK_ARGS adds check-mode flags, COMPARE_WITH compares the check's
+# outputs with a file, SKIP_CHECK=1 skips the check, and REPLAY_ARGS adds sweep flags (the
+# agent revenue runs: "--warm-start 128 --own-replies").
 . "$(dirname "${BASH_SOURCE[0]}")/../kit_env.sh"
 cd $HY4_KIT
 R=bench_hy4/agentic_$TAG; mkdir -p $R
@@ -29,6 +30,6 @@ if [ -z "$SKIP_CHECK" ]; then
   fi
 fi
 for c in $CONCS; do
-  "${P[@]}" $RESET --concurrency $c --duration 600 --out $R/c$c.json > $R/c$c.log 2>&1
+  "${P[@]}" $RESET $REPLAY_ARGS --concurrency $c --duration ${DUR:-600} --out $R/c$c.json > $R/c$c.log 2>&1
   echo "$(date +%H:%M) $TAG c$c: $(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in ('completed','failed','median_ttft_ms','median_tpot_ms','output_throughput','total_token_throughput','prefix_cache_hit_rate','external_hit_rate')})" $R/c$c.json 2>&1)" >> $RUN/agentic.log
 done

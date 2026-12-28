@@ -31,6 +31,20 @@ the last one finishes. With `--reset-cache` it first resets the server's
 prefix cache and its KV connector's store (the server needs
 VLLM_SERVER_DEV_MODE=1).
 
+`--warm-start N` gives the first N sessions of that order the history a
+server that had served them from their start would hold: before the
+measured window, it sends the part of each one's start turn that an earlier
+turn already held, through that turn's reply (one output token each, 16 at a
+time, the session needed last first), then empties the device prefix cache.
+A first turn then finds its history in the KV connector's host store and
+prefills only its new tokens (tool results, the user's message). The
+warm-up requests don't count in the results.
+
+`--own-replies` puts the reply the server generated for a turn into the
+next turn's prompt, in place of the recorded reply's blocks, so the server's
+cache covers it, as it would for a real client. The rest of the prompt and
+its length stay as recorded.
+
 Check mode (`--check-sessions K --check-turns T`): one request at a time,
 turns T of the first K sessions by trace id from their 25 % point, up to
 `--check-max-tokens` each; saves every request's output token ids, so two
@@ -86,13 +100,17 @@ class Pool:
             self.ids.byteswap()
         self.cache = {}
 
-    def prompt(self, trace, hash_ids):
+    def prompt(self, trace, hash_ids, round_=0):
+        """The token ids of `hash_ids`; `round_` > 0 (a later pass through
+        the sessions) draws other tokens, so a repeated session shares no
+        prefix with its earlier pass."""
         out = []
         for h in hash_ids:
-            key = (trace, h)
+            key = (trace, h, round_)
             block = self.cache.get(key)
             if block is None:
-                digest = hashlib.sha256(f"{trace}:{h}".encode()).digest()
+                name = f"{trace}:{h}" if round_ == 0 else f"{trace}:{round_}:{h}"
+                digest = hashlib.sha256(name.encode()).digest()
                 at = int.from_bytes(digest[:8], "little") % (len(self.ids) - BLOCK)
                 block = self.cache[key] = self.ids[at:at + BLOCK].tolist()
             out.extend(block)
@@ -188,13 +206,119 @@ def summarize(args, recs, before, after, wall):
         "server_generation_tokens": d["vllm:generation_tokens_total"],
         "preemptions": d["vllm:num_preemptions_total"], "sessions_started": args.sessions_started,
         "max_context": args.max_context, "seed": args.seed,
+        "warm_start": getattr(args, "warm_start", 0),
+        "own_replies": getattr(args, "own_replies", False),
     }
 
 
-def sweep(args, sessions, pool, log):
+def common_blocks(a, b):
+    """How many leading hash blocks `a` and `b` share."""
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def warm_prompt(pool, trace, turns, start, round_=0):
+    """The part of turn `start`'s prompt that the session's earlier turns
+    held: through the reply of the latest turn it extends, or the blocks it
+    shares with an earlier turn; None when that is under one block."""
+    hash_ids = turns[start][0]
+    best_c, best_j = 0, -1
+    for j in range(start):
+        c = common_blocks(turns[j][0], hash_ids)
+        if c and c >= best_c:
+            best_c, best_j = c, j
+    if best_j < 0:
+        return None
+    prompt = pool.prompt(trace, hash_ids, round_)
+    held, out = turns[best_j]
+    if best_c >= len(held) - 1:
+        n = min(len(prompt), len(held) * BLOCK + out)
+    else:
+        n = best_c * BLOCK
+    return prompt[:n] if n >= BLOCK else None
+
+
+def own_reply_prompt(recorded, hash_ids, sent):
+    """`recorded` (the turn's prompt from the pool) with the server's replies
+    in place of the recorded ones: it continues the sent turn it shares the
+    most blocks with (`sent`: `(hash_ids, prompt, reply)`), after that turn's
+    reply if it extends it."""
+    best = None
+    for held, prompt, reply in reversed(sent):
+        c = common_blocks(held, hash_ids)
+        if c and (best is None or c > best[0]):
+            best = (c, held, prompt, reply)
+    if best is None:
+        return recorded
+    c, held, prompt, reply = best
+    if c >= len(held) - 1:
+        head = prompt + reply
+        return head[:len(recorded)] if len(head) >= len(recorded) else head + recorded[len(head):]
+    return prompt[:c * BLOCK] + recorded[c * BLOCK:]
+
+
+def plan(args, sessions, count):
+    """The first `count` sessions the lanes take, in order: `(trace, turns,
+    start turn, pass)`. The seeded shuffle and the start draws come in the
+    order the lanes took them before this was precomputed, so runs stay
+    comparable; `pass` counts the times the lanes went through the sessions."""
     rng = random.Random(args.seed)
     order = list(range(len(sessions)))
     rng.shuffle(order)
+    out = []
+    for i in range(count):
+        trace, turns = sessions[order[i % len(order)]]
+        out.append((trace, turns, int(len(turns) * rng.uniform(0.25, 0.75)), i // len(order)))
+    return out
+
+
+def warm(args, sessions, pool, log):
+    """Store each of the first `--warm-start` sessions' history (`plan`): its
+    turn before the start turn, one output token each; then empty the device
+    prefix cache."""
+    # Last needed first, so the store's oldest entries are the ones needed last.
+    todo = [(trace, turns, start, round_)
+            for trace, turns, start, round_ in plan(args, sessions, args.warm_start)
+            if start > 0][::-1]
+    lock, nxt, done = threading.Lock(), [0], [0, 0]
+    t0 = time.perf_counter()
+
+    def worker():
+        while True:
+            with lock:
+                if nxt[0] >= len(todo):
+                    return
+                trace, turns, start, round_ = todo[nxt[0]]
+                nxt[0] += 1
+            prompt = warm_prompt(pool, trace, turns, start, round_)
+            if prompt is None:
+                continue
+            rec = stream(args.url, args.model, prompt, 1, log,
+                         {"warm": True, "trace": trace, "turn": start})
+            if rec.get("status") != 200:
+                raise RuntimeError(f"warm-up request failed: {rec.get('error')}")
+            with lock:
+                done[0] += 1
+                done[1] += len(prompt) - (rec.get("cached_tokens") or 0)
+
+    threads = [threading.Thread(target=worker) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(f"warmed {done[0]} histories ({done[1]:,} new tokens) in "
+          f"{time.perf_counter() - t0:.0f} s", flush=True)
+    time.sleep(10)
+    reset(args.url, external=False)
+    print("emptied the device prefix cache", flush=True)
+
+
+def sweep(args, sessions, pool, log):
+    starts = plan(args, sessions, 100_000)
     lock, recs, nxt = threading.Lock(), [], [0]
     args.sessions_started = 0
     stop_at = time.perf_counter() + args.duration
@@ -202,18 +326,26 @@ def sweep(args, sessions, pool, log):
     def lane(i):
         while time.perf_counter() < stop_at:
             with lock:
-                trace, turns = sessions[order[nxt[0] % len(order)]]
-                start = int(len(turns) * rng.uniform(0.25, 0.75))
+                trace, turns, start, round_ = starts[nxt[0]]
                 nxt[0] += 1
                 args.sessions_started += 1
+            sent = []
             for k in range(start, len(turns)):
                 if time.perf_counter() >= stop_at:
                     return
                 hash_ids, out = turns[k]
-                prompt = pool.prompt(trace, hash_ids)
+                prompt = pool.prompt(trace, hash_ids, round_)
+                if args.own_replies:
+                    prompt = own_reply_prompt(prompt, hash_ids, sent)
                 max_tokens = max(1, min(out, args.max_context - len(prompt)))
                 rec = stream(args.url, args.model, prompt, max_tokens, log,
-                             {"lane": i, "trace": trace, "turn": k})
+                             {"lane": i, "trace": trace, "turn": k, "pass": round_},
+                             want_ids=args.own_replies)
+                reply = rec.pop("token_ids", None) or []
+                if args.own_replies:
+                    # The last few turns: a side request's next turn continues
+                    # the turn before it.
+                    sent = (sent + [(hash_ids, prompt, reply)])[-4:]
                 with lock:
                     recs.append(rec)
 
@@ -306,6 +438,8 @@ def main():
     ap.add_argument("--duration", type=float, default=900)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--reset-cache", action="store_true")
+    ap.add_argument("--warm-start", type=int, default=0)
+    ap.add_argument("--own-replies", action="store_true")
     ap.add_argument("--check-sessions", type=int, default=0)
     ap.add_argument("--check-turns", type=int, default=8)
     ap.add_argument("--check-max-tokens", type=int, default=128)
@@ -327,6 +461,8 @@ def main():
             args.sessions_started = args.check_sessions
             recs, before, after, wall = check(args, sessions, pool, log)
         else:
+            if args.warm_start:
+                warm(args, sessions, pool, log)
             recs, before, after, wall = sweep(args, sessions, pool, log)
     result = summarize(args, recs, before, after, wall)
     print(json.dumps(result, indent=1))
