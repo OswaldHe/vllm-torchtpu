@@ -13,7 +13,9 @@
 # limitations under the License.
 """Collects the report's measured numbers into measured.json.
 
-Usage: python collect.py KIT EVALS OUT.json
+Usage: python collect.py KIT EVALS OUT.json [agent_sessions]
+With `agent_sessions`, only that key of an existing OUT.json is read again
+(the two steady-state session replays; needs no xprof).
 KIT is the benchmark kit directory of this folder's scripts (bench_hy4/sweep_TAG
 and dfx/runs/TAG/prof), EVALS the directory of the first measurements
 (bench_hy4/isl1024_osl1024_cN_TAG.json). The profile parts need xprof (the
@@ -29,7 +31,9 @@ import statistics
 import sys
 
 KIT, EVALS, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
+ONLY = sys.argv[4:]
 LIST = {"input": 0.07, "output": 0.281}  # USD per million tokens, OpenRouter list
+CACHED_LIST = 0.003  # USD per million cached input tokens, OpenRouter list
 LOWEST = {"input": 0.035, "output": 0.1405}
 CHIP_HOUR = {"Spot": 0.573957, "3-year commitment": 1.22, "DWS Flex-start": 1.35,
              "1-year commitment": 1.89, "On demand": 2.70}
@@ -73,6 +77,65 @@ def revenue(row, prices):
     inp = row["total_tok_s"] - row["output_tok_s"]
     return (inp * prices["input"] + row["output_tok_s"] * prices["output"]) * 3600 / 1e6
 
+
+# --- Agent sessions: warm-started replay at concurrency 64, list prices ---
+AGENT_RUNS, AGENT_WINDOW, AGENT_BIN = ("FPQ96a", "FPQ96b"), (300, 700), 50
+
+
+def agent_run(tag):
+    """One replay: its steady-state window and its revenue in 50 s bins. A
+    turn counts where it ends; a token bills as cached when the server read
+    it from a cache and as new input when the server computed it."""
+    path = f"{KIT}/bench_hy4/agentic_{tag}/c64.json"
+    if not os.path.exists(path):
+        path = f"{EVALS}/bench_hy4/profit_2026-12-28/agentic_{tag}/c64.json"
+    d = json.load(open(path))
+    reqs = [q for q in d["requests"] if q.get("status") == 200 and q.get("output_tokens")]
+    t0 = min(q["start"] for q in reqs)
+    price = {"new": LIST["input"], "cached": CACHED_LIST, "output": LIST["output"]}
+
+    def tokens(qs):
+        hit = sum(q["cached_tokens"] or 0 for q in qs)
+        return {"new": sum(q["input_tokens"] for q in qs) - hit, "cached": hit,
+                "output": sum(q["output_tokens"] for q in qs)}
+
+    def dollars(tok, seconds):
+        return {k: 3600 * tok[k] * price[k] / 1e6 / seconds for k in tok}
+
+    a, b = AGENT_WINDOW
+    win = [q for q in reqs if a <= q["end"] - t0 < b]
+    tok = tokens(win)
+    rev = dollars(tok, b - a)
+    bins = []
+    for lo in range(0, int(d["issue_window_s"]), AGENT_BIN):
+        part = dollars(tokens([q for q in reqs if lo <= q["end"] - t0 < lo + AGENT_BIN]), AGENT_BIN)
+        bins.append({"t": lo + AGENT_BIN / 2, **{k: round(v, 3) for k, v in part.items()}})
+    return {
+        "tag": tag, "turns": len(win), "failed": d["failed"], "turns_per_s": round(len(win) / (b - a), 3),
+        "per_turn": {k: round(v / len(win), 1) for k, v in tok.items()},
+        "tok_s": {k: round(v / (b - a), 1) for k, v in tok.items()},
+        "revenue": {k: round(v, 3) for k, v in rev.items()}, "revenue_total": round(sum(rev.values()), 3),
+        "ttft_ms": round(statistics.median(1000 * q["ttft"] for q in win), 1),
+        "tpot_ms": round(statistics.median(1000 * q["tpot"] for q in win if q.get("tpot")), 2),
+        "tokens_per_step": round(d["spec_decode_acceptance_length"], 3), "bins": bins,
+    }
+
+
+def agent_sessions():
+    runs = [agent_run(tag) for tag in AGENT_RUNS]
+    return {"concurrency": 64, "window_s": list(AGENT_WINDOW), "bin_s": AGENT_BIN,
+            "spot_cost": round(8 * CHIP_HOUR["Spot"], 4), "runs": runs}
+
+
+def write(out):
+    with open(OUT, "w") as f:  # one top-level key per line
+        f.write("{\n" + ",\n".join(f"{json.dumps(k)}: {json.dumps(v)}" for k, v in out.items()) + "\n}\n")
+    print("wrote", OUT)
+
+
+if ONLY == ["agent_sessions"]:
+    write(dict(json.load(open(OUT)), agent_sessions=agent_sessions()))
+    sys.exit(0)
 
 # --- Pareto fronts, sonnet or random 1k / 1k ---
 final = sweep("RPT")
@@ -135,7 +198,7 @@ draft_counts = [{"drafts": k, "correction": corr, "commit": commit,
 
 out = {"pareto_1k": pareto, "by_length": by_length, "timeline": timeline, "profit": profit, "draft_counts": draft_counts,
        "profit_no_speculation": profit_ns, "server_hour": {k: round(v * 8, 2) for k, v in CHIP_HOUR.items()},
-       "prices": {"list": LIST, "lowest": LOWEST}}
+       "prices": {"list": LIST, "lowest": LOWEST}, "agent_sessions": agent_sessions()}
 
 # --- Device profiles (rank 0) ---
 FAMILIES = [
@@ -237,6 +300,4 @@ if os.path.isdir(runs):
     # With the draft tree on, the one-request drafter program is the tree's.
     out["c1_drafter"] = families(f"{runs}/RPT1/prof/c1_1k/decode_only", "tree_branch_to_copy", 0.3, 2)
     out["trace_c96"] = trace_excerpt(f"{runs}/RPT/prof/c96/balanced", "custom_kernel", 25, 60, 1500)
-with open(OUT, "w") as f:  # one top-level key per line
-    f.write("{\n" + ",\n".join(f"{json.dumps(k)}: {json.dumps(v)}" for k, v in out.items()) + "\n}\n")
-print("wrote", OUT)
+write(out)

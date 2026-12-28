@@ -406,9 +406,62 @@ def profit(out):
     save(fig, out, "profit")
 
 
+def agent_profit(out):
+    """Agent sessions at concurrency 64: revenue per server-hour by token class against the
+    Spot server's cost, and the revenue over the replay."""
+    A = M["agent_sessions"]
+    runs, cost = A["runs"], A["spot_cost"]
+    lo, hi = A["window_s"]
+    classes = (("output", "Output tokens", BLUE, 0.281), ("new", "New input tokens", ORANGE, 0.07),
+               ("cached", "Cached input tokens", AQUA, 0.003))
+    mean = {k: sum(r["revenue"][k] for r in runs) / len(runs) for k, *_ in classes}
+    total = sum(mean.values())
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(10.4, 4.6), gridspec_kw={"width_ratios": [1.25, 1.7]})
+    ax.add_patch(Rectangle((0.1, 0), 0.7, cost, facecolor=GRAY, edgecolor="none"))
+    ax.text(0.45, cost / 2, f"\\${cost:.2f}", ha="center", va="center", fontsize=9, color=INK)
+    base = 0.0
+    for key, name, color, price in classes:
+        ax.add_patch(Rectangle((1.05, base + 0.03), 0.7, mean[key] - 0.06, facecolor=color, edgecolor="none"))
+        ax.text(1.82, base + mean[key] / 2, f"{name}\n\\${mean[key]:.2f}, at \\${price:g} per million",
+                ha="left", va="center", fontsize=7.5, color=INK)
+        base += mean[key]
+    ax.text(1.4, total + 0.15, f"\\${total:.2f}", ha="center", va="bottom", fontsize=10, color=INK, fontweight="bold")
+    ax.plot([0.1, 1.05], [total, total], color=INK2, linewidth=0.7, linestyle=(0, (2, 2)))
+    ax.annotate("", (0.45, total), (0.45, cost), arrowprops=dict(arrowstyle="<->", color=INK2, linewidth=0.9))
+    ax.text(0.5, (total + cost) / 2, f"margin\n+\\${total - cost:.2f}", ha="left", va="center", fontsize=8.5,
+            color=INK, fontweight="bold")
+    ax.set_xlim(0, 3.45)
+    ax.set_ylim(0, 12)
+    ax.set_xticks([0.45, 1.4])
+    ax.set_xticklabels(["Server cost:\n8 chips on Spot", "Revenue at the\nlist token price"], fontsize=8, color=INK)
+    ax.set_ylabel("USD per server-hour (8 chips)", color=INK)
+    ax.set_title(f"Mean of the two replays, {lo} to {hi} s", fontsize=9, color=INK, loc="left")
+    style(ax, grid="y")
+
+    bx.axvspan(lo, hi, color=GRID, alpha=0.6, linewidth=0)
+    for i, r in enumerate(runs):
+        xs = [b["t"] for b in r["bins"]]
+        ys = [b["new"] + b["cached"] + b["output"] for b in r["bins"]]
+        bx.plot(xs, ys, "-o" if i == 0 else "-s", color=VIOLET if i == 0 else MAGENTA, linewidth=1.6, markersize=4.5,
+                label=f"Replay {i + 1}: \\${r['revenue_total']:.2f} per hour over the shaded window")
+    bx.axhline(cost, color=INK2, linewidth=0.9, linestyle=(0, (4, 3)))
+    bx.text(110, cost + 0.2, f"Spot server cost: \\${cost:.2f} per hour", fontsize=7.5, color=INK, ha="left")
+    bx.text((lo + hi) / 2, 11.45, f"window of the result, {lo} to {hi} s", fontsize=7.5, color=INK2, ha="center")
+    bx.set_xlim(0, runs[0]["bins"][-1]["t"] + A["bin_s"] / 2)
+    bx.set_ylim(0, 12)
+    bx.set_xlabel(f"Seconds since the replay started; each marker is the revenue of {A['bin_s']} s of finished turns",
+                  color=INK, fontsize=8.5)
+    bx.set_ylabel("Revenue, USD per server-hour", color=INK)
+    bx.set_title(f"Revenue over the replay, {A['concurrency']} sessions in flight", fontsize=9, color=INK, loc="left")
+    style(bx, grid="y")
+    bx.legend(fontsize=7.5, frameon=False, loc="lower right")
+    fig.tight_layout()
+    save(fig, out, "agent_profit")
+
+
 CHARTS = dict(pareto_1k_builds=pareto_1k, trajectory=trajectory, acceptance_by_position=acceptance,
               tasks_tpot_c1=tasks, sparsecore_ablation=sc_ablation, engram_wait=engram_wait,
-              step_breakdown_c96=step_breakdown, device_trace_c96=trace, profit=profit)
+              step_breakdown_c96=step_breakdown, device_trace_c96=trace, profit=profit, agent_profit=agent_profit)
 
 if __name__ == "__main__":
     out = sys.argv[1]

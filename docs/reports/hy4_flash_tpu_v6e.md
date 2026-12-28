@@ -3,7 +3,7 @@
 This report covers serving Tencent's
 [Hy4-Flash](https://huggingface.co/tencent/Hy4-flash-FP8) with vLLM TPU on
 one Cloud TPU v6e-8 VM (8 Trillium chips). The work ran from 2026-12-18 to
-2026-12-26 on the branch `hy4-flash-v6e`. Every result is measured on that
+2026-12-28 on the branch `hy4-flash-v6e`. Every result is measured on that
 VM with `vllm bench serve` or with the replay client in
 `scripts/hy4_flash/`.
 
@@ -35,6 +35,9 @@ VM with `vllm bench serve` or with the replay client in
   concurrency 64 and $2.68 per hour more at concurrency 256, on the 1k / 1k
   workload. On chat prompts with five draft tokens per step, it earns $0.84
   per hour more than it costs at concurrency 128.
+- On multi-turn coding-agent sessions, the server earns $9.12 per hour at
+  OpenRouter's list price with 64 sessions in flight. A Spot server costs
+  $4.59 per hour, so the margin is $4.53 per hour.
 
 ![Output throughput against interactivity for five builds](../assets/hy4_flash/report/pareto_1k_builds.png)
 
@@ -187,6 +190,7 @@ sessions that fit a context of 131,072 tokens. Their mean input is 73,000
 to 83,000 tokens per turn. Each concurrency slot plays one session turn by
 turn without think time, so concurrency N means N sessions in flight. The
 replay ran on the builds of Dec 24 and wasn't repeated on the final build.
+Section 9 gives the revenue of a later replay with 64 sessions in flight.
 
 ![Total throughput against interactivity, Claude Code sessions](../assets/hy4_flash/report/agentic_pareto_total.png)
 
@@ -1629,9 +1633,10 @@ kernel copies the 7.1 MB of every routed expert once per layer.
 
 - **Revenue.** Every measured token is sold at OpenRouter's price for
   `tencent/hy4-flash`. The list price is $0.07 per million input tokens and
-  $0.281 per million output tokens (DeepInfra and Fireworks). The
-  lowest price is $0.035 per million input tokens and $0.1405 per million
-  output tokens (Fireworks Spot).
+  $0.281 per million output tokens (DeepInfra and Fireworks). Input tokens
+  that the provider reads from its cache cost $0.003 per million at the
+  list price. The lowest price is $0.035 per million input tokens and
+  $0.1405 per million output tokens (Fireworks Spot).
 - **Cost.** Only the TPU VM is counted, at Google Cloud's list price for
   v6e in us-east1. The VM has 8 chips. One chip-hour costs:
   - $2.70 on demand
@@ -1698,12 +1703,12 @@ price:
 - **Value of throughput.** At concurrency 256, each percent of output
   throughput is worth $0.12 of revenue per hour.
 
-### Margin on chat prompts, long inputs and agent sessions
+### Margin on chat prompts and long inputs
 
-The table gives the margin of the other measured workloads on the final
-build, at the list token price. Every input token bills as new input,
-except in the last row. The chat rows at concurrency 96 and above send the
-480 Spec-Bench prompts three times (1,440 requests).
+The table gives the margin of the chat and long-input workloads on the
+final build, at the list token price. Every input token bills as new input.
+The chat rows at concurrency 96 and above send the 480 Spec-Bench prompts
+three times (1,440 requests).
 
 | Workload | Draft tokens per step | Lowest concurrency that covers the Spot cost | Highest revenue (USD per server-hour) | Margin there on Spot (USD per hour) | Margin there on a 3-year commitment (USD per hour) |
 | :--- | ---: | :--- | :--- | ---: | ---: |
@@ -1713,8 +1718,6 @@ except in the last row. The chat rows at concurrency 96 and above send the
 | 8k / 1k, sonnet prompts | 7 | 16: 162 tok/s per user, TTFT 0.49 s | $8.12 at concurrency 96 | +$3.53 | -$1.64 |
 | 16k / 1k, sonnet prompts | 7 | 8: 200 tok/s per user, TTFT 0.86 s | $7.41 at concurrency 128 | +$2.82 | -$2.35 |
 | 32k / 1k, sonnet prompts | 7 | 2: 428 tok/s per user, TTFT 1.2 s | $7.21 at concurrency 64 | +$2.62 | -$2.55 |
-| Claude Code session replay without prefix caching | 7 | 4 (the one point run): 123 tok/s per user, TTFT 11 s | $5.09 at concurrency 4 | +$0.50 | -$4.67 |
-| Claude Code session replay with prefix caching and host offload, cache hits at the cached price | 7 | none | $2.48 at concurrency 8 (the one point run) | -$2.12 | -$7.28 |
 
 - **Chat prompts cover the 3-year cost with five draft tokens per step.**
   Chat prompts average 2.8 to 2.9 tokens per step, against 4.6 to 4.7 on
@@ -1731,19 +1734,93 @@ except in the last row. The chat rows at concurrency 96 and above send the
   prefill token earns $0.07 per million where an output token earns $0.281
   per million. The highest revenue of the three long-input workloads is
   $7.21 to $8.12 per hour, which is 17 to 26 % below the 3-year cost.
-- **Agent sessions with cached-token prices stay below every server cost.**
-  Coding agents resend their history, and providers bill cached input
-  tokens at $0.003 per million, which is 4 % of the price of new input
-  tokens. In the replay a turn has 79,478 input tokens on average, and
-  89 % of them are cache hits. At concurrency 8 the server serves 51,344
-  tokens per second (input plus output) and earns $2.48 per hour. The
-  device KV cache holds 260,096 tokens, which is about three such
-  sessions, so the other sessions wait for a place: the median TTFT is
-  8.3 s. Without prefix caching the server prefills 19,480 input tok/s and
-  every one bills as new input. That earns $5.09 per hour at concurrency 4,
-  with a TTFT of 11 s.
 - **Idle hours and other costs.** Disks, network egress and operations
   aren't counted.
+
+### Margin on multi-turn agent sessions on a Spot server
+
+A coding agent sends its whole history again on every turn. Providers bill
+the part they read from a cache at $0.003 per million tokens, which is 4 %
+of the price of new input tokens. This subsection pairs the list token
+price with the cost of a Spot server, $4.59 per hour for the 8 chips.
+
+- **Workload.** The replay plays the Claude Code sessions of Section 1 with
+  64 sessions in flight. A session sends its next turn as soon as the reply
+  arrives. Each session starts at a turn between 25 % and 75 % of its
+  length, so the server sees a session that already runs. The KV entries of
+  its earlier turns are in a 400 GB store in the server's host memory (the
+  host store) before the replay starts, so the first turn prefills only its
+  new input. Each later prompt carries the server's own earlier replies. A
+  turn has 82,271 input tokens and 852 output tokens on average.
+- **Server.** The build is commit `b55019d0` of Dec 28 with 7 draft tokens
+  per step. Its KV cache in HBM holds 3,016,301 tokens, against 260,096
+  tokens in the final configuration of Dec 26. Four changes give that room.
+  The window layers keep only their last 512 tokens. The sparse layers' KV
+  cache is split over the 8 chips. IndexPool stores its keys as 8-bit
+  floats. The server uses 96 % of the HBM
+  (`--gpu-memory-utilization 0.96`). KV entries that leave the HBM go to
+  the host store. Here a step batches up to 2,048 tokens, against 1,024
+  tokens in the final configuration.
+- **Billing.** A token bills as cached input when the server reads its KV
+  entries from the HBM cache or from the host store. It bills as new input
+  when the server computes it.
+- **Measurement.** A replay runs for 750 s. The result counts the turns
+  that finish between 300 s and 700 s, as the mean of two replays. The
+  first 300 s are left out because the 64 sessions have just entered. The
+  window ends at 700 s because from about 730 s the host store has dropped
+  histories of sessions that haven't started yet. From 200 s on, the turns
+  of every 50 s have a mean input of 78,000 to 87,000 tokens. No request
+  failed.
+
+![Revenue by token class against the Spot server cost, and revenue over the replay](../assets/hy4_flash/report/agent_profit.png)
+
+*Figure 25. Revenue of the agent-session replay at the list token price,
+in USD per server-hour, with 64 sessions in flight. Left: the gray bar is
+the cost of the 8-chip server on Spot. The stacked bar is the revenue, the
+mean of the two replays over 300 s to 700 s, split into output tokens
+(blue), new input tokens (orange) and cached input tokens (green). The
+arrow is the margin. Right: the revenue of each replay over time. Each
+marker is the revenue of the turns that finish in 50 s, the dashed line is
+the Spot server cost, and the gray band is the window of the result. The
+first marker is low because few turns finish in the first 50 s.*
+
+| Token class | Tokens per turn | Throughput (tok/s) | List price (USD per million tokens) | Revenue (USD per server-hour) | Share of revenue |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| New input | 2,995 | 11,047 | $0.07 | $2.78 | 30.5 % |
+| Cached input | 79,276 | 292,426 | $0.003 | $3.16 | 34.6 % |
+| Output | 852 | 3,141 | $0.281 | $3.18 | 34.8 % |
+| All tokens | 83,123 | 306,614 | | $9.12 | 100 % |
+
+- **The margin on Spot is $4.53 per hour.** The revenue of $9.12 per hour
+  is 1.99 times the Spot server cost of $4.59 per hour. The server must
+  carry this load 50 % of the time to break even. Appendix K gives each
+  replay.
+- **Each token class earns about one third of the revenue.** The server
+  finishes 3.69 turns per second. Of a turn's input tokens, 96.4 % are
+  cache hits. They earn $3.16 per hour at 4 % of the price of new input.
+- **Service level.** The median TTFT is 3.1 s. The median TPOT is 17.1 ms,
+  which is an interactivity of 58 tok/s per user. A request gains 4.77
+  tokens per step.
+- **Cost per million tokens.** The server processes 1,104 million tokens
+  per hour (input plus output). On Spot that costs $0.0042 per million
+  tokens, against a blended revenue of $0.0083 per million tokens.
+- **Replies are computed again.** A cache hit ends at the last full
+  1,024-token block of the previous prompt. The server computes the
+  previous reply and the rest of that block again, and those tokens bill
+  as new input. They are 35 % of the new input tokens. At the cached price
+  they would lower the revenue to $8.19 per hour and the margin to $3.60
+  per hour.
+- **A replay of 1,800 s earns less.** When the host store is full, it
+  drops the entries used least recently. In a replay of 1,800 s it dropped
+  the histories of 147 of the 382 sessions before they started. Each of
+  those first turns prefilled its whole history. The revenue over 60 s to
+  1,740 s was $8.47 per hour, which is $3.88 per hour above the Spot cost.
+- **Spot preemption.** A preemption stops the server and empties the HBM
+  cache and the host store. The cost of filling them again isn't counted.
+- **Against the final configuration of Dec 26.** That server ran the replay
+  from empty caches with 8 sessions in flight. Its KV cache in HBM held
+  about three sessions, and the median TTFT was 8.3 s. It earned $2.48 per
+  hour, which is $2.12 per hour below the Spot cost.
 
 ## Appendix
 
@@ -1881,31 +1958,32 @@ Read on 2026-12-25, except the last row.
 
 `scripts/hy4_flash/` holds the scripts behind every number, and its README
 maps each result to its script. From that directory, after
-`./prepare_data.sh`:
+`./prepare_data.sh`. `HY4_MODE` selects the server settings in
+`serve_hy4.sh`. `HY4_MODE=chat` is the final configuration of the
+concurrency sweep and of the chat revenue. `HY4_MODE=agent` is the server
+of the agent-session replay. `K` sets the draft tokens per step.
 
 ```bash
 # The sweep of Sections 1 and 9 with its profile of a full step: 1k inputs,
 # then the long inputs on the same server.
 C="1 2 4 8 16 32 64 96 128"
-FINAL="TPU_HY4_DFLY_TREE=1 TPU_HY4_DFLY_TREE_MAX_CONTEXT=4096 TPU_GREEDY_TOP_TOKENS=1 TPU_HY4_SEQUENCE_PARALLEL=1"
-CONCS="$C 192 256" SPEC_CONCS="1 32" PROFILE_CONC=96 ENV_EXTRA="$FINAL" \
+HY4_MODE=chat CONCS="$C 192 256" SPEC_CONCS="1 32" PROFILE_CONC=96 \
   AFTER="L1= L8='$C' L16='$C' L32='$C' LS= bash bench_sweep.sh RPT" \
   dfx/sonnet_points.sh RPT
 python3 sweep_tables.py RPT               # its table and plot points
 python3 cost_model.py bench_hy4/sweep_RPT 1024 chat   # revenue and margins
-K=6 CONCS="64 96 128" ENV_EXTRA="$FINAL" dfx/sonnet_points.sh K6R   # six drafts
+HY4_MODE=chat K=6 CONCS="64 96 128" dfx/sonnet_points.sh K6R   # six drafts
 # Section 9: chat prompts at high concurrency with 5, 6 and 7 drafts.
 for K in 5 6 7; do
-  K=$K CONCS= SPEC_CONCS="96 128 192 256" SPEC_PROMPTS=1440 \
-    ENV_EXTRA="$FINAL" dfx/sonnet_points.sh CK$K
+  HY4_MODE=chat K=$K CONCS= SPEC_CONCS="96 128 192 256" SPEC_PROMPTS=1440 \
+    dfx/sonnet_points.sh CK$K
   python3 cost_model.py bench_hy4/sweep_CK$K specbench
 done
-# Section 9: the session replay on the final build, with host offload and
-# without prefix caching (the first server of agentic_drive.sh).
-export TPU_GREEDY_TOP_TOKENS=1 TPU_HY4_SEQUENCE_PARALLEL=1
-NO_CHECK=1 CONCS=8 dfx/offload_drive.sh OFF5
-python3 cost_model.py bench_hy4/agentic_OFF5 replay
-CONCS=4 dfx/agentic_drive.sh
+# Section 9: the agent-session replay, 64 sessions in flight for 750 s. Run
+# it twice (FPQ96a, FPQ96b); collect.py reads the turns of 300 s to 700 s.
+HY4_MODE=agent dfx/offload_drive.sh FPQ96a
+HY4_MODE=agent dfx/offload_drive.sh FPQ96b
+python report/collect.py KIT EVALS report/measured.json agent_sessions
 dfx/agentic_drive.sh                      # the Claude Code session replay
 dfx/qk_drive.sh; dfx/qf2_drive.sh         # DFly start and final on standard tasks
 ```
@@ -2023,3 +2101,16 @@ confidence interval.
 | Window keys in 64-key pieces (`2187327d`) | 0.0 (76.7 % against 76.7 %; no interval computed) | 97.18 against 96.93 |
 | Co-activation expert placement (`0b209ffa`) | 0.00 ± 1.28 | 96.76 against 96.93 (paired difference -0.17 ± 0.24 percentage points) |
 | MoE rows in the latent width (`5dee8664`) | -0.95 ± 1.23 | 97.01 against 96.76 (paired difference +0.26 ± 0.29 percentage points) |
+
+### K. Agent-session replay: the two replays of Figure 25
+
+Both replays ran on commit `b55019d0` with 64 sessions in flight. Each row
+counts the turns that finish between 300 s and 700 s. Revenue is at the
+list token price, and the margin is against the Spot server cost of $4.59
+per hour.
+
+| Replay | Turns finished | Turns per second | New input (tok/s) | Cached input (tok/s) | Output (tok/s) | TTFT (ms) | Interactivity (tok/s per user) | Revenue (USD per server-hour) | Margin on Spot (USD per hour) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,467 | 3.67 | 11,100 | 291,384 | 3,116 | 3,091 | 58.4 | $9.10 | +$4.50 |
+| 2 | 1,484 | 3.71 | 10,993 | 293,468 | 3,166 | 3,125 | 58.2 | $9.14 | +$4.55 |
+| Mean | 1,476 | 3.69 | 11,047 | 292,426 | 3,141 | 3,108 | 58.3 | $9.12 | +$4.53 |
