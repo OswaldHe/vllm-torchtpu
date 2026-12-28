@@ -1916,6 +1916,11 @@ def hy4_flash_mla_sharded(
     bkv: int = 1024,
     skip_pages: bool = False,
     skip_min_context: int = 8192,
+    compact_prefill: Callable | None = None,
+    compact_bq: int = 16,
+    compact_bkv: int = 512,
+    compact_windows: Callable | None = None,
+    compact_windows_min_context: int = 16384,
 ) -> tuple[jax.Array, jax.Array]:
     """DSA latent attention over this rank's share of the caches.
 
@@ -1939,6 +1944,20 @@ def hy4_flash_mla_sharded(
         skip_min_context: With `skip_pages`, a step skips pages only when a
             prefill request reaches this many positions: building the lists
             costs about 60 us, more than shorter prefills save.
+        compact_prefill: In such a step, `dsa_compact_sc.compact_prefill_blocks`
+            with its keyword arguments bound (`bq=compact_bq`,
+            `bkv=compact_bkv`): each block of prefill rows attends over its
+            selected groups copied to compact pages, when they fit, instead
+            of streaming the pages it touches.
+        compact_bq, compact_bkv: The blocks' rows and the compact KV block.
+        compact_windows: With `compact_prefill`, the same function with its
+            own compact pages, for the decodes and verify windows: each
+            window (one block of `compact_bq` rows or fewer) attends over its
+            selected groups in compact pages instead of every local page. A
+            step with a long prefill compacts them, its copies first, so
+            their attention overlaps the prefill blocks' copies; another
+            step compacts them when a window reaches
+            `compact_windows_min_context` positions.
 
     Returns:
         `[T, H, 512]` bf16 output over this rank's keys (zero for rows that
@@ -1963,6 +1982,45 @@ def hy4_flash_mla_sharded(
     )
     bounds = ((0, distribution[1], window_bq, False),)
     bounds += ((distribution[1], distribution[2], prefill_bq, True),)
+    # With compaction, the windows' call runs inside the prefill branches,
+    # after the SparseCore copy starts, so the copy overlaps it.
+    windows = None
+    if compact_windows is not None and compact_prefill is None:
+        raise ValueError("compact_windows needs compact_prefill")
+
+    def compacted_call(kv, plan, out, lse, zero_tail):
+        blocks = jnp.stack([jnp.int32(0), plan.count, jnp.int32(0)])
+        return _sharded_call(
+            q_nope,
+            q_pe,
+            kv.cache_nope,
+            kv.cache_rope,
+            kv.words,
+            out,
+            lse,
+            kv.seq_lens,
+            kv.block_tables,
+            plan.query_start_loc,
+            blocks.astype(jnp.int32),
+            bq=compact_bq,
+            zero_tail=zero_tail,
+            **{**common, "shards": 1, "bkv": compact_bkv},
+        )
+
+    def window_copies():
+        assert compact_windows is not None
+        return compact_windows(
+            words,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            jnp.int32(0),
+            distribution[1],
+            cache_nope,
+            cache_rope,
+            rank,
+        )
+
     for first, end, bq, zero_tail in bounds:
         segment = jnp.stack([jnp.int32(first), end, rank]).astype(jnp.int32)
         call = functools.partial(
@@ -1976,7 +2034,26 @@ def hy4_flash_mla_sharded(
             zero_tail=zero_tail,
             **common,
         )
-        if not (skip_pages and zero_tail):  # page lists only for prefill rows
+        if compact_prefill is not None and not zero_tail:
+
+            def windows(out, lse, copies=None, segment=segment, call=call):
+                """The windows' attention: over the pages, or over the
+                compact pages of `copies` (`window_copies`) where they fit."""
+
+                def pages(out, lse):
+                    return call(out, lse, *meta, segment)
+
+                if copies is None:
+                    return pages(out, lse)
+                kv, plan = copies
+
+                def compact(out, lse):
+                    return compacted_call(kv, plan, out, lse, False)
+
+                return lax.cond(plan.use, compact, pages, out, lse)
+
+            continue
+        if not ((skip_pages or compact_prefill is not None) and zero_tail):
             out, lse = call(out, lse, *meta, segment)
             continue
         seqs = jnp.arange(seq_lens.shape[0], dtype=jnp.int32)
@@ -1990,8 +2067,55 @@ def hy4_flash_mla_sharded(
         def reading_all(out, lse, segment=segment, call=call):
             return call(out, lse, *meta, segment)
 
+        long_path = skipping if skip_pages else reading_all
+        short_path = reading_all
+        if compact_prefill is not None:
+            assert windows is not None
+
+            def compacting(out, lse, first=first, end=end, fallback=long_path):
+                assert compact_prefill is not None and windows is not None
+                copies = None if compact_windows is None else window_copies()
+                kv, plan = compact_prefill(
+                    words,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    first,
+                    end,
+                    cache_nope,
+                    cache_rope,
+                    rank,
+                )
+                out, lse = windows(out, lse, copies)
+
+                def compacted(out, lse):
+                    return compacted_call(kv, plan, out, lse, True)
+
+                return lax.cond(plan.use, compacted, fallback, out, lse)
+
+            def plain(out, lse, read=reading_all, seqs=seqs):
+                assert windows is not None
+                if compact_windows is None:
+                    return read(*windows(out, lse))
+                in_windows = seqs < distribution[1]
+                longest_window = jnp.max(jnp.where(in_windows, seq_lens, 0))
+
+                def compacting_windows(out, lse):
+                    assert windows is not None
+                    return windows(out, lse, window_copies())
+
+                out, lse = lax.cond(
+                    longest_window >= compact_windows_min_context,
+                    compacting_windows,
+                    windows,
+                    out,
+                    lse,
+                )
+                return read(out, lse)
+
+            long_path, short_path = compacting, plain
         out, lse = lax.cond(
-            longest >= skip_min_context, skipping, reading_all, out, lse
+            longest >= skip_min_context, long_path, short_path, out, lse
         )
     return out, lse.reshape(num_tokens, heads, 128)[..., 0]
 

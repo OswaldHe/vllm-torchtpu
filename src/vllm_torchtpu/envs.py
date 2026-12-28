@@ -141,6 +141,14 @@ if TYPE_CHECKING:
     TPU_HY4_WINDOW_KV: bool = False
     TPU_HY4_DSA_KV_SHARDS: int = 0
     TPU_HY4_DSA_SHARD_SKIP: bool = True
+    TPU_HY4_DSA_SHARD_COMPACT: int = 0
+    TPU_HY4_DSA_SHARD_COMPACT_BKV: int = 512
+    TPU_HY4_DSA_SHARD_COMPACT_TOKENS: int = 262144
+    TPU_HY4_DSA_SHARD_COMPACT_WINDOWS: int = 0
+    TPU_HY4_INDEXPOOL_SPLIT_VERIFY: int = 0
+    TPU_HY4_DFLY_SHARD_COMPACT: int = 0
+    TPU_HY4_DFLY_SHARD_COMPACT_WINDOWS: int = 0
+    TPU_HY4_DSA_SHARD_COMPACT_WINDOW_TOKENS: int = 65536
     TPU_HY4_DFLY_TREE_CUT: float = 0.05
     TPU_HY4_DFLY_TREE_COST: float = 0.0
     TPU_HY4_DFLY_TREE_COST_PER_1K: float = 0.0
@@ -1085,6 +1093,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # positions, each block of prefill rows reads only the 128-position pages
     # of the rank's share that its rows select.
     "TPU_HY4_DSA_SHARD_SKIP": env_bool("TPU_HY4_DSA_SHARD_SKIP", True),
+    # With TPU_HY4_DSA_KV_SHARDS, rows a block (0 for none): in such a step,
+    # the SparseCores copy each block of prefill rows' selected groups of the
+    # rank's share to compact pages, and the block attends over those
+    # (`dsa_compact_sc.compact_prefill_blocks`), when the step's compact
+    # pages fit in _TOKENS tokens; the compact KV block is _BKV tokens.
+    "TPU_HY4_DSA_SHARD_COMPACT": env_nonnegative_int("TPU_HY4_DSA_SHARD_COMPACT", 0),
+    "TPU_HY4_DSA_SHARD_COMPACT_BKV": env_nonnegative_int(
+        "TPU_HY4_DSA_SHARD_COMPACT_BKV", 512
+    ),
+    "TPU_HY4_DSA_SHARD_COMPACT_TOKENS": env_nonnegative_int(
+        "TPU_HY4_DSA_SHARD_COMPACT_TOKENS", 262144
+    ),
+    # With TPU_HY4_DSA_SHARD_COMPACT, the decodes and verify windows attend
+    # over their selected groups copied to compact pages too, in steps with a
+    # long prefill and in steps whose longest window reaches this many
+    # positions (0: never), when their pages fit in _WINDOW_TOKENS tokens.
+    "TPU_HY4_DSA_SHARD_COMPACT_WINDOWS": env_nonnegative_int(
+        "TPU_HY4_DSA_SHARD_COMPACT_WINDOWS", 0
+    ),
+    "TPU_HY4_DSA_SHARD_COMPACT_WINDOW_TOKENS": env_nonnegative_int(
+        "TPU_HY4_DSA_SHARD_COMPACT_WINDOW_TOKENS", 65536
+    ),
+    # With TPU_HY4_SEQUENCE_PARALLEL, in a step whose longest verify window
+    # reaches this many positions, each rank selects the IndexPool groups of
+    # the verify windows in its own rows only (on the TensorCore), and the
+    # ranks gather them, as for long prefills (0: every rank selects every
+    # window, part on the SparseCores).
+    "TPU_HY4_INDEXPOOL_SPLIT_VERIFY": env_nonnegative_int(
+        "TPU_HY4_INDEXPOOL_SPLIT_VERIFY", 0
+    ),
+    # TPU_HY4_DSA_SHARD_COMPACT and _WINDOWS for the DFly drafter's DSA
+    # layers only: the target's layers keep those two flags. Compaction
+    # sums the same terms in another order, so it changes the drafter's
+    # outputs in the last bits and leaves the target's as they are.
+    "TPU_HY4_DFLY_SHARD_COMPACT": env_nonnegative_int("TPU_HY4_DFLY_SHARD_COMPACT", 0),
+    "TPU_HY4_DFLY_SHARD_COMPACT_WINDOWS": env_nonnegative_int(
+        "TPU_HY4_DFLY_SHARD_COMPACT_WINDOWS", 0
+    ),
     # The survival (the drafter's estimate) a second path's drafts keep
     # above; the rest are skipped. A device value: a new one compiles nothing.
     "TPU_HY4_DFLY_TREE_CUT": env_nonnegative_float("TPU_HY4_DFLY_TREE_CUT", 0.05),

@@ -285,6 +285,15 @@ def test_indexpool_splits_prefill_rows_between_chips(plans, verify_q_len):
 
 
 @pytest.mark.parametrize(
+    ("plans", "verify_q_len"), [(SPEC_PLANS, 6), (LONG_SPEC_PLANS, 14)]
+)
+def test_indexpool_splits_verify_windows_between_chips(plans, verify_q_len):
+    # As above, and each call selects only the verify windows with a row in
+    # its quarters (a window across two quarters on both).
+    _check_steps(plans, 6, verify_q_len=verify_q_len, split=True, split_verify=True)
+
+
+@pytest.mark.parametrize(
     ("plans", "group_topk", "verify_q_len"),
     [(SPEC_PLANS, 6, 6), (LONG_SPEC_PLANS, 64, 14)],
 )
@@ -312,6 +321,7 @@ def _check_steps(
     tied=False,
     split=False,
     verify_pages=1,
+    split_verify=False,
 ):
     """Run each step of `plans` (`(start, end, next start)` per request) and
     compare the pool and the selection with the reference over the keys the
@@ -413,6 +423,8 @@ def _check_steps(
             sparse_core_min_tokens=0,
             interpret=interpret,
         )
+        if split_verify:
+            select = functools.partial(select, split_verify=True)
         if split:
             h = -(-num_tokens // 4)
             first = np.asarray(select(row_ranges=jnp.asarray([0, h, 2 * h, 3 * h])))

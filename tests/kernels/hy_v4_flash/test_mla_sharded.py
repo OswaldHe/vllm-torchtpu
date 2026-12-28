@@ -19,12 +19,15 @@ writes its share (`write_kv_sharded`) and attends every query over it
 ranks' outputs must match `hy4_flash_mla` over the whole caches.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.hy_v4_flash import mla
+from vllm_torchtpu.kernels.hy_v4_flash import dsa_compact_sc, mla
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 pytestmark = pytest.mark.tpu_test
 
@@ -133,7 +136,18 @@ def _attend_sharded(batch, q_nope, q_pe, words, **options):
     )
     attend = jax.jit(
         mla.hy4_flash_mla_sharded,
-        static_argnames=("shards", "sm_scale", "bkv", "skip_pages", "skip_min_context"),
+        static_argnames=(
+            "shards",
+            "sm_scale",
+            "bkv",
+            "skip_pages",
+            "skip_min_context",
+            "compact_prefill",
+            "compact_bq",
+            "compact_bkv",
+            "compact_windows",
+            "compact_windows_min_context",
+        ),
     )
     outs, lses, caches = [], [], []
     for rank in range(SHARDS):
@@ -236,6 +250,10 @@ def _cdiv(a, b):
     ],
 )
 def test_sharded_caches_and_attention_match_the_whole_caches(pattern, options):
+    _check_against_whole_caches(pattern, options)
+
+
+def _check_against_whole_caches(pattern, options):
     batch = _Batch(0)
     rng = batch.rng
     q_nope = jnp.asarray(rng.standard_normal((NUM_TOKENS, HEADS, 512)), jnp.bfloat16)
@@ -309,3 +327,124 @@ def test_page_lists_hold_each_query_blocks_live_pages():
             np.testing.assert_array_equal(lists[g, : len(live)], live)
             g += 1
     assert not counts[g:].any()
+
+
+def _compact(bq, bkv, stage_pages=512):
+    sc_info = get_sparse_core_info()
+    if sc_info is None:
+        pytest.skip("needs SparseCores")
+    return functools.partial(
+        dsa_compact_sc.compact_prefill_blocks,
+        shards=SHARDS,
+        bq=bq,
+        bkv=bkv,
+        stage_pages=stage_pages,
+        sc_info=sc_info,
+    )
+
+
+@pytest.mark.parametrize("pattern", ["scattered", "paged"])
+@pytest.mark.parametrize("bq, bkv", [(16, 512), (32, 256), (16, 1024)])
+def test_compacted_prefill_blocks_match_the_whole_caches(pattern, bq, bkv):
+    options = dict(
+        skip_pages=True,
+        skip_min_context=0,
+        compact_prefill=_compact(bq, bkv),
+        compact_bq=bq,
+        compact_bkv=bkv,
+    )
+    _check_against_whole_caches(pattern, options)
+
+
+def test_too_many_compact_pages_fall_back_to_the_pages():
+    # One compact page can't hold a step's blocks: the pages are read.
+    options = dict(
+        skip_pages=True,
+        skip_min_context=0,
+        compact_prefill=_compact(16, 512, stage_pages=1),
+        compact_bq=16,
+        compact_bkv=512,
+    )
+    _check_against_whole_caches("paged", options)
+
+
+@pytest.mark.parametrize("pattern", ["scattered", "paged"])
+@pytest.mark.parametrize(
+    "skip_min_context, window_pages",
+    [
+        # A long prefill: the windows' copies run first, in their own pages.
+        (0, 64),
+        # No prefill reaches the threshold: the windows alone are compacted.
+        (8192, 64),
+        # One compact page can't hold the windows: they read the pages.
+        (0, 1),
+        (8192, 1),
+    ],
+)
+def test_compacted_windows_match_the_whole_caches(
+    pattern, skip_min_context, window_pages
+):
+    options = dict(
+        skip_pages=True,
+        skip_min_context=skip_min_context,
+        compact_prefill=_compact(16, 512),
+        compact_bq=16,
+        compact_bkv=512,
+        compact_windows=_compact(16, 512, stage_pages=window_pages),
+        compact_windows_min_context=0,
+    )
+    _check_against_whole_caches(pattern, options)
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_block_plan_counts_each_blocks_union(rank):
+    batch = _Batch(1)
+    rng = batch.rng
+    bits = _paged_bits(rng, batch)
+    words = (bits * (1 << np.arange(32, dtype=np.uint64))).sum(-1)
+    words = jnp.asarray(words.astype(np.uint32).view(np.int32))
+    local = mla.shard_words(words, jnp.int32(rank), SHARDS)
+    bq, bkv, page = 16, 512, PIECE
+    plan = jax.jit(
+        dsa_compact_sc._block_plan,
+        static_argnames=("shards", "bq", "bkv", "page", "stage_pages"),
+    )(
+        local,
+        batch.meta[0],
+        batch.meta[2],
+        jnp.int32(VERIFY_END),
+        jnp.int32(len(REQUESTS)),
+        jnp.int32(rank),
+        shards=SHARDS,
+        bq=bq,
+        bkv=bkv,
+        page=page,
+        stage_pages=4096,
+    )
+    size = dsa_compact_sc.block_meta_size(bq)
+    meta = np.asarray(plan.meta).reshape(-1, size)
+    seq_c = np.asarray(plan.seq_lens)
+    cu = np.asarray(plan.query_start_loc)
+    b = 0
+    for i in range(VERIFY_END, len(REQUESTS)):
+        kv, q = REQUESTS[i]
+        for start in range(0, q, bq):
+            rows = min(bq, q - start)
+            t0 = batch.starts[i] + start
+            p0, p_last = kv - q + start, kv - q + start + rows - 1
+            g0, g_last = p0 // 4, p_last // 4
+            groups = np.flatnonzero(bits[t0 : t0 + rows, 0].any(axis=0).reshape(-1))
+            ctx = [g for g in groups if g < g0 and g // 32 % SHARDS == rank]
+            own = [
+                g // 32 // SHARDS * 32 + g % 32 if g // 32 % SHARDS == rank else -1
+                for g in range(g0, g_last + 1)
+            ]
+            n = len(ctx) + len(own)
+            assert meta[b, 0] == t0 and meta[b, 6] == rows, (b, meta[b])
+            assert meta[b, 2] == len(ctx) and meta[b, 4] == n, (b, meta[b], len(ctx))
+            assert list(meta[b, 8 : 8 + len(own)]) == own
+            assert seq_c[b] == 4 * (n - 1) + p_last % 4 + 1
+            assert cu[b] == t0
+            b += 1
+    assert int(plan.count) == b and bool(plan.use)
+    assert not seq_c[b:].any()

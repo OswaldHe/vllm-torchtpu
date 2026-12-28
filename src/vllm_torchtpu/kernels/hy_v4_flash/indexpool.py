@@ -1335,6 +1335,20 @@ def _sparse_core_rows(
     return jnp.concatenate([head, upper.astype(jnp.int32)])
 
 
+def _windows_in_rows(cu: jax.Array, segment: jax.Array, lo, hi) -> jax.Array:
+    """`[2]` int32 first and end request of `segment` (`first, end`) with a
+    row in `[lo, hi)`: a run of requests, empty (`first, first`) if none."""
+    reqs = jnp.arange(cu.shape[0] - 1, dtype=jnp.int32)
+    overlap = (
+        (reqs >= segment[0]) & (reqs < segment[1]) & (cu[1:] > lo) & (cu[:-1] < hi)
+    )
+    any_ = jnp.any(overlap)
+    first = jnp.where(any_, jnp.argmax(overlap).astype(jnp.int32), segment[0])
+    last = (reqs.shape[0] - 1 - jnp.argmax(overlap[::-1])).astype(jnp.int32)
+    end = jnp.where(any_, last + 1, segment[0])
+    return jnp.stack([first, end]).astype(jnp.int32)
+
+
 def select_groups(
     query: jax.Array,
     head_weights: jax.Array,
@@ -1356,6 +1370,7 @@ def select_groups(
     num_bufs: int = 4,
     interpret: bool = False,
     row_ranges: jax.Array | None = None,
+    split_verify: bool = False,
 ) -> jax.Array:
     """`[T, 1, W]` int32 group bits of each token's attended groups (rows
     past the scheduled tokens are left unwritten).
@@ -1401,6 +1416,10 @@ def select_groups(
             tokens outside them are left unwritten (another chip selects
             them), and the TensorCore selects the rest (the SparseCores take
             verify blocks only).
+        split_verify: With `row_ranges`, select only the verify windows
+            that have a row in them as well, on the TensorCore: one call for
+            each range's windows. A window across two chips' ranges is
+            selected on both.
     """
     tokens, heads, _ = query.shape
     num_slots = seq_lens.shape[0]
@@ -1480,7 +1499,7 @@ def select_groups(
         if sparse_core_share and tokens >= sparse_core_min_tokens and not interpret
         else None
     )
-    if row_ranges is not None and verify_q_len is None:
+    if row_ranges is not None and (verify_q_len is None or split_verify):
         sc_info = None
     if sc_info is not None:
         lane_keys = 32 * sc_info.num_lanes
@@ -1537,7 +1556,16 @@ def select_groups(
             "all",
         )
     )
-    if verify_q_len is not None:
+    if verify_q_len is not None and split_verify and row_ranges is not None:
+        for lo, hi in ((row_ranges[0], row_ranges[1]), (row_ranges[2], row_ranges[3])):
+            calls.append(
+                (
+                    *verify,
+                    _windows_in_rows(query_start_loc, verify_segment, lo, hi),
+                    rest,
+                )
+            )
+    elif verify_q_len is not None:
         calls.append((*verify, verify_segment, rest))
     calls.append((*prefill, prefill_segment, rest))
     keys = sc_words = None

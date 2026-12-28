@@ -460,8 +460,27 @@ def _flash_mla_sharded_op(layer: HyFlashMLA):
         k_scale = float(scale) if scale is not None else 1.0
     shards = layer.kv_shards
     skip_pages = envs.TPU_HY4_DSA_SHARD_SKIP
+    # The drafter's layers take their own compaction flags.
+    compact_rows = (
+        envs.TPU_HY4_DFLY_SHARD_COMPACT
+        if layer.draft
+        else envs.TPU_HY4_DSA_SHARD_COMPACT
+    )
+    sc_info = get_sparse_core_info() if compact_rows else None
+    compact_bkv = envs.TPU_HY4_DSA_SHARD_COMPACT_BKV
+    compact_tokens = envs.TPU_HY4_DSA_SHARD_COMPACT_TOKENS
+    window_context = (
+        envs.TPU_HY4_DFLY_SHARD_COMPACT_WINDOWS
+        if layer.draft
+        else envs.TPU_HY4_DSA_SHARD_COMPACT_WINDOWS
+    )
+    window_tokens = envs.TPU_HY4_DSA_SHARD_COMPACT_WINDOW_TOKENS
     key = f"shard{shards}_h{layer.num_heads}_s{layer.scale:.8g}_k{k_scale}"
     key += "_skip" if skip_pages else ""
+    if sc_info is not None:
+        key += f"_c{compact_rows}x{compact_bkv}x{compact_tokens}"
+        if window_context:
+            key += f"_w{window_context}x{window_tokens}"
     if key in _OPS:
         return _OPS[key]
     mesh = get_vllm_model_wrapper_context().mesh
@@ -497,6 +516,29 @@ def _flash_mla_sharded_op(layer: HyFlashMLA):
             sm_scale=sm_scale,
             k_scale=k_scale,
             skip_pages=skip_pages,
+            compact_prefill=None
+            if sc_info is None
+            else functools.partial(
+                dsa_compact_sc.compact_prefill_blocks,
+                shards=shards,
+                bq=compact_rows,
+                bkv=compact_bkv,
+                stage_pages=compact_tokens // nope.shape[1],
+                sc_info=sc_info,
+            ),
+            compact_bq=compact_rows or 16,
+            compact_bkv=compact_bkv,
+            compact_windows=None
+            if sc_info is None or not window_context
+            else functools.partial(
+                dsa_compact_sc.compact_prefill_blocks,
+                shards=shards,
+                bq=compact_rows,
+                bkv=compact_bkv,
+                stage_pages=window_tokens // nope.shape[1],
+                sc_info=sc_info,
+            ),
+            compact_windows_min_context=window_context or 16384,
         )
         return nope, rope, out, lse
 
@@ -823,6 +865,11 @@ class HyFlashIndexer(nn.Module):
                 f"_g{self.group_topk}_v{verify_q_len}_sc{sc_share}_p{plan_key(plan)}"
                 + (f"_vp{pages}" if pages > 1 else "")
                 + ("_sc1" if envs.TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER else "")
+                + (
+                    "_sv"
+                    if envs.TPU_HY4_INDEXPOOL_SPLIT_VERIFY and kind == "_select"
+                    else ""
+                )
             )
             .replace(".", "p")
             .replace("+", "")
@@ -930,6 +977,7 @@ class HyFlashIndexer(nn.Module):
         theta, eps, group_topk = self.theta, self.eps, self.group_topk
         verify_pages = max(1, envs.TPU_HY4_INDEXPOOL_VERIFY_PAGES)
         sc_single = envs.TPU_HY4_INDEXPOOL_SC_SINGLE_BUFFER
+        split_verify = envs.TPU_HY4_INDEXPOOL_SPLIT_VERIFY > 0
 
         def update(
             token_keys: jax.Array,
@@ -987,6 +1035,7 @@ class HyFlashIndexer(nn.Module):
                 sparse_core_share=sc_share,
                 sparse_core_single_buffer=sc_single,
                 row_ranges=row_ranges,
+                split_verify=split_verify,
             )
 
         update_op = pallas.jax_op(update_key, update, donate_argnums=(5, 6))
@@ -1070,6 +1119,11 @@ class HyFlashIndexer(nn.Module):
                 slot < distribution[2]
             )
             scored = prefill & (seq_lens > indexpool.GROUP * self.group_topk)
+            if envs.TPU_HY4_INDEXPOOL_SPLIT_VERIFY and q_len is not None:
+                # Long verify windows split their selection as well.
+                windows = (slot >= distribution[0]) & (slot < distribution[1])
+                long_windows = seq_lens >= envs.TPU_HY4_INDEXPOOL_SPLIT_VERIFY
+                scored = scored | (windows & long_windows)
             split = scored.any().to(torch.int32).reshape(1)
             # `0, T, 0, 0` (no tensor literal: the compiled graph lifts those
             # to inputs that it never passes).
