@@ -36,6 +36,22 @@ have. The plots in the model README came from a separate one:
 
 - `serve_hy4.sh LOG [vllm args]` starts `vllm serve` with TP8 + EP, an FP8
   KV cache and the environment the model needs.
+- `HY4_MODE` switches `serve_hy4.sh`, and every script that serves through
+  it, to the settings of the best measured result for a workload.
+  `HY4_MODE=chat` is standard chat: the final configuration of the
+  concurrency sweep (the Pareto frontier) and of the chat revenue.
+  `HY4_MODE=agent` is multi-turn agent sessions: prefix caching, a
+  131,072-token context, 2,048-token steps, 0.96 of the HBM and a 400 GB KV
+  store in host memory (`HY4_HOST_STORE_BYTES`). `K` sets the draft tokens
+  per step (default 7; 5 earns the most on chat prompts at concurrency 128
+  and above). `HY4_PRINT_CMD=1` prints a mode's environment and its `vllm
+  serve` command and starts nothing.
+
+  | Result | Command |
+  | :--- | :--- |
+  | Pareto frontier, 1k / 1k | `HY4_MODE=chat CONCS="1 2 4 8 16 32 64 96 128 192 256" dfx/sonnet_points.sh TAG` |
+  | Best chat revenue (Spec-Bench prompts, 5 draft tokens) | `HY4_MODE=chat K=5 CONCS= SPEC_CONCS="128 192" SPEC_PROMPTS=1440 dfx/sonnet_points.sh TAG`, then `python3 cost_model.py bench_hy4/sweep_TAG specbench` |
+  | Best agent revenue (64 warm-started sessions, 750 s) | `HY4_MODE=agent dfx/offload_drive.sh TAG`, then `python3 report/collect.py KIT EVALS report/measured.json agent_sessions` for the 300 s to 700 s window (it reads the runs named FPQ96a and FPQ96b) |
 - `dfly/serve_env.sh RUN_DIR [args]` adds the expert placement in
   `runs/kCO/placement.json`, tcmalloc and the phased profiler. kCO spreads
   experts that the same small steps touch across chips. In `runs/kCO/`,
