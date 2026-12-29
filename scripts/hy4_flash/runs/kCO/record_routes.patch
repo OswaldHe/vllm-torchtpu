@@ -1,0 +1,86 @@
+--- a/src/vllm_torchtpu/models/hy_v4_flash/model.py
++++ b/src/vllm_torchtpu/models/hy_v4_flash/model.py
+@@ -798,6 +798,8 @@
+         input_ids: torch.Tensor | None = None,
+         **extra: Any,
+     ) -> torch.Tensor:
++        if getattr(layer, "_route_rec", None) is not None:
++            _record_routes(layer, x, router_logits)
+         if extra or input_ids is not None or not self._takes(layer, x):
+             return self._inner(
+                 layer=layer,
+@@ -827,6 +829,32 @@
+         )
+
+
++_REC_STEPS = 16384
++
++
++def _record_routes(layer, x, router_logits):
++    """Calibration: this step's touched experts (slot ids) and live tokens."""
++    _, ids = moe_routing.route(layer, x, router_logits, topk_weights_float32=True)
++    padding = token_padding.get_padding_mask_for_tokens(x.shape[0])
++    if padding is None:
++        live = torch.ones(x.shape[0], dtype=torch.int32, device=x.device)
++    else:
++        live = torch.logical_not(padding).to(torch.int32)
++    topk = ids.shape[1]
++    weight = live[:, None].expand(-1, topk).reshape(-1)
++    slots = layer._route_rec.shape[1]
++    counts = torch.zeros(slots, dtype=torch.int32, device=x.device)
++    counts = counts.index_add(0, ids.reshape(-1).to(torch.int64), weight)
++    touched = (counts > 0).to(torch.int8)
++    at = torch.remainder(layer._route_ptr[:1], _REC_STEPS).to(torch.int64)
++    layer._route_rec.index_copy_(0, at, touched[None])
++    info = torch.zeros(1, 8, dtype=torch.int32, device=x.device)
++    info[0, 0] = live.sum()
++    info[0, 1] = x.shape[0]
++    layer._route_cnt.index_copy_(0, at, info)
++    layer._route_ptr.add_(1)
++
++
+ def use_fp8_moe_kernel(experts: nn.Module, swiglu_limit: float | None) -> bool:
+     """Gives FP8 routed experts on the TPU FP8 MoE method the FP8 MoE kernel
+     (`kernels/moe_dense_expert_w8.py`) for steps it takes. Returns whether it
+@@ -838,6 +866,19 @@
+     method.apply_monolithic = Fp8MoEKernelApply(
+         method, swiglu_limit, experts.moe_config.num_experts
+     )
++    import os
++
++    if os.environ.get("HY4_ROUTE_REC") == "1":
++        n = experts.moe_config.num_experts
++        experts.register_buffer(
++            "_route_rec", torch.zeros(_REC_STEPS, n, dtype=torch.int8), persistent=False
++        )
++        experts.register_buffer(
++            "_route_cnt", torch.zeros(_REC_STEPS, 8, dtype=torch.int32), persistent=False
++        )
++        experts.register_buffer(
++            "_route_ptr", torch.zeros(20000, dtype=torch.int32), persistent=False
++        )
+     logger.info_once(
+         "Hy4-Flash: MoE steps of up to %d tokens run the FP8 MoE kernel",
+         dense_moe_kernel.MAX_TOKENS,
+--- a/src/vllm_torchtpu/worker/tpu_worker.py
++++ b/src/vllm_torchtpu/worker/tpu_worker.py
+@@ -1145,6 +1145,19 @@
+                 cpu_pinning.apply(self.rank, self.local_rank)
+         return CompilationTimes(language_model=compilation_time, encoder=0.0)
+
++    def hy4_dump_routes(self, path: str) -> int:
++        """Calibration: save rank 0's recorded MoE routes to `path`."""
++        if self.rank != 0:
++            return 0
++        import numpy as np
++
++        out = {}
++        for name, buf in self.model_runner.model.named_buffers():
++            if name.endswith(("_route_rec", "_route_cnt", "_route_ptr")):
++                out[name] = buf.detach().cpu().numpy()
++        np.savez(path, **out)
++        return len(out)
++
+     def reload_kernels(self, modules: list[str] | None = None) -> dict:
+         """Kernel-iteration hot-reload: re-import the reloadable kernel
+         sources and swap the live callables behind the registered custom ops.
